@@ -1,0 +1,22 @@
+# requirements.lock.TEMPLATE — NÃO É UM LOCKFILE VÁLIDO
+#
+# Motivo:
+#   Este pacote foi preparado em ambiente isolado sem pip3 e sem autorização para
+#   acessar registros externos (PyPI). Conforme as regras da ordem de construção:
+#   - Nenhum hash SHA-256 foi inventado.
+#   - Nenhuma versão transitiva foi fabricada.
+#   - Este arquivo NÃO deve ser usado com `pip install --require-hashes`.
+#
+# Como gerar o arquivo oficial `kaggle_worker/requirements.lock`:
+#   1. Em ambiente Linux x86_64 com a mesma versão minor do Python da imagem Kaggle
+#      (ex.: Python 3.10 ou 3.11 — confirmar no preflight do notebook), execute:
+#        bash scripts/generate_lock.sh
+#   2. Verifique o resultado (incluindo dry-run de instalação e integridade dos hashes):
+#        bash scripts/verify_lock.sh
+#   3. Registre a versão do Python, pip e data de geração no cabeçalho do lockfile.
+#   4. Remova ou arquive a pendência em docs/02_DEPENDENCIAS_E_VERSOES.md e faça commit.
+#
+# Pins diretos esperados na entrada (`requirements.in`):
+#   gui-agents==0.3.2
+#   playwright==1.66.1
+#   PyVirtualDisplay==3.0

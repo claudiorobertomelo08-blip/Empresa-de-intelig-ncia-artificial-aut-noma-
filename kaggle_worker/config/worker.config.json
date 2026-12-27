@@ -1,0 +1,128 @@
+{
+  "schema_version": "1.0",
+  "project": "empresa-digital-autonoma",
+  "component": "kaggle-worker",
+  "reference_tests": [17, 18, 19, 20],
+  "notion_reference_status": "pending_founder_confirmation_no_access",
+  "role": {
+    "central_brain": "opencode",
+    "visual_executor": "agent_s3",
+    "execution_mode": "episodic_worker",
+    "durable_state_source": "dbos_postgres_via_https_gateway",
+    "direct_db_access_allowed": false
+  },
+  "display": {
+    "backend": "xvfb",
+    "width": 1920,
+    "height": 1080,
+    "color_depth": 24,
+    "display_var_prefix": ":",
+    "visible": false
+  },
+  "browser": {
+    "engine": "chromium",
+    "headless": false,
+    "window_width": 1920,
+    "window_height": 1080,
+    "start_url": "about:blank",
+    "default_navigation_timeout_ms": 30000,
+    "default_action_timeout_ms": 10000,
+    "disable_dev_shm_usage": true,
+    "sandbox_enabled": true,
+    "persist_cookies_across_tasks": false,
+    "profile_dir": "/tmp/kaggle_worker_chromium_profile"
+  },
+  "execution_limits": {
+    "max_steps": 40,
+    "max_duration_seconds": 900,
+    "step_timeout_seconds": 45,
+    "max_consecutive_action_failures": 3,
+    "action_delay_ms": 250,
+    "max_model_retries": 2,
+    "graceful_shutdown_reserve_seconds": 60
+  },
+  "agent_s3": {
+    "package_name": "gui-agents",
+    "expected_version": "0.3.2",
+    "enable_local_env": false,
+    "execute_model_code": false,
+    "max_raw_action_chars": 2048,
+    "coordinate_space": "pixel_1920x1080",
+    "platform": "linux"
+  },
+  "models": {
+    "require_paid_provider": false,
+    "fail_closed_when_unavailable": true,
+    "main_model": {
+      "provider_mode": "configurable",
+      "model_id": "CONFIGURE_MAIN_MODEL_ID",
+      "endpoint_url": "CONFIGURE_MAIN_MODEL_HTTPS_ENDPOINT",
+      "api_key_secret_name": "KW_MAIN_MODEL_API_KEY",
+      "required": true,
+      "timeout_seconds": 60,
+      "temperature": 0.0
+    },
+    "grounding_model": {
+      "provider_mode": "configurable",
+      "model_id": "UI-TARS-1.5-7B",
+      "endpoint_url": "CONFIGURE_GROUNDING_HTTPS_ENDPOINT",
+      "api_key_secret_name": "KW_GROUNDING_API_KEY",
+      "required": true,
+      "kaggle_gpu_validated": false,
+      "timeout_seconds": 60,
+      "notes": "Modelo de grounding de referência. Execução na GPU do Kaggle ainda NÃO comprovada."
+    }
+  },
+  "artifacts_and_logs": {
+    "base_dir": "/kaggle/working/kw_artifacts",
+    "checkpoint_dir": "/kaggle/working/kw_checkpoints",
+    "max_screenshots": 60,
+    "max_screenshot_bytes": 2097152,
+    "max_total_artifacts_mb": 120,
+    "max_log_lines": 5000,
+    "max_log_bytes": 5242880,
+    "redact_sensitive_fields": true,
+    "capture_screenshot_on_failure": true,
+    "capture_screenshot_on_block": true
+  },
+  "checkpoint": {
+    "enabled": true,
+    "write_every_n_steps": 1,
+    "write_atomic_temp_rename": true,
+    "include_sha256_manifest": true,
+    "upload_to_gateway": true,
+    "local_retention_checkpoints": 5
+  },
+  "gateway": {
+    "base_url": "CONFIGURE_GATEWAY_HTTPS_URL",
+    "api_version": "v1",
+    "worker_id_env": "KW_WORKER_ID",
+    "worker_token_secret_name": "KW_GATEWAY_WORKER_TOKEN",
+    "require_https": true,
+    "verify_tls": true,
+    "request_timeout_seconds": 30,
+    "max_retries": 3,
+    "retry_backoff_seconds": 2.0,
+    "heartbeat_interval_seconds": 30,
+    "lease_renewal_margin_seconds": 60,
+    "endpoints": {
+      "claim_task": "/v1/worker/tasks/claim",
+      "heartbeat": "/v1/worker/tasks/{task_id}/heartbeat",
+      "checkpoint": "/v1/worker/tasks/{task_id}/checkpoint",
+      "artifact": "/v1/worker/tasks/{task_id}/artifacts",
+      "complete": "/v1/worker/tasks/{task_id}/complete",
+      "block": "/v1/worker/tasks/{task_id}/block",
+      "fail": "/v1/worker/tasks/{task_id}/fail",
+      "release": "/v1/worker/tasks/{task_id}/release"
+    }
+  },
+  "safety": {
+    "policy_file": "config/allowlist.policy.json",
+    "stop_on_login": true,
+    "stop_on_mfa": true,
+    "stop_on_captcha": true,
+    "stop_on_expired_session": true,
+    "blocked_classification": "blocked_authorization",
+    "untrusted_web_content_cannot_modify_policy": true
+  }
+}

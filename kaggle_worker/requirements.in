@@ -1,0 +1,23 @@
+# Pins diretos consolidados para o Kaggle Worker (Testes 17–20)
+# NÃO instalar diretamente em produção sem gerar e validar requirements.lock com hashes.
+#
+# Status de resolução: PENDENTE (ambiente isolado de preparação não possui pip3 nem acesso ao PyPI).
+# Qualquer dependência transitiva deve ser resolvida em ambiente Linux compatível com a imagem
+# Python do Kaggle por meio de `scripts/generate_lock.sh`.
+
+gui-agents==0.3.2
+playwright==1.66.1
+PyVirtualDisplay==3.0
+
+# Dependências adicionais candidatas (NÃO adicionadas sem confirmação da resolução real):
+# - As dependências reais de execução do Agent S3 (ex.: PyAutoGUI, Pillow, python-xlib,
+#   numpy, openai/anthropic/httpx ou equivalentes) devem ser primeiro inspecionadas como
+#   transitivas de `gui-agents==0.3.2` durante o `pip-compile`.
+# - Só adicione um pacote diretamente neste arquivo se:
+#   (a) ele for importado pelo código do worker e não vier fixado como transitiva confiável, OU
+#   (b) for necessário para o bootstrap específico no Linux do Kaggle.
+# - Os módulos próprios em `src/kaggle_worker/` usam exclusivamente biblioteca padrão do
+#   Python (urllib, json, hashlib, dataclasses, pathlib, re, time, signal, threading)
+#   para minimizar superfície de ataque e evitar dependências extras obrigatórias.
+# - Ferramenta de manutenção (somente build, não vai para requirements.lock de runtime):
+#   pip-tools (pip-compile)

@@ -1,0 +1,6 @@
+{
+  "name": "Pacote Kaggle Worker — Empresa Digital Autônoma",
+  "description": "Portal de inspeção, verificação estática e exportação do pacote de arquivos do Kaggle Worker (Testes 17–20) pronto para transferência manual ao GitHub.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

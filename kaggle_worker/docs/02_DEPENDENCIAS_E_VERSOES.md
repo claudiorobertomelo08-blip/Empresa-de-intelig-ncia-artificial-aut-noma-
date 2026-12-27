@@ -1,0 +1,45 @@
+# 02. Dependências e versões
+
+## Pins diretos selecionados (`requirements.in`)
+
+| Pacote | Versão fixada | Papel | Status |
+| --- | --- | --- | --- |
+| `gui-agents` | `0.3.2` | Pacote do Agent S3 (executor visual subordinado) | Fixado no `requirements.in`; resolução transitiva pendente |
+| `playwright` | `1.66.1` | Controle do Chromium headed e snapshots de segurança | Fixado no `requirements.in`; disponibilidade/resolução pendente |
+| `PyVirtualDisplay` | `3.0` | Gerenciamento do display virtual Xvfb (1920×1080) | Fixado no `requirements.in`; resolução transitiva pendente |
+
+## Por que `requirements.lock` ainda não existe
+
+O ambiente isolado de preparação dispõe apenas de `Python 3.11.2`, sem `pip3` e sem autorização para acessar o PyPI. Conforme a ordem de construção:
+
+- **Nenhum hash SHA-256 foi inventado.**
+- **Nenhuma versão transitiva foi declarada validada.**
+- Foi entregue `requirements.lock.TEMPLATE` como marcador explícito de pendência.
+
+## Dependências adicionais a confirmar na resolução real
+
+1. **Transitivas do `gui-agents==0.3.2`**: provavelmente `PyAutoGUI`, `Pillow`, `python-xlib`, `numpy` e cliente HTTP/LLM. Elas devem ser inspecionadas no output de `pip-compile` antes de decidir se alguma precisa ser promovida para `requirements.in`.
+2. **Módulos próprios (`src/kaggle_worker/`)**: usam **somente biblioteca padrão do Python** (`urllib`, `json`, `hashlib`, `dataclasses`, `pathlib`, `re`, `ssl`, `time`, `ipaddress`).
+3. **Ferramenta de build (não vai para o lockfile de runtime)**: `pip-tools` (`pip-compile`).
+
+## Fluxo de geração e manutenção do lockfile
+
+Em um ambiente Linux x86_64 com a mesma versão minor do Python da imagem Kaggle:
+
+```bash
+bash scripts/generate_lock.sh
+RUN_PIP_DRY_RUN=1 bash scripts/verify_lock.sh
+```
+
+A instalação no Kaggle deverá sempre usar:
+
+```bash
+python3 -m pip install --require-hashes --no-deps -r requirements.lock
+```
+
+## Verificação de compatibilidade obrigatória
+
+Antes de aprovar o lockfile, confira no ambiente real:
+- Se `playwright==1.66.1` está disponível no índice PyPI para a versão Python do Kaggle.
+- Se não há conflito de versões transitivas entre `gui-agents==0.3.2` e `playwright==1.66.1`.
+- Se o binário Chromium baixado por `python3 -m playwright install chromium` é compatível com os pacotes APT de `scripts/install_system_deps.sh`.
