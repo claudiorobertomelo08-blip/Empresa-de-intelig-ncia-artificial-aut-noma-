@@ -160,13 +160,17 @@ class TestConfigAndContracts(unittest.TestCase):
 
     def test_notebook_json_and_python_cells_parse(self) -> None:
         nb_path = ROOT / "notebooks" / "kaggle_worker_base.ipynb"
-        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        nb_text = nb_path.read_text(encoding="utf-8")
+        nb = json.loads(nb_text)
         self.assertEqual(nb["nbformat"], 4)
         self.assertGreaterEqual(len(nb["cells"]), 12)
         for idx, cell in enumerate(nb["cells"]):
             if cell["cell_type"] == "code":
                 src = "".join(cell["source"])
                 compile(src, f"{nb_path.name}#cell-{idx}", "exec")
+        self.assertIn("build_agent_s3_adapter_from_config", nb_text)
+        self.assertIn("capture_screenshot_png_bytes", nb_text)
+        self.assertIn("EpisodicWorkerRunner", nb_text)
 
 
 if __name__ == "__main__":

@@ -19,12 +19,12 @@
 | 3 | Dependências Python (`--require-hashes`) | Não instala (`RUN_PYTHON_INSTALL=False`) |
 | 4 | Xvfb + PyVirtualDisplay (1920×1080) | Apenas exibe configuração |
 | 5 | Chromium headed no mesmo `DISPLAY` | Apenas exibe configuração |
-| 6 | Adaptador tipado do Agent S3 (`0.3.2`) | Checagem segura; assinatura real pendente da instalação |
-| 7 | Endpoints principal e grounding (`UI-TARS-1.5-7B`) | Não abre rede; falha controlada se placeholder |
+| 6 | Adaptador tipado do Agent S3 (`0.3.2`) | Checagem de versão/imports (`AgentS3`/`OSWorldACI`); assinatura real pendente da instalação |
+| 7 | Endpoints separados e fábrica real (`UI-TARS-1.5-7B`) | Não abre rede; em modo real chama `build_agent_s3_adapter_from_config` (`from_installed_sdk` → `create_agent_s3_sdk_client`) e falha fechado como `dependency_unavailable` |
 | 8 | Executor restrito (7 ações autorizadas) | Valida carregamento da política imutável |
 | 9 | Smoke tests | Valida rejeições localmente; `validate_page_url` p/ página pública |
-| 10 | Cliente HTTPS do gateway (6 rotas oficiais) | `dry_run=True` em `POST /v1/worker/{claim,heartbeat,checkpoint,complete,fail,release}` |
-| 11 | Checkpoint e encerramento controlado | Salva contrato completo de 6 campos e libera recursos em `finally` |
+| 10 | Gateway HTTPS (6 rotas oficiais) + provedor PNG | `dry_run=True`; conecta `browser_session.capture_screenshot_png_bytes` ao `EpisodicWorkerRunner` |
+| 11 | Checkpoint e encerramento controlado | Salva contrato completo de 6 campos e fecha `agent_adapter`, `browser_session` e `display_session` em `finally` |
 
 ## Ativação gradual recomendada (somente quando autorizado)
 
@@ -32,5 +32,6 @@
 2. Ative `SAFE_PREP_MODE=False` e `RUN_SYSTEM_INSTALL=True` para validar `scripts/install_system_deps.sh`.
 3. Ative `RUN_PYTHON_INSTALL=True` somente após `requirements.lock` existir e passar em `scripts/verify_lock.sh`.
 4. Valide Etapas 4, 5 e 6 com `KW_RUN_INTEGRATION_TESTS=1`.
-5. Só então habilite `RUN_PUBLIC_SMOKE=True` para validar navegação em `https://example.com`.
-6. Por último, com gateway HTTPS pronto e Secrets configurados, habilite `RUN_GATEWAY_LIVE=True`.
+5. Configure os dois endpoints HTTPS reais (`main_model` e `grounding_model`) e os respectivos Kaggle Secrets; em seguida execute o teste real sem mocks (`KW_RUN_REAL_SDK_TEST=1 python3 -m unittest tests/test_environment_integration.py -v`).
+6. Só então habilite `RUN_PUBLIC_SMOKE=True` para validar navegação em `https://example.com`.
+7. Por último, com gateway HTTPS pronto e Secrets configurados, habilite `RUN_GATEWAY_LIVE=True`.

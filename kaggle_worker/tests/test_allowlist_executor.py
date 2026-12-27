@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import json
+import struct
 import sys
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,16 +21,32 @@ from kaggle_worker.agent_s3_adapter import (  # noqa: E402
     AgentS3ModelUnavailableError,
     AgentS3Observation,
     AgentS3SessionAdapter,
+    ScreenshotValidationError,
+    build_agent_s3_adapter_from_config,
     build_agent_s3_engine_params,
     parse_agent_s3_response,
     translate_pyautogui_snippet_to_action,
+    validate_png_screenshot_bytes,
 )
 from kaggle_worker.allowlist_executor import (  # noqa: E402
     ActionRejectedError,
     AllowlistExecutor,
     UncertainActionEffectError,
 )
+from kaggle_worker.model_endpoints import ModelEndpointSpec  # noqa: E402
 from kaggle_worker.secrets_loader import SecretHandle  # noqa: E402
+
+
+def _make_valid_png_bytes(width: int = 1, height: int = 1) -> bytes:
+    """Gera bytes PNG mínimos e íntegros (assinatura + IHDR + IDAT + IEND) sem libs externas."""
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = b"\x00" + b"\x00\x00\x00" * width
+    idat = zlib.compress(raw * height)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
 class FakeBackend:
@@ -213,19 +231,67 @@ class TestAllowlistExecutor(unittest.TestCase):
         bad_snippets = [
             "import os; os.system('id')",
             "import subprocess; subprocess.run(['ls'])",
+            "import pyautogui as pg; pg.click(10, 10)",
+            "from pyautogui import click; click(10, 10)",
+            "from os import system; system('id')",
             "import pyautogui; pyautogui.rightClick(10, 10)",
             "import pyautogui; pyautogui.click(10, 10, button='right')",
+            "import pyautogui; pyautogui.click(10, 10, button=123)",
+            "import pyautogui; pyautogui.click(10, 10, clicks=True)",
+            "import pyautogui; pyautogui.click(10, 10, clicks=2.5)",
+            "import pyautogui; pyautogui.click(True, 10)",
+            "import pyautogui; pyautogui.click(-1, 10)",
+            "import pyautogui; pyautogui.click(1920, 10)",
+            "import pyautogui; pyautogui.click(10, 1080)",
+            "import pyautogui; pyautogui.click(10, 10, x=10)",
+            "import pyautogui; pyautogui.click(10, 10, duration=5)",
+            "import pyautogui; pyautogui.click(10, 10).strip()",
+            "import pyautogui; a.pyautogui.click(10, 10)",
             "import pyautogui; pyautogui.moveTo(10, 10)",
             "import pyautogui; pyautogui.dragTo(10, 20)",
             "import pyautogui; pyautogui.hotkey('ctrl', 'c')",
+            "import pyautogui; pyautogui.press(['ctrl', 'c'])",
+            "import pyautogui; pyautogui.scroll(-300.5)",
+            "import pyautogui; pyautogui.scroll(True)",
+            "import pyautogui; pyautogui.write(b'bytes')",
+            "import pyautogui; pyautogui.write('oi', interval=True)",
+            "import pyautogui; pyautogui.write('oi', interval=2.0)",
+            "import pyautogui; pyautogui.write(f'{1+1}')",
             "import pyautogui; pyautogui.click(x, y)",
             "import pyautogui; pyautogui.click(10, 10); pyautogui.click(20, 20)",
+            "import pyautogui\npyautogui.click(10, 10)\npyautogui.press('enter')",
+            "import time; time.sleep(True)",
+            "import time; time.sleep(-1)",
             "eval('1+1')",
+            "(lambda: 1)()",
+            "x := 1",
+            "async def f():\n    await g()",
+            "import pyautogui; pyautogui.write('a' * 10)",
+            "DONE; import os",
         ]
         for snippet in bad_snippets:
             with self.subTest(snippet=snippet):
                 with self.assertRaises(AgentS3InvalidResponseError):
                     translate_pyautogui_snippet_to_action(snippet)
+
+    def test_rejects_oversized_snippet_and_nested_forbidden_keys(self) -> None:
+        huge = "import pyautogui; pyautogui.write('" + ("a" * 3000) + "')"
+        with self.assertRaises(AgentS3InvalidResponseError):
+            translate_pyautogui_snippet_to_action(huge, max_raw_action_chars=2048)
+        with self.assertRaises(AgentS3InvalidResponseError):
+            parse_agent_s3_response({}, [huge], max_raw_action_chars=2048)
+        with self.assertRaises(AgentS3InvalidResponseError):
+            parse_agent_s3_response({}, [{"action": "click", "params": {"x": 1, "y": 1, "command": "id"}}])
+
+    def test_validate_png_screenshot_bytes_strict(self) -> None:
+        valid = _make_valid_png_bytes(4, 4)
+        self.assertEqual(validate_png_screenshot_bytes(valid, max_bytes=1024), valid)
+        for bad in (None, "shot_0.png", b"", b"not-a-png", b"\x89PNG\r\n\x1a\n", valid[:-8]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ScreenshotValidationError):
+                    validate_png_screenshot_bytes(bad, max_bytes=1024)
+        with self.assertRaises(ScreenshotValidationError):
+            validate_png_screenshot_bytes(valid, max_bytes=10)
 
     def test_agent_s3_factory_and_observation_loop_with_png_bytes(self) -> None:
         params = build_agent_s3_engine_params(
@@ -260,11 +326,11 @@ class TestAllowlistExecutor(unittest.TestCase):
         )
         self.assertNotIn("secret-key", captured_factory_args["main_key_repr"])
 
-        png_stub = b"\x89PNG\r\n\x1a\n"
+        valid_png = _make_valid_png_bytes(2, 2)
         obs = AgentS3Observation(
             step_index=0,
             screenshot_ref="shot_0.png",
-            screenshot_bytes=png_stub,
+            screenshot_bytes=valid_png,
             url="https://example.com/",
             title="Example",
             untrusted_text_sample="texto",
@@ -272,7 +338,8 @@ class TestAllowlistExecutor(unittest.TestCase):
         d1 = adapter.request_next_decision(instruction="testar", observation=obs)
         self.assertEqual(d1.kind, "action")
         self.assertEqual(d1.source_format, "pyautogui_ast")
-        self.assertEqual(sdk.observations[0]["screenshot"], png_stub)
+        self.assertIsInstance(sdk.observations[0]["screenshot"], bytes)
+        self.assertEqual(sdk.observations[0]["screenshot"], valid_png)
         res = self.executor.execute(d1.action_payload or {}, self.backend)
         self.assertTrue(res.accepted)
         adapter.record_execution_feedback(step_index=0, action=res.action, accepted=True, detail=res.detail)
@@ -280,7 +347,7 @@ class TestAllowlistExecutor(unittest.TestCase):
         obs2 = AgentS3Observation(
             step_index=1,
             screenshot_ref="shot_1.png",
-            screenshot_bytes=png_stub,
+            screenshot_bytes=valid_png,
             url="https://example.com/",
             title="Example",
             untrusted_text_sample="texto",
@@ -293,6 +360,91 @@ class TestAllowlistExecutor(unittest.TestCase):
         adapter.close()
         with self.assertRaises(AgentS3AdapterError):
             adapter.request_next_decision(instruction="depois", observation=obs2)
+
+    def test_agent_s3_rejects_missing_png_without_falling_back_to_ref(self) -> None:
+        params = build_agent_s3_engine_params(
+            main_model_id="m",
+            main_endpoint_url="CONFIGURE_MAIN_MODEL_HTTPS_ENDPOINT",
+            grounding_model_id="UI-TARS-1.5-7B",
+            grounding_endpoint_url="CONFIGURE_GROUNDING_HTTPS_ENDPOINT",
+        )
+        sdk = FakeAgentS3SDK([({}, ["DONE"])])
+        adapter = AgentS3SessionAdapter(sdk, engine_params=params)
+        obs_no_bytes = AgentS3Observation(
+            step_index=0,
+            screenshot_ref="shot_0.png",
+            screenshot_bytes=None,
+            url="https://example.com/",
+            title="Example",
+            untrusted_text_sample="",
+        )
+        with self.assertRaises(ScreenshotValidationError):
+            adapter.request_next_decision(instruction="nao enviar ref", observation=obs_no_bytes)
+        self.assertEqual(len(sdk.observations), 0)
+
+    def test_build_agent_s3_adapter_from_config_wiring_and_fail_closed(self) -> None:
+        cfg_raw = json.loads((ROOT / "config" / "worker.config.json").read_text(encoding="utf-8"))
+        placeholder_main = ModelEndpointSpec(
+            role="main_model",
+            model_id="CONFIGURE_MAIN_MODEL_ID",
+            endpoint_url="CONFIGURE_MAIN_MODEL_HTTPS_ENDPOINT",
+            api_key_secret_name="KW_MAIN_MODEL_API_KEY",
+            required=True,
+        )
+        placeholder_ground = ModelEndpointSpec(
+            role="grounding_model",
+            model_id="UI-TARS-1.5-7B",
+            endpoint_url="CONFIGURE_GROUNDING_HTTPS_ENDPOINT",
+            api_key_secret_name="KW_GROUNDING_API_KEY",
+            required=True,
+            kaggle_gpu_validated=False,
+        )
+        with self.assertRaises(AgentS3ModelUnavailableError):
+            build_agent_s3_adapter_from_config(
+                cfg_raw,
+                main_spec=placeholder_main,
+                grounding_spec=placeholder_ground,
+                allow_network_probe=False,
+            )
+
+        real_main = ModelEndpointSpec(
+            role="main_model",
+            model_id="main-model-ref",
+            endpoint_url="https://main.example.invalid/v1",
+            api_key_secret_name="KW_MAIN_MODEL_API_KEY",
+            required=True,
+        )
+        real_ground = ModelEndpointSpec(
+            role="grounding_model",
+            model_id="UI-TARS-1.5-7B",
+            endpoint_url="https://ground.example.invalid/v1",
+            api_key_secret_name="KW_GROUNDING_API_KEY",
+            required=True,
+            kaggle_gpu_validated=False,
+        )
+        captured: dict = {}
+
+        def fake_factory(ep, *, main_api_key_handle=None, grounding_api_key_handle=None):
+            captured["ep"] = ep
+            captured["main_secret_name"] = main_api_key_handle.name if main_api_key_handle else None
+            captured["ground_secret_name"] = grounding_api_key_handle.name if grounding_api_key_handle else None
+            return FakeAgentS3SDK([({}, ["DONE"])])
+
+        adapter = build_agent_s3_adapter_from_config(
+            cfg_raw,
+            main_spec=real_main,
+            grounding_spec=real_ground,
+            main_api_key_handle=SecretHandle("KW_MAIN_MODEL_API_KEY", lambda: "m-key"),
+            grounding_api_key_handle=SecretHandle("KW_GROUNDING_API_KEY", lambda: "g-key"),
+            allow_network_probe=False,
+            factory=fake_factory,
+        )
+        self.assertIsNotNone(adapter)
+        self.assertEqual(captured["ep"]["engine_params"]["base_url"], "https://main.example.invalid/v1")
+        self.assertEqual(captured["ep"]["engine_params_for_grounding"]["base_url"], "https://ground.example.invalid/v1")
+        self.assertIsNone(captured["ep"]["safety_flags"]["env"])
+        self.assertEqual(captured["main_secret_name"], "KW_MAIN_MODEL_API_KEY")
+        self.assertEqual(captured["ground_secret_name"], "KW_GROUNDING_API_KEY")
 
     def test_agent_s3_rejects_raw_code_and_handles_model_unavailable(self) -> None:
         with self.assertRaises(AgentS3InvalidResponseError):
@@ -308,7 +460,7 @@ class TestAllowlistExecutor(unittest.TestCase):
         )
         sdk = FakeAgentS3SDK([ConnectionError("offline")])
         adapter = AgentS3SessionAdapter(sdk, engine_params=params)
-        obs = AgentS3Observation(0, "s.png", "https://example.com/", "t", "")
+        obs = AgentS3Observation(0, "s.png", "https://example.com/", "t", "", screenshot_bytes=_make_valid_png_bytes())
         with self.assertRaises(AgentS3ModelUnavailableError):
             adapter.request_next_decision(instruction="x", observation=obs)
 

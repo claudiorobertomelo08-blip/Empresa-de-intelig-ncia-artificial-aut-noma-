@@ -9,10 +9,10 @@ export const NOTION_URL = 'https://app.notion.com/p/442e4cae41fb81bd8e5cd919f775
 
 export const STATIC_TEST_SUMMARY = {
   pythonVersion: 'Python 3.11.2',
-  durationSeconds: '0.099s',
-  total: 38,
-  passed: 34,
-  skipped: 4,
+  durationSeconds: '0.118s',
+  total: 44,
+  passed: 39,
+  skipped: 5,
   failed: 0,
   bashSyntaxCheck: 'OK (3 scripts)',
   jsonValidation: 'OK (worker.config.json, allowlist.policy.json, kaggle_worker_base.ipynb)',
@@ -21,22 +21,27 @@ export const STATIC_TEST_SUMMARY = {
 };
 
 export const TEST_RECORDS: TestRecord[] = [
-  { suite: 'test_allowlist_executor', name: 'test_agent_s3_factory_and_observation_loop_with_png_bytes', status: 'ok', note: 'Mock unitário validando from_installed_sdk, bytes PNG, AST segura, feedback e close().' },
+  { suite: 'test_allowlist_executor', name: 'test_agent_s3_factory_and_observation_loop_with_png_bytes', status: 'ok', note: 'Mock unitário validando from_installed_sdk, bytes PNG reais, AST segura, feedback e close().' },
+  { suite: 'test_allowlist_executor', name: 'test_agent_s3_rejects_missing_png_without_falling_back_to_ref', status: 'ok', note: 'Garante que screenshot_bytes=None falha com ScreenshotValidationError sem enviar screenshot_ref.' },
   { suite: 'test_allowlist_executor', name: 'test_agent_s3_rejects_raw_code_and_handles_model_unavailable', status: 'ok', note: 'Rejeita código bruto e trata erro de modelo indisponível.' },
   { suite: 'test_allowlist_executor', name: 'test_authorized_actions_execute', status: 'ok', note: 'screenshot, click, scroll, press_key, type_text (com field_id) e wait.' },
+  { suite: 'test_allowlist_executor', name: 'test_build_agent_s3_adapter_from_config_wiring_and_fail_closed', status: 'ok', note: 'Valida ligação config -> endpoints -> secrets_loader -> from_installed_sdk e fail-closed em placeholder.' },
   { suite: 'test_allowlist_executor', name: 'test_double_click_requires_explicit_authorization', status: 'ok', note: 'Bloqueia double_click sem autorização explícita e aceita quando autorizado.' },
   { suite: 'test_allowlist_executor', name: 'test_exact_seven_allowed_actions', status: 'ok', note: 'Allowlist contém estritamente as 7 ações do protótipo.' },
   { suite: 'test_allowlist_executor', name: 'test_mutating_action_error_raises_uncertain_effect', status: 'ok', note: 'Falha após despacho mutável gera UncertainActionEffectError.' },
   { suite: 'test_allowlist_executor', name: 'test_policy_mutation_does_not_expand_executor', status: 'ok', note: 'Mutação externa não reintroduz ações removidas.' },
+  { suite: 'test_allowlist_executor', name: 'test_rejects_oversized_snippet_and_nested_forbidden_keys', status: 'ok', note: 'Aplica max_raw_action_chars e rejeita code/script/command aninhados em params.' },
   { suite: 'test_allowlist_executor', name: 'test_rejects_removed_actions_unauthorized_fields_and_code', status: 'ok', note: 'Rejeita right_click, move_to, drag_and_drop, hotkey, navigate, campos não autorizados e código.' },
-  { suite: 'test_allowlist_executor', name: 'test_rejects_unsafe_or_removed_pyautogui_snippets', status: 'ok', note: 'Rejeita imports os/subprocess, rightClick, button=right, moveTo, dragTo, hotkey e args não literais.' },
+  { suite: 'test_allowlist_executor', name: 'test_rejects_unsafe_or_removed_pyautogui_snippets', status: 'ok', note: 'Auditoria AST ampliada: aliases, from-import, encadeamento, bool, bounds, kwargs extras, lambda, walrus, f-string e multiline.' },
   { suite: 'test_allowlist_executor', name: 'test_static_ast_no_forbidden_calls_in_worker_package', status: 'ok', note: 'Auditoria AST aprovada em todos os módulos de src/kaggle_worker/.' },
   { suite: 'test_allowlist_executor', name: 'test_translate_upstream_pyautogui_snippets_safely_without_exec', status: 'ok', note: 'Traduz click, doubleClick, scroll, write, press, time.sleep e sentinelas exatos sem exec/eval.' },
   { suite: 'test_allowlist_executor', name: 'test_validate_page_url_enforces_domain_rules', status: 'ok', note: 'Validação de domínio HTTPS fora da allowlist de ações do modelo.' },
+  { suite: 'test_allowlist_executor', name: 'test_validate_png_screenshot_bytes_strict', status: 'ok', note: 'Exige assinatura PNG, cabeçalho IHDR, dimensões > 0, chunk IEND e teto de bytes.' },
   { suite: 'test_checkpoint_resume', name: 'test_artifact_budget_limits', status: 'ok', note: 'Bloqueia excesso de screenshots/bytes por tarefa.' },
   { suite: 'test_checkpoint_resume', name: 'test_atomic_save_load_tamper_and_stale_attempt_overwrite_rejected', status: 'ok', note: 'Gravação atômica, bloqueio de overwrite por attempt/generation antigos e SHA-256.' },
   { suite: 'test_checkpoint_resume', name: 'test_cancel_requested_releases_saves_checkpoint_and_closes_adapter', status: 'ok', note: 'Cancelamento controlado salva checkpoint, libera lease e fecha adaptador.' },
   { suite: 'test_checkpoint_resume', name: 'test_idempotency_skips_already_executed_step_on_resume', status: 'ok', note: 'Passo já registrado com idempotency_key não é reexecutado na retomada.' },
+  { suite: 'test_checkpoint_resume', name: 'test_missing_or_invalid_screenshot_stops_task_without_calling_predict', status: 'ok', note: 'None, ref textual, bytes corrompidos ou erro de captura encerram com screenshot_capture_invalid sem chamar predict().' },
   { suite: 'test_checkpoint_resume', name: 'test_runner_stops_on_blocked_authorization_with_full_contract', status: 'ok', note: 'Para em login/senha preservando os 6 campos de contrato.' },
   { suite: 'test_checkpoint_resume', name: 'test_stale_lease_rejected_by_identity_and_runner', status: 'ok', note: 'Rejeita lease_generation/lease_id antigos antes de executar.' },
   { suite: 'test_checkpoint_resume', name: 'test_uncertain_mutating_effect_classified_as_needs_reconciliation', status: 'ok', note: 'Efeito incerto classifica needs_reconciliation e exige reconciliação na retomada.' },
@@ -45,13 +50,14 @@ export const TEST_RECORDS: TestRecord[] = [
   { suite: 'test_config_and_contracts', name: 'test_default_config_matches_consolidated_architecture', status: 'ok', note: '1920x1080, headed, enable_local_env=false, Python 3.11/3.12.' },
   { suite: 'test_config_and_contracts', name: 'test_exact_six_official_gateway_routes', status: 'ok', note: 'Confirma exatamente POST /v1/worker/{claim,heartbeat,checkpoint,complete,fail,release}.' },
   { suite: 'test_config_and_contracts', name: 'test_gateway_requires_https_and_exact_endpoints', status: 'ok', note: 'Recusa HTTP puro e qualquer rota fora do contrato oficial.' },
-  { suite: 'test_config_and_contracts', name: 'test_notebook_json_and_python_cells_parse', status: 'ok', note: 'Notebook nbformat v4 válido e células Python compiláveis.' },
+  { suite: 'test_config_and_contracts', name: 'test_notebook_json_and_python_cells_parse', status: 'ok', note: 'Notebook nbformat v4 válido, células compiláveis e ligado à fábrica real + captura PNG.' },
   { suite: 'test_config_and_contracts', name: 'test_python_version_policy_matrix', status: 'ok', note: '3.11 preferencial, 3.12 aceito; 3.9, 3.10, 3.13 e 3.14 rejeitados.' },
   { suite: 'test_config_and_contracts', name: 'test_rejects_enable_local_env_and_direct_postgres', status: 'ok', note: 'ConfigValidationError em enable_local_env=true ou postgresql://.' },
   { suite: 'test_config_and_contracts', name: 'test_requirements_in_contains_exact_direct_pins', status: 'ok', note: 'Confirma gui-agents==0.3.2, playwright==1.66.1 e PyVirtualDisplay==3.0.' },
   { suite: 'test_environment_integration', name: 'test_agent_s3_imports_and_version', status: 'skipped', note: 'Aguarda instalação real do requirements.lock no Kaggle.' },
   { suite: 'test_environment_integration', name: 'test_chromium_headed_shares_same_display', status: 'skipped', note: 'Aguarda sessão Linux com Xvfb + Playwright (KW_RUN_INTEGRATION_TESTS=1).' },
   { suite: 'test_environment_integration', name: 'test_preflight_runs_without_error', status: 'ok', note: 'Preflight verifica python_accepted e python_preferred.' },
+  { suite: 'test_environment_integration', name: 'test_real_agent_s3_sdk_end_to_end_pipeline', status: 'skipped', note: 'PENDENTE (ZERO mocks): exige KW_RUN_REAL_SDK_TEST=1 com SDK 0.3.2, Xvfb/Chromium, endpoints HTTPS, credenciais e GPU.' },
   { suite: 'test_environment_integration', name: 'test_xvfb_resolution_and_pyautogui_capture', status: 'skipped', note: 'Aguarda sessão Linux com Xvfb + PyAutoGUI (KW_RUN_INTEGRATION_TESTS=1).' },
   { suite: 'test_safety_and_auth', name: 'test_allows_normal_public_page', status: 'ok', note: 'Página pública comum não gera falso bloqueio.' },
   { suite: 'test_safety_and_auth', name: 'test_detects_login_mfa_captcha_and_expired_session', status: 'ok', note: 'Classifica login, MFA, CAPTCHA, sessão expirada e campo senha como blocked_authorization.' },
@@ -83,19 +89,24 @@ export const IMPLEMENTATION_MATRIX = [
     scope: 'screenshot, click, double_click (autorizado), scroll, press_key, type_text (field_id autorizado), wait',
   },
   {
-    item: 'Integração concreta AgentS3 + OSWorldACI (env=None) + tradutor AST seguro',
+    item: 'Screenshots PNG obrigatórios (sem fallback textual)',
     status: 'Implementado',
-    scope: 'create_agent_s3_sdk_client, observação PNG bytes e tradutor ast.parse (ZERO exec/eval)',
+    scope: 'capture_screenshot_png_bytes (Playwright/Xvfb) + validate_png_screenshot_bytes (IHDR+IEND+teto); falha com screenshot_capture_invalid',
+  },
+  {
+    item: 'Fábrica real ligada ao notebook e AST endurecida',
+    status: 'Implementado',
+    scope: 'build_agent_s3_adapter_from_config -> from_installed_sdk -> create_agent_s3_sdk_client; bounds, bool, aliases, max_raw_action_chars',
   },
   {
     item: 'Política Python 3.11 preferencial / 3.12 aceito',
     status: 'Implementado',
-    scope: 'Preflight, config, notebook, scripts e docs rejeitam Python 3.10 e >=3.13',
+    scope: 'Preflight, config, notebook, generate_lock.sh, verify_lock.sh e docs rejeitam Python 3.10 e >=3.13',
   },
   {
-    item: 'Execução real com gui-agents==0.3.2 instalado no Kaggle',
+    item: 'Teste real gui-agents==0.3.2 (sem mocks)',
     status: 'Pendente',
-    scope: 'Pacote não instalado neste ambiente isolado; validar platform (linux vs ubuntu) em runtime',
+    scope: 'Preparado em test_real_agent_s3_sdk_end_to_end_pipeline (KW_RUN_REAL_SDK_TEST=1); aguarda Kaggle/endpoints/GPU',
   },
   {
     item: 'Geração e validação real de requirements.lock com hashes',
@@ -116,9 +127,9 @@ export const IMPLEMENTATION_MATRIX = [
 
 export const INCOMPATIBILITIES = [
   {
-    title: 'Assinatura real de gui-agents==0.3.2 pendente de confirmação',
+    title: 'Testes unitários simulados não comprovam SDK real',
     detail:
-      'Sem instalação real do pacote neste ambiente isolado, AgentS3SessionAdapter usa Protocol tipado e marca sdk_signature_verified=False até validação no Kaggle.',
+      'Os 39 testes aprovados validam contratos e segurança com objetos simulados. A execução real de AgentS3/OSWorldACI sem mocks permanece pendente em KW_RUN_REAL_SDK_TEST=1.',
   },
   {
     title: 'Compatibilidade de playwright==1.66.1 e gui-agents==0.3.2 não verificada',
@@ -133,7 +144,7 @@ export const INCOMPATIBILITIES = [
   {
     title: 'Política Python bloqueia 3.10 e >=3.13',
     detail:
-      'evaluate_python_version aprova 3.11 (preferencial) e 3.12 (alternativo), bloqueando 3.10 e >=3.13 por compatibilidade com gui-agents==0.3.2.',
+      'evaluate_python_version, generate_lock.sh e verify_lock.sh aprovam 3.11 (preferencial) e 3.12 (alternativo), bloqueando 3.10 e >=3.13 por compatibilidade com gui-agents==0.3.2.',
   },
 ];
 

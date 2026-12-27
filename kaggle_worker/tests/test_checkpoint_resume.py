@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import struct
 import sys
 import tempfile
 import time
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,9 +36,21 @@ from kaggle_worker.gateway_client import (  # noqa: E402
 )
 from kaggle_worker.worker_runner import (  # noqa: E402
     NEEDS_RECONCILIATION,
+    SCREENSHOT_CAPTURE_INVALID,
     EpisodicWorkerRunner,
     TaskLease,
 )
+
+
+def _make_valid_png_bytes(width: int = 1, height: int = 1) -> bytes:
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = b"\x00" + b"\x00\x00\x00" * width
+    idat = zlib.compress(raw * height)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
 class _FakeBackend:
@@ -62,11 +76,15 @@ class _ScriptedSDK:
     def __init__(self, outputs: list) -> None:
         self.outputs = list(outputs)
         self.reset_calls = 0
+        self.predict_calls = 0
+        self.received_screenshots: list = []
 
     def reset(self) -> None:
         self.reset_calls += 1
 
     def predict(self, instruction: str, observation: dict) -> tuple[dict, list]:
+        self.predict_calls += 1
+        self.received_screenshots.append(observation.get("screenshot"))
         return self.outputs.pop(0)
 
 
@@ -188,6 +206,7 @@ class TestCheckpointAndResume(unittest.TestCase):
                     backend=_FakeBackend(),
                     snapshot_provider=lambda: {"url": "https://example.com/", "title": "Example"},
                     agent_adapter=_make_adapter([({}, ["DONE"])]),
+                    screenshot_bytes_provider=_make_valid_png_bytes,
                     active_lease_provider=lambda: active_lease,
                 )
 
@@ -215,6 +234,7 @@ class TestCheckpointAndResume(unittest.TestCase):
                 backend=_FakeBackend(fail_click=TimeoutError("uncertain post-dispatch")),
                 snapshot_provider=lambda: {"url": "https://example.com/", "title": "Example"},
                 agent_adapter=_make_adapter([({}, [{"action": "click", "params": {"x": 20, "y": 30}}])]),
+                screenshot_bytes_provider=_make_valid_png_bytes,
             )
             self.assertEqual(outcome.status, "blocked")
             self.assertEqual(outcome.classification, NEEDS_RECONCILIATION)
@@ -269,17 +289,26 @@ class TestCheckpointAndResume(unittest.TestCase):
                 max_duration_seconds=30,
                 resume_from_step=0,
             )
+            sdk = _ScriptedSDK([({}, ["DONE"])])
+            params = build_agent_s3_engine_params(
+                main_model_id="CONFIGURE_MAIN_MODEL_ID",
+                main_endpoint_url="CONFIGURE_MAIN_MODEL_HTTPS_ENDPOINT",
+                grounding_model_id="UI-TARS-1.5-7B",
+                grounding_endpoint_url="CONFIGURE_GROUNDING_HTTPS_ENDPOINT",
+            )
             outcome = runner.run_task(
                 new_lease,
                 backend=backend,
                 snapshot_provider=lambda: {"url": "https://example.com/", "title": "Example"},
-                agent_adapter=_make_adapter([({}, ["DONE"])]),
+                agent_adapter=AgentS3SessionAdapter(sdk, engine_params=params),
+                screenshot_bytes_provider=_make_valid_png_bytes,
                 resume_context=resume_ctx,
             )
             # Passo 0 já constava na chave de idempotência -> não clicou novamente
             self.assertEqual(backend.clicks, 0)
             self.assertEqual(outcome.status, "completed")
             self.assertFalse(outcome.reused_live_session)
+            self.assertIsInstance(sdk.received_screenshots[0], bytes)
 
     def test_artifact_budget_limits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -349,6 +378,7 @@ class TestCheckpointAndResume(unittest.TestCase):
                     "has_password_input": True,
                 },
                 agent_adapter=_make_adapter([]),
+                screenshot_bytes_provider=_make_valid_png_bytes,
             )
             self.assertEqual(outcome.status, "blocked")
             self.assertEqual(outcome.classification, "blocked_authorization")
@@ -381,7 +411,7 @@ class TestCheckpointAndResume(unittest.TestCase):
                 backend=_FakeBackend(),
                 snapshot_provider=lambda: {"url": "https://example.com/", "title": "Example"},
                 agent_adapter=adapter,
-                screenshot_bytes_provider=lambda: b"\x89PNG\r\n\x1a\n",
+                screenshot_bytes_provider=_make_valid_png_bytes,
                 cancel_requested=lambda: True,
             )
             self.assertEqual(outcome.status, "released")
@@ -392,6 +422,52 @@ class TestCheckpointAndResume(unittest.TestCase):
                     instruction="pos-close",
                     observation=None,  # type: ignore[arg-type]
                 )
+
+    def test_missing_or_invalid_screenshot_stops_task_without_calling_predict(self) -> None:
+        bad_providers = [
+            ("none", lambda: None),
+            ("string_ref", lambda: "shot_0.png"),
+            ("corrupt_bytes", lambda: b"not-a-valid-png"),
+            ("provider_error", lambda: (_ for _ in ()).throw(RuntimeError("display lost"))),
+        ]
+        params = build_agent_s3_engine_params(
+            main_model_id="CONFIGURE_MAIN_MODEL_ID",
+            main_endpoint_url="CONFIGURE_MAIN_MODEL_HTTPS_ENDPOINT",
+            grounding_model_id="UI-TARS-1.5-7B",
+            grounding_endpoint_url="CONFIGURE_GROUNDING_HTTPS_ENDPOINT",
+        )
+        for label, bad_provider in bad_providers:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    base = Path(tmp)
+                    store = CheckpointStore(base / "ckpts", base / "arts")
+                    runner = EpisodicWorkerRunner(
+                        policy=self.policy,
+                        checkpoint_store=store,
+                        gateway=self._make_gateway(),
+                    )
+                    sdk = _ScriptedSDK([({}, ["DONE"])])
+                    adapter = AgentS3SessionAdapter(sdk, engine_params=params)
+                    task = TaskLease(
+                        identity=_make_identity(attempt=1, lease_id=f"lease-{label}", lease_generation=1),
+                        instruction="capturar tela",
+                        allowed_domains=["example.com"],
+                        allowed_field_ids=[],
+                        allow_double_click=False,
+                        max_steps=5,
+                        max_duration_seconds=30,
+                    )
+                    outcome = runner.run_task(
+                        task,
+                        backend=_FakeBackend(),
+                        snapshot_provider=lambda: {"url": "https://example.com/", "title": "Example"},
+                        agent_adapter=adapter,
+                        screenshot_bytes_provider=bad_provider,  # type: ignore[arg-type]
+                    )
+                    self.assertEqual(outcome.status, "failed")
+                    self.assertEqual(outcome.classification, SCREENSHOT_CAPTURE_INVALID)
+                    self.assertEqual(sdk.predict_calls, 0)
+                    self.assertTrue(adapter.closed)
 
 
 if __name__ == "__main__":

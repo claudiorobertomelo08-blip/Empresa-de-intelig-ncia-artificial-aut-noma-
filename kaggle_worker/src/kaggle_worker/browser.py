@@ -104,6 +104,28 @@ class HeadedChromiumSession:
             "visible_text_sample": body_text,
         }
 
+    def capture_screenshot_png_bytes(self, *, max_bytes: int = 2_097_152) -> bytes:
+        """Captura screenshot PNG em bytes diretamente do Playwright no mesmo DISPLAY do Xvfb."""
+        if self.page is None:
+            raise BrowserError("Página do Chromium não inicializada.")
+        actual_display = os.environ.get("DISPLAY")
+        if actual_display != self.expected_display:
+            raise BrowserError(
+                f"Captura bloqueada: DISPLAY divergente "
+                f"(esperado={self.expected_display}, atual={actual_display!r})."
+            )
+        from .agent_s3_adapter import ScreenshotValidationError, validate_png_screenshot_bytes
+
+        try:
+            raw_bytes = self.page.screenshot(type="png")
+            return validate_png_screenshot_bytes(raw_bytes, max_bytes=max_bytes)
+        except ScreenshotValidationError as exc:
+            raise BrowserError(str(exc)) from exc
+        except Exception as exc:
+            raise BrowserError(
+                f"Falha ao capturar screenshot PNG do Chromium: {type(exc).__name__}: {exc}"
+            ) from exc
+
     def close(self) -> None:
         if self._context is not None:
             try:

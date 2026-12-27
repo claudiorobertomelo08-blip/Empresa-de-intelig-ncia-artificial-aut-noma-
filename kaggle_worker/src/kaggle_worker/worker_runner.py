@@ -20,11 +20,14 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .agent_s3_adapter import (
+    DEFAULT_MAX_SCREENSHOT_BYTES,
     AgentS3AdapterError,
     AgentS3InvalidResponseError,
     AgentS3ModelUnavailableError,
     AgentS3Observation,
     AgentS3SessionAdapter,
+    ScreenshotValidationError,
+    validate_png_screenshot_bytes,
 )
 from .allowlist_executor import (
     ActionBackend,
@@ -38,6 +41,7 @@ from .safety import BLOCKED_AUTHORIZATION, detect_authorization_block, wrap_untr
 
 NEEDS_RECONCILIATION = "needs_reconciliation"
 DEPENDENCY_UNAVAILABLE = "dependency_unavailable"
+SCREENSHOT_CAPTURE_INVALID = "screenshot_capture_invalid"
 
 
 @dataclass(frozen=True)
@@ -77,11 +81,13 @@ class EpisodicWorkerRunner:
         checkpoint_store: CheckpointStore,
         gateway: GatewayClient,
         max_consecutive_failures: int = 3,
+        max_screenshot_bytes: int = DEFAULT_MAX_SCREENSHOT_BYTES,
     ) -> None:
         self.policy = policy
         self.checkpoint_store = checkpoint_store
         self.gateway = gateway
         self.max_consecutive_failures = max(1, int(max_consecutive_failures))
+        self.max_screenshot_bytes = max(1, int(max_screenshot_bytes))
 
     def _step_idempotency_key(self, identity: LeaseIdentity, step: int) -> str:
         return f"{identity.idempotency_key}:step:{step}"
@@ -93,9 +99,9 @@ class EpisodicWorkerRunner:
         backend: ActionBackend,
         snapshot_provider: Callable[[], dict[str, Any]],
         agent_adapter: AgentS3SessionAdapter,
+        screenshot_bytes_provider: Callable[[], bytes],
         resume_context: ResumeContext | None = None,
         active_lease_provider: Callable[[], LeaseIdentity] | None = None,
-        screenshot_bytes_provider: Callable[[], bytes] | None = None,
         cancel_requested: Callable[[], bool] | None = None,
     ) -> WorkerOutcome:
         identity = lease.identity
@@ -253,7 +259,29 @@ class EpisodicWorkerRunner:
                     continue
 
                 shot_ref = backend.screenshot()
-                shot_bytes = screenshot_bytes_provider() if screenshot_bytes_provider is not None else None
+                if not callable(screenshot_bytes_provider):
+                    final_status = "failed"
+                    final_classification = SCREENSHOT_CAPTURE_INVALID
+                    final_reason = (
+                        "screenshot_capture_invalid: provedor obrigatório de bytes PNG ausente ou inválido."
+                    )
+                    self.gateway.fail(identity, reason=final_reason, classification=final_classification)
+                    break
+                try:
+                    raw_shot_bytes = screenshot_bytes_provider()
+                    shot_bytes = validate_png_screenshot_bytes(
+                        raw_shot_bytes,
+                        max_bytes=self.max_screenshot_bytes,
+                    )
+                except Exception as exc:
+                    final_status = "failed"
+                    final_classification = SCREENSHOT_CAPTURE_INVALID
+                    final_reason = (
+                        f"screenshot_capture_invalid: falha na captura PNG válida ({type(exc).__name__}: {exc})."
+                    )
+                    self.gateway.fail(identity, reason=final_reason, classification=final_classification)
+                    break
+
                 untrusted = wrap_untrusted_web_data(str(snapshot.get("visible_text_sample", "")))
                 obs = AgentS3Observation(
                     step_index=step,
@@ -270,6 +298,12 @@ class EpisodicWorkerRunner:
                         instruction=lease.instruction,
                         observation=obs,
                     )
+                except ScreenshotValidationError as exc:
+                    final_status = "failed"
+                    final_classification = SCREENSHOT_CAPTURE_INVALID
+                    final_reason = str(exc)
+                    self.gateway.fail(identity, reason=final_reason, classification=final_classification)
+                    break
                 except AgentS3ModelUnavailableError as exc:
                     final_status = "paused"
                     final_classification = DEPENDENCY_UNAVAILABLE

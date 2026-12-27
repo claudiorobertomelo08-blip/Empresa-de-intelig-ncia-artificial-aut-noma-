@@ -32,6 +32,8 @@ bash scripts/generate_lock.sh
 RUN_PIP_DRY_RUN=1 bash scripts/verify_lock.sh
 ```
 
+> Ambos os scripts bloqueiam imediatamente versões fora de Python `3.11`/`3.12` (rejeitando `3.10` e `>=3.13`) e falham de forma explícita quando `pip` ou `pip-compile` não estão disponíveis no ambiente.
+
 A instalação no Kaggle deverá sempre usar:
 
 ```bash

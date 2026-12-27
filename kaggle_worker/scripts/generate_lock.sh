@@ -19,6 +19,23 @@ if [[ ! -f "${REQ_IN}" ]]; then
   exit 1
 fi
 
+python3 - <<'PY'
+import sys
+maj, min_ = sys.version_info[:2]
+if (maj, min_) not in ((3, 11), (3, 12)):
+    print(
+        f"[erro] Python {maj}.{min_} não aceito pela política (3.11 preferencial, 3.12 aceito; 3.10 e >=3.13 rejeitados).",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+
+if ! python3 -m pip --version >/dev/null 2>&1; then
+  echo "[erro] 'pip' não disponível neste Python ($(python3 --version))." >&2
+  echo "       Instale pip / venv em ambiente Linux autorizado antes de gerar requirements.lock." >&2
+  exit 1
+fi
+
 if ! command -v pip-compile >/dev/null 2>&1; then
   echo "[erro] 'pip-compile' não encontrado. Instale pip-tools em um venv de build autorizado:" >&2
   echo "       python3 -m venv .venv-lock && .venv-lock/bin/pip install pip-tools" >&2

@@ -33,10 +33,20 @@ import ast
 import importlib
 import importlib.metadata
 import json
+import math
+import struct
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Protocol
 
-from .secrets_loader import SecretHandle
+from .model_endpoints import ModelEndpointSpec, probe_model_endpoint
+from .secrets_loader import SecretHandle, SecretUnavailableError, build_secret_handle
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+DEFAULT_MAX_SCREENSHOT_BYTES = 2_097_152
+DEFAULT_MAX_RAW_ACTION_CHARS = 2048
+DEFAULT_MAX_X = 1919
+DEFAULT_MAX_Y = 1079
+DEFAULT_MAX_SCROLL_DELTA = 1200
 
 
 class AgentS3AdapterError(RuntimeError):
@@ -51,12 +61,61 @@ class AgentS3InvalidResponseError(AgentS3AdapterError):
     """Resposta do Agent S3 não é interpretável com segurança ou viola o contrato."""
 
 
+class ScreenshotValidationError(AgentS3AdapterError):
+    """Screenshot ausente, inválido, fora do formato PNG ou acima do limite de bytes."""
+
+
+def validate_png_screenshot_bytes(
+    data: Any,
+    *,
+    max_bytes: int = DEFAULT_MAX_SCREENSHOT_BYTES,
+) -> bytes:
+    """Valida que a captura entregue ao Agent S3 é um PNG real em `bytes` dentro do limite."""
+    if max_bytes <= 0:
+        raise ValueError("max_bytes deve ser > 0.")
+    if data is None:
+        raise ScreenshotValidationError(
+            "screenshot_capture_invalid: captura PNG ausente (None). Referência textual não é aceita."
+        )
+    if not isinstance(data, bytes):
+        raise ScreenshotValidationError(
+            f"screenshot_capture_invalid: esperado bytes PNG, recebido {type(data).__name__}."
+        )
+    if not data:
+        raise ScreenshotValidationError("screenshot_capture_invalid: captura PNG vazia (0 bytes).")
+    if len(data) > max_bytes:
+        raise ScreenshotValidationError(
+            f"screenshot_capture_invalid: captura PNG excede limite ({len(data)} > {max_bytes} bytes)."
+        )
+    if len(data) < 33 or not data.startswith(PNG_MAGIC):
+        raise ScreenshotValidationError(
+            "screenshot_capture_invalid: assinatura mágica PNG ausente ou arquivo truncado."
+        )
+    ihdr_len = struct.unpack(">I", data[8:12])[0]
+    ihdr_type = data[12:16]
+    if ihdr_len != 13 or ihdr_type != b"IHDR":
+        raise ScreenshotValidationError(
+            "screenshot_capture_invalid: cabeçalho IHDR PNG inválido."
+        )
+    width, height = struct.unpack(">II", data[16:24])
+    if width <= 0 or height <= 0:
+        raise ScreenshotValidationError(
+            f"screenshot_capture_invalid: dimensões PNG inválidas ({width}x{height})."
+        )
+    if data[-8:-4] != b"IEND":
+        raise ScreenshotValidationError(
+            "screenshot_capture_invalid: chunk final IEND ausente (PNG incompleto ou corrompido)."
+        )
+    return data
+
+
 DecisionKind = Literal["action", "done", "fail"]
 
 _ALLOWED_IMPORTS = frozenset({"pyautogui", "time"})
 _ALLOWED_PYAUTOGUI_CALLS = frozenset(
     {"click", "doubleClick", "scroll", "write", "typewrite", "press"}
 )
+_FORBIDDEN_DICT_KEYS = frozenset({"code", "script", "command"})
 
 
 @dataclass(frozen=True)
@@ -248,24 +307,81 @@ def build_agent_s3_engine_params(
 
 
 def _literal_value(node: ast.AST) -> Any:
-    """Extrai somente literais constantes seguros (números, strings, bool, None)."""
+    """Extrai somente literais constantes seguros (int, float finito, str, bool, None)."""
     if isinstance(node, ast.Constant):
-        return node.value
+        value = node.value
+        if value is None or isinstance(value, (bool, str, int)):
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise AgentS3InvalidResponseError(
+                    "Número não finito (NaN/Inf) rejeitado na ação do Agent S3."
+                )
+            return value
+        raise AgentS3InvalidResponseError(
+            f"Tipo de literal não permitido na ação do Agent S3: {type(value).__name__}."
+        )
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
-        if isinstance(node.operand.value, (int, float)) and not isinstance(node.operand.value, bool):
-            return -node.operand.value
+        operand_val = node.operand.value
+        if isinstance(operand_val, (int, float)) and not isinstance(operand_val, bool):
+            result = -operand_val
+            if isinstance(result, float) and not math.isfinite(result):
+                raise AgentS3InvalidResponseError("Número não finito rejeitado.")
+            return result
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd) and isinstance(node.operand, ast.Constant):
-        if isinstance(node.operand.value, (int, float)) and not isinstance(node.operand.value, bool):
-            return +node.operand.value
+        operand_val = node.operand.value
+        if isinstance(operand_val, (int, float)) and not isinstance(operand_val, bool):
+            result = +operand_val
+            if isinstance(result, float) and not math.isfinite(result):
+                raise AgentS3InvalidResponseError("Número não finito rejeitado.")
+            return result
     raise AgentS3InvalidResponseError(
         "Argumento não literal detectado na ação do Agent S3; rejeitado por segurança."
     )
+
+
+def _require_non_bool_int(value: Any, *, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise AgentS3InvalidResponseError(f"Campo '{field_name}' não pode ser booleano.")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    raise AgentS3InvalidResponseError(f"Campo '{field_name}' deve ser inteiro exato, recebido {value!r}.")
+
+
+def _require_non_bool_number(value: Any, *, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AgentS3InvalidResponseError(f"Campo '{field_name}' deve ser numérico, recebido {value!r}.")
+    num = float(value)
+    if not math.isfinite(num):
+        raise AgentS3InvalidResponseError(f"Campo '{field_name}' deve ser número finito.")
+    return num
+
+
+def _validate_bounds(x: int, y: int, *, max_x: int, max_y: int) -> tuple[int, int]:
+    if not (0 <= x <= max_x and 0 <= y <= max_y):
+        raise AgentS3InvalidResponseError(
+            f"Coordenadas fora dos limites permitidos (0..{max_x}, 0..{max_y}): ({x}, {y})."
+        )
+    return x, y
+
+
+def _reject_unexpected_kwargs(kwargs: dict[str, Any], allowed: frozenset[str], func_label: str) -> None:
+    extra = set(kwargs.keys()) - allowed
+    if extra:
+        raise AgentS3InvalidResponseError(
+            f"Argumento(s) nomeado(s) não permitido(s) em '{func_label}': {sorted(extra)}."
+        )
 
 
 def _translate_call_to_action_dict(
     call_node: ast.Call,
     *,
     default_field_id: str | None = None,
+    max_x: int = DEFAULT_MAX_X,
+    max_y: int = DEFAULT_MAX_Y,
+    max_scroll_delta: int = DEFAULT_MAX_SCROLL_DELTA,
 ) -> dict[str, Any]:
     """Traduz uma única chamada AST allowlisted (`pyautogui.*` ou `time.sleep`) para ação tipada."""
     if not isinstance(call_node.func, ast.Attribute) or not isinstance(call_node.func.value, ast.Name):
@@ -279,16 +395,23 @@ def _translate_call_to_action_dict(
     for kw in call_node.keywords:
         if kw.arg is None:
             raise AgentS3InvalidResponseError("Desempacotamento **kwargs proibido na ação.")
+        if kw.arg in kwargs:
+            raise AgentS3InvalidResponseError(f"Argumento nomeado duplicado: '{kw.arg}'.")
         kwargs[kw.arg] = _literal_value(kw.value)
 
     if module_name == "time":
         if func_name != "sleep":
             raise AgentS3InvalidResponseError(f"Chamada 'time.{func_name}' não permitida.")
+        _reject_unexpected_kwargs(kwargs, frozenset({"secs"}), "time.sleep")
         if len(args) == 1 and not kwargs:
-            return {"action": "wait", "params": {"seconds": args[0]}}
-        if not args and "secs" in kwargs:
-            return {"action": "wait", "params": {"seconds": kwargs["secs"]}}
-        raise AgentS3InvalidResponseError("Assinatura inválida para time.sleep.")
+            secs = _require_non_bool_number(args[0], field_name="secs")
+        elif not args and "secs" in kwargs:
+            secs = _require_non_bool_number(kwargs["secs"], field_name="secs")
+        else:
+            raise AgentS3InvalidResponseError("Assinatura inválida para time.sleep.")
+        if secs < 0:
+            raise AgentS3InvalidResponseError("time.sleep exige duração >= 0.")
+        return {"action": "wait", "params": {"seconds": secs}}
 
     if module_name != "pyautogui":
         raise AgentS3InvalidResponseError(f"Módulo '{module_name}' não permitido.")
@@ -299,54 +422,114 @@ def _translate_call_to_action_dict(
         )
 
     if func_name == "click":
-        button = str(kwargs.get("button", "left")).lower()
+        if len(args) > 2:
+            raise AgentS3InvalidResponseError("pyautogui.click aceita no máximo 2 argumentos posicionais (x, y).")
+        _reject_unexpected_kwargs(kwargs, frozenset({"x", "y", "button", "clicks"}), "pyautogui.click")
+        if (len(args) >= 1 and "x" in kwargs) or (len(args) >= 2 and "y" in kwargs):
+            raise AgentS3InvalidResponseError("Coordenada x/y duplicada em pyautogui.click.")
+        raw_button = kwargs.get("button", "left")
+        if not isinstance(raw_button, str):
+            raise AgentS3InvalidResponseError(f"Botão de mouse inválido: {raw_button!r}.")
+        button = raw_button.lower()
         if button != "left":
             raise AgentS3InvalidResponseError(f"Botão de mouse não autorizado: {button!r}.")
-        clicks = int(kwargs.get("clicks", 1))
-        if clicks not in (1, 2):
-            raise AgentS3InvalidResponseError(f"Quantidade de cliques não autorizada: {clicks}.")
-        x = args[0] if len(args) >= 1 else kwargs.get("x")
-        y = args[1] if len(args) >= 2 else kwargs.get("y")
-        if x is None or y is None:
+        raw_clicks = kwargs.get("clicks", 1)
+        if isinstance(raw_clicks, bool) or not isinstance(raw_clicks, int):
+            raise AgentS3InvalidResponseError(f"Quantidade de cliques inválida: {raw_clicks!r}.")
+        if raw_clicks not in (1, 2):
+            raise AgentS3InvalidResponseError(f"Quantidade de cliques não autorizada: {raw_clicks}.")
+        raw_x = args[0] if len(args) >= 1 else kwargs.get("x")
+        raw_y = args[1] if len(args) >= 2 else kwargs.get("y")
+        if raw_x is None or raw_y is None:
             raise AgentS3InvalidResponseError("pyautogui.click exige coordenadas x e y explícitas.")
-        action_name = "double_click" if clicks == 2 else "click"
+        x, y = _validate_bounds(
+            _require_non_bool_int(raw_x, field_name="x"),
+            _require_non_bool_int(raw_y, field_name="y"),
+            max_x=max_x,
+            max_y=max_y,
+        )
+        action_name = "double_click" if raw_clicks == 2 else "click"
         return {"action": action_name, "params": {"x": x, "y": y}}
 
     if func_name == "doubleClick":
-        button = str(kwargs.get("button", "left")).lower()
+        if len(args) > 2:
+            raise AgentS3InvalidResponseError("pyautogui.doubleClick aceita no máximo 2 argumentos posicionais (x, y).")
+        _reject_unexpected_kwargs(kwargs, frozenset({"x", "y", "button"}), "pyautogui.doubleClick")
+        if (len(args) >= 1 and "x" in kwargs) or (len(args) >= 2 and "y" in kwargs):
+            raise AgentS3InvalidResponseError("Coordenada x/y duplicada em pyautogui.doubleClick.")
+        raw_button = kwargs.get("button", "left")
+        if not isinstance(raw_button, str):
+            raise AgentS3InvalidResponseError(f"Botão de mouse inválido em doubleClick: {raw_button!r}.")
+        button = raw_button.lower()
         if button != "left":
             raise AgentS3InvalidResponseError(f"Botão de mouse não autorizado em doubleClick: {button!r}.")
-        x = args[0] if len(args) >= 1 else kwargs.get("x")
-        y = args[1] if len(args) >= 2 else kwargs.get("y")
-        if x is None or y is None:
+        raw_x = args[0] if len(args) >= 1 else kwargs.get("x")
+        raw_y = args[1] if len(args) >= 2 else kwargs.get("y")
+        if raw_x is None or raw_y is None:
             raise AgentS3InvalidResponseError("pyautogui.doubleClick exige coordenadas x e y explícitas.")
+        x, y = _validate_bounds(
+            _require_non_bool_int(raw_x, field_name="x"),
+            _require_non_bool_int(raw_y, field_name="y"),
+            max_x=max_x,
+            max_y=max_y,
+        )
         return {"action": "double_click", "params": {"x": x, "y": y}}
 
     if func_name == "scroll":
-        clicks_val = args[0] if len(args) >= 1 else kwargs.get("clicks")
-        if not isinstance(clicks_val, (int, float)) or isinstance(clicks_val, bool):
-            raise AgentS3InvalidResponseError("pyautogui.scroll exige valor numérico explícito.")
-        x = args[1] if len(args) >= 2 else kwargs.get("x", 960)
-        y = args[2] if len(args) >= 3 else kwargs.get("y", 540)
+        if len(args) > 3:
+            raise AgentS3InvalidResponseError("pyautogui.scroll aceita no máximo 3 argumentos posicionais.")
+        _reject_unexpected_kwargs(kwargs, frozenset({"clicks", "x", "y"}), "pyautogui.scroll")
+        if (len(args) >= 1 and "clicks" in kwargs) or (len(args) >= 2 and "x" in kwargs) or (len(args) >= 3 and "y" in kwargs):
+            raise AgentS3InvalidResponseError("Argumento duplicado em pyautogui.scroll.")
+        raw_clicks = args[0] if len(args) >= 1 else kwargs.get("clicks")
+        delta_y = _require_non_bool_int(raw_clicks, field_name="clicks")
+        if abs(delta_y) > max_scroll_delta:
+            raise AgentS3InvalidResponseError(
+                f"Scroll excede limite permitido ({abs(delta_y)} > {max_scroll_delta})."
+            )
+        raw_x = args[1] if len(args) >= 2 else kwargs.get("x", min(960, max_x))
+        raw_y = args[2] if len(args) >= 3 else kwargs.get("y", min(540, max_y))
+        x, y = _validate_bounds(
+            _require_non_bool_int(raw_x, field_name="x"),
+            _require_non_bool_int(raw_y, field_name="y"),
+            max_x=max_x,
+            max_y=max_y,
+        )
         return {
             "action": "scroll",
-            "params": {"x": x, "y": y, "delta_x": 0, "delta_y": int(clicks_val)},
+            "params": {"x": x, "y": y, "delta_x": 0, "delta_y": delta_y},
         }
 
     if func_name in ("write", "typewrite"):
+        if len(args) > 1:
+            raise AgentS3InvalidResponseError(f"pyautogui.{func_name} aceita no máximo 1 argumento posicional.")
+        _reject_unexpected_kwargs(kwargs, frozenset({"message", "interval"}), f"pyautogui.{func_name}")
+        if len(args) >= 1 and "message" in kwargs:
+            raise AgentS3InvalidResponseError(f"Argumento 'message' duplicado em pyautogui.{func_name}.")
+        if "interval" in kwargs:
+            interval = _require_non_bool_number(kwargs["interval"], field_name="interval")
+            if interval < 0 or interval > 1.0:
+                raise AgentS3InvalidResponseError("interval fora da faixa segura (0..1.0s).")
         text = args[0] if len(args) >= 1 else kwargs.get("message")
         if not isinstance(text, str):
             raise AgentS3InvalidResponseError(f"pyautogui.{func_name} exige string literal.")
+        if not text or "\x00" in text:
+            raise AgentS3InvalidResponseError(f"Texto vazio ou com byte nulo em pyautogui.{func_name}.")
         params: dict[str, Any] = {"text": text}
         if default_field_id:
             params["field_id"] = default_field_id
         return {"action": "type_text", "params": params}
 
     if func_name == "press":
+        if len(args) > 1:
+            raise AgentS3InvalidResponseError("pyautogui.press aceita no máximo 1 argumento posicional.")
+        _reject_unexpected_kwargs(kwargs, frozenset({"keys"}), "pyautogui.press")
+        if len(args) >= 1 and "keys" in kwargs:
+            raise AgentS3InvalidResponseError("Argumento 'keys' duplicado em pyautogui.press.")
         key = args[0] if len(args) >= 1 else kwargs.get("keys")
-        if not isinstance(key, str):
-            raise AgentS3InvalidResponseError("pyautogui.press exige uma única tecla literal string.")
-        return {"action": "press_key", "params": {"key": key}}
+        if not isinstance(key, str) or not key.strip():
+            raise AgentS3InvalidResponseError("pyautogui.press exige uma única tecla literal string não vazia.")
+        return {"action": "press_key", "params": {"key": key.strip().lower()}}
 
     raise AgentS3InvalidResponseError(f"Chamada 'pyautogui.{func_name}' sem tradutor.")
 
@@ -355,9 +538,19 @@ def translate_pyautogui_snippet_to_action(
     snippet: str,
     *,
     default_field_id: str | None = None,
+    max_raw_action_chars: int = DEFAULT_MAX_RAW_ACTION_CHARS,
+    max_x: int = DEFAULT_MAX_X,
+    max_y: int = DEFAULT_MAX_Y,
+    max_scroll_delta: int = DEFAULT_MAX_SCROLL_DELTA,
 ) -> AgentS3Decision:
     """Converte snippet emitido pelo Agent S3/OSWorldACI via `ast.parse` inerte (ZERO exec/eval)."""
-    raw = str(snippet or "").strip()
+    if not isinstance(snippet, str):
+        raise AgentS3InvalidResponseError("Snippet do Agent S3 deve ser string.")
+    if len(snippet) > max_raw_action_chars:
+        raise AgentS3InvalidResponseError(
+            f"Snippet do Agent S3 excede limite máximo ({len(snippet)} > {max_raw_action_chars} chars)."
+        )
+    raw = snippet.strip()
     if not raw:
         raise AgentS3InvalidResponseError("Snippet vazio retornado pelo Agent S3.")
 
@@ -416,6 +609,9 @@ def translate_pyautogui_snippet_to_action(
     action_dict = _translate_call_to_action_dict(
         action_calls[0],
         default_field_id=default_field_id,
+        max_x=max_x,
+        max_y=max_y,
+        max_scroll_delta=max_scroll_delta,
     )
     return AgentS3Decision(
         kind="action",
@@ -425,11 +621,28 @@ def translate_pyautogui_snippet_to_action(
     )
 
 
+def _reject_forbidden_keys_recursive(obj: Any) -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).strip().lower() in _FORBIDDEN_DICT_KEYS:
+                raise AgentS3InvalidResponseError(
+                    f"Resposta do Agent S3 contém campo proibido '{k}'."
+                )
+            _reject_forbidden_keys_recursive(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _reject_forbidden_keys_recursive(item)
+
+
 def parse_agent_s3_response(
     info: Any,
     raw_actions: Any,
     *,
     default_field_id: str | None = None,
+    max_raw_action_chars: int = DEFAULT_MAX_RAW_ACTION_CHARS,
+    max_x: int = DEFAULT_MAX_X,
+    max_y: int = DEFAULT_MAX_Y,
+    max_scroll_delta: int = DEFAULT_MAX_SCROLL_DELTA,
 ) -> AgentS3Decision:
     """Interpreta resposta `(info, actions)` do Agent S3 com segurança estrita."""
     safe_info = dict(info) if isinstance(info, dict) else {}
@@ -444,6 +657,10 @@ def parse_agent_s3_response(
     candidate = raw_actions[0]
 
     if isinstance(candidate, str):
+        if len(candidate) > max_raw_action_chars:
+            raise AgentS3InvalidResponseError(
+                f"Resposta textual do Agent S3 excede limite ({len(candidate)} > {max_raw_action_chars} chars)."
+            )
         token = candidate.strip()
         if token.startswith("{"):
             try:
@@ -457,6 +674,10 @@ def parse_agent_s3_response(
             decision = translate_pyautogui_snippet_to_action(
                 token,
                 default_field_id=default_field_id,
+                max_raw_action_chars=max_raw_action_chars,
+                max_x=max_x,
+                max_y=max_y,
+                max_scroll_delta=max_scroll_delta,
             )
             return AgentS3Decision(
                 kind=decision.kind,
@@ -487,11 +708,7 @@ def parse_agent_s3_response(
             raw_info=safe_info,
         )
 
-    for forbidden in ("code", "script", "command"):
-        if forbidden in candidate:
-            raise AgentS3InvalidResponseError(
-                f"Resposta do Agent S3 contém campo proibido '{forbidden}'."
-            )
+    _reject_forbidden_keys_recursive(candidate)
 
     return AgentS3Decision(
         kind="action",
@@ -524,17 +741,22 @@ def create_agent_s3_sdk_client(
         from gui_agents.s3.agents.grounding import OSWorldACI  # type: ignore[import-not-found]
     except ImportError as exc:
         raise AgentS3ModelUnavailableError(
-            "SDK 'gui-agents==0.3.2' não instalado neste ambiente; inicialização real indisponível."
+            "dependency_unavailable: SDK 'gui-agents==0.3.2' não instalado neste ambiente."
         ) from exc
 
     main_ep = dict(engine_params["engine_params"])
     ground_ep = dict(engine_params["engine_params_for_grounding"])
     opts = dict(engine_params.get("runtime_options", {}))
 
-    if main_api_key_handle is not None:
-        main_ep["api_key"] = main_api_key_handle.resolve()
-    if grounding_api_key_handle is not None:
-        ground_ep["api_key"] = grounding_api_key_handle.resolve()
+    try:
+        if main_api_key_handle is not None:
+            main_ep["api_key"] = main_api_key_handle.resolve()
+        if grounding_api_key_handle is not None:
+            ground_ep["api_key"] = grounding_api_key_handle.resolve()
+    except SecretUnavailableError as exc:
+        raise AgentS3ModelUnavailableError(
+            f"dependency_unavailable: credencial obrigatória ausente ({exc})."
+        ) from exc
 
     platform_name = str(opts.get("platform", "linux"))
     width = int(opts.get("width", 1920))
@@ -574,6 +796,10 @@ class AgentS3SessionAdapter:
         enable_local_env: bool = False,
         execute_model_code: bool = False,
         default_field_id: str | None = None,
+        max_screenshot_bytes: int = DEFAULT_MAX_SCREENSHOT_BYTES,
+        max_raw_action_chars: int = DEFAULT_MAX_RAW_ACTION_CHARS,
+        max_x: int = DEFAULT_MAX_X,
+        max_y: int = DEFAULT_MAX_Y,
     ) -> None:
         if enable_local_env or engine_params.get("safety_flags", {}).get("enable_local_env") is not False:
             raise AgentS3AdapterError("enable_local_env deve permanecer False.")
@@ -582,6 +808,10 @@ class AgentS3SessionAdapter:
         self._client = sdk_client
         self.engine_params = dict(engine_params)
         self.default_field_id = default_field_id
+        self.max_screenshot_bytes = int(max_screenshot_bytes)
+        self.max_raw_action_chars = int(max_raw_action_chars)
+        self.max_x = int(max_x)
+        self.max_y = int(max_y)
         self.last_feedback: dict[str, Any] = {}
         self.initialized = False
         self.closed = False
@@ -594,6 +824,10 @@ class AgentS3SessionAdapter:
         main_api_key_handle: SecretHandle | None = None,
         grounding_api_key_handle: SecretHandle | None = None,
         default_field_id: str | None = None,
+        max_screenshot_bytes: int = DEFAULT_MAX_SCREENSHOT_BYTES,
+        max_raw_action_chars: int = DEFAULT_MAX_RAW_ACTION_CHARS,
+        max_x: int = DEFAULT_MAX_X,
+        max_y: int = DEFAULT_MAX_Y,
         factory: Callable[..., AgentS3PredictClient] = create_agent_s3_sdk_client,
     ) -> AgentS3SessionAdapter:
         """Constrói o adaptador conectado à interface real `AgentS3` + `OSWorldACI`."""
@@ -608,6 +842,10 @@ class AgentS3SessionAdapter:
             enable_local_env=False,
             execute_model_code=False,
             default_field_id=default_field_id,
+            max_screenshot_bytes=max_screenshot_bytes,
+            max_raw_action_chars=max_raw_action_chars,
+            max_x=max_x,
+            max_y=max_y,
         )
 
     def initialize(self) -> None:
@@ -642,20 +880,19 @@ class AgentS3SessionAdapter:
         instruction: str,
         observation: AgentS3Observation,
     ) -> AgentS3Decision:
-        """Envia `{"screenshot": <PNG bytes>}` ao Agent S3 e traduz a resposta sem exec/eval."""
+        """Valida bytes PNG obrigatórios, envia ao Agent S3 e traduz a resposta sem exec/eval."""
         if self.closed:
             raise AgentS3AdapterError("Adaptador já foi encerrado; crie nova sessão para retomar.")
         if not self.initialized:
             self.initialize()
 
-        # Contrato real do gui-agents==0.3.2 espera `observation["screenshot"]` (bytes PNG).
-        screenshot_payload: bytes | str = (
-            observation.screenshot_bytes
-            if observation.screenshot_bytes is not None
-            else observation.screenshot_ref
+        # NUNCA substitui bytes PNG por screenshot_ref textual.
+        valid_png_bytes = validate_png_screenshot_bytes(
+            observation.screenshot_bytes,
+            max_bytes=self.max_screenshot_bytes,
         )
         obs_dict: dict[str, Any] = {
-            "screenshot": screenshot_payload,
+            "screenshot": valid_png_bytes,
         }
         effective_instruction = self._build_instruction_with_feedback(instruction, observation)
 
@@ -679,6 +916,9 @@ class AgentS3SessionAdapter:
             info,
             raw_actions,
             default_field_id=self.default_field_id,
+            max_raw_action_chars=self.max_raw_action_chars,
+            max_x=self.max_x,
+            max_y=self.max_y,
         )
 
     def record_execution_feedback(
@@ -698,3 +938,85 @@ class AgentS3SessionAdapter:
             "detail": detail[:400],
             "error": error[:400] if error else None,
         }
+
+
+def build_agent_s3_adapter_from_config(
+    worker_config_raw: dict[str, Any],
+    *,
+    main_spec: ModelEndpointSpec,
+    grounding_spec: ModelEndpointSpec,
+    main_api_key_handle: SecretHandle | None = None,
+    grounding_api_key_handle: SecretHandle | None = None,
+    require_api_keys: bool = True,
+    allow_network_probe: bool = False,
+    allow_env_secret_fallback: bool = False,
+    default_field_id: str | None = None,
+    factory: Callable[..., AgentS3PredictClient] = create_agent_s3_sdk_client,
+) -> AgentS3SessionAdapter:
+    """Liga `model_endpoints` + `secrets_loader` + `build_agent_s3_engine_params` + `from_installed_sdk`.
+
+    Falha fechada com `AgentS3ModelUnavailableError` (`dependency_unavailable`) quando
+    endpoints obrigatórios permanecem em placeholder, não usam HTTPS ou estão inacessíveis.
+    """
+    agent_cfg = worker_config_raw.get("agent_s3", {})
+    if agent_cfg.get("enable_local_env") is not False:
+        raise AgentS3AdapterError("Violação de segurança: agent_s3.enable_local_env deve ser False.")
+    if agent_cfg.get("execute_model_code") is not False:
+        raise AgentS3AdapterError("Violação de segurança: agent_s3.execute_model_code deve ser False.")
+
+    for spec in (main_spec, grounding_spec):
+        status = probe_model_endpoint(spec, allow_network=allow_network_probe)
+        if spec.required and not status.configured:
+            raise AgentS3ModelUnavailableError(
+                f"dependency_unavailable: {spec.role} não configurado ({status.reason})."
+            )
+        if spec.required and allow_network_probe and not status.reachable:
+            raise AgentS3ModelUnavailableError(
+                f"dependency_unavailable: {spec.role} inacessível ({status.reason})."
+            )
+
+    display_cfg = worker_config_raw.get("display", {})
+    width = int(display_cfg.get("width", 1920))
+    height = int(display_cfg.get("height", 1080))
+    models_cfg = worker_config_raw.get("models", {})
+    main_engine_type = str(models_cfg.get("main_model", {}).get("engine_type", "openai"))
+    grounding_engine_type = str(models_cfg.get("grounding_model", {}).get("engine_type", "huggingface"))
+    art_cfg = worker_config_raw.get("artifacts_and_logs", {})
+
+    engine_params = build_agent_s3_engine_params(
+        main_engine_type=main_engine_type,
+        main_model_id=main_spec.model_id,
+        main_endpoint_url=main_spec.endpoint_url,
+        grounding_engine_type=grounding_engine_type,
+        grounding_model_id=grounding_spec.model_id,
+        grounding_endpoint_url=grounding_spec.endpoint_url,
+        display_width=width,
+        display_height=height,
+        platform=str(agent_cfg.get("platform", "linux")),
+    )
+
+    resolved_main_handle = main_api_key_handle
+    resolved_ground_handle = grounding_api_key_handle
+    if require_api_keys:
+        if resolved_main_handle is None:
+            resolved_main_handle = build_secret_handle(
+                main_spec.api_key_secret_name,
+                allow_env_fallback=allow_env_secret_fallback,
+            )
+        if resolved_ground_handle is None:
+            resolved_ground_handle = build_secret_handle(
+                grounding_spec.api_key_secret_name,
+                allow_env_fallback=allow_env_secret_fallback,
+            )
+
+    return AgentS3SessionAdapter.from_installed_sdk(
+        engine_params,
+        main_api_key_handle=resolved_main_handle,
+        grounding_api_key_handle=resolved_ground_handle,
+        default_field_id=default_field_id,
+        max_screenshot_bytes=int(art_cfg.get("max_screenshot_bytes", DEFAULT_MAX_SCREENSHOT_BYTES)),
+        max_raw_action_chars=int(agent_cfg.get("max_raw_action_chars", DEFAULT_MAX_RAW_ACTION_CHARS)),
+        max_x=width - 1,
+        max_y=height - 1,
+        factory=factory,
+    )

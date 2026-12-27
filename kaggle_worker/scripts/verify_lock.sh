@@ -80,6 +80,20 @@ print(f"[ok] {len(pkgs)} pacotes fixados com hashes SHA-256 sintaticamente váli
 PY
 
 if [[ "${RUN_PIP_DRY_RUN}" == "1" ]]; then
+  python3 - <<'PY'
+import sys
+maj, min_ = sys.version_info[:2]
+if (maj, min_) not in ((3, 11), (3, 12)):
+    print(
+        f"[erro] Python {maj}.{min_} incompatível com a política (3.11/3.12) para dry-run.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+  if ! python3 -m pip --version >/dev/null 2>&1; then
+    echo "[erro] 'pip' indisponível neste ambiente; não é possível executar dry-run." >&2
+    exit 1
+  fi
   echo "[lock] Executando dry-run do pip com --require-hashes..."
   python3 -m pip install --dry-run --require-hashes --no-deps -r "${REQ_LOCK}"
   echo "[ok] Dry-run concluído."
