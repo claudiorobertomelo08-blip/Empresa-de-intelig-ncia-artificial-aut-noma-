@@ -14,7 +14,11 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from kaggle_worker.agent_s3_adapter import AgentS3SessionAdapter, build_agent_s3_engine_params  # noqa: E402
+from kaggle_worker.agent_s3_adapter import (  # noqa: E402
+    AgentS3AdapterError,
+    AgentS3SessionAdapter,
+    build_agent_s3_engine_params,
+)
 from kaggle_worker.checkpoint import (  # noqa: E402
     ArtifactBudget,
     CheckpointError,
@@ -62,7 +66,7 @@ class _ScriptedSDK:
     def reset(self) -> None:
         self.reset_calls += 1
 
-    def predict(self, *, instruction: str, observation: dict) -> tuple[dict, list]:
+    def predict(self, instruction: str, observation: dict) -> tuple[dict, list]:
         return self.outputs.pop(0)
 
 
@@ -352,6 +356,42 @@ class TestCheckpointAndResume(unittest.TestCase):
             self.assertEqual(loaded.lease_id, "lease-auth")
             self.assertEqual(loaded.lease_generation, 2)
             self.assertEqual(loaded.step_index, 2)
+
+    def test_cancel_requested_releases_saves_checkpoint_and_closes_adapter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = CheckpointStore(base / "ckpts", base / "arts")
+            runner = EpisodicWorkerRunner(
+                policy=self.policy,
+                checkpoint_store=store,
+                gateway=self._make_gateway(),
+            )
+            adapter = _make_adapter([({}, ["import pyautogui; pyautogui.click(10, 10)"])])
+            task = TaskLease(
+                identity=_make_identity(attempt=1, lease_id="lease-cancel", lease_generation=1),
+                instruction="cancelar",
+                allowed_domains=["example.com"],
+                allowed_field_ids=[],
+                allow_double_click=False,
+                max_steps=5,
+                max_duration_seconds=30,
+            )
+            outcome = runner.run_task(
+                task,
+                backend=_FakeBackend(),
+                snapshot_provider=lambda: {"url": "https://example.com/", "title": "Example"},
+                agent_adapter=adapter,
+                screenshot_bytes_provider=lambda: b"\x89PNG\r\n\x1a\n",
+                cancel_requested=lambda: True,
+            )
+            self.assertEqual(outcome.status, "released")
+            self.assertEqual(outcome.classification, "cancelled")
+            self.assertTrue(adapter.closed)
+            with self.assertRaises(AgentS3AdapterError):
+                adapter.request_next_decision(
+                    instruction="pos-close",
+                    observation=None,  # type: ignore[arg-type]
+                )
 
 
 if __name__ == "__main__":

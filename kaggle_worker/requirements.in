@@ -9,15 +9,15 @@ gui-agents==0.3.2
 playwright==1.66.1
 PyVirtualDisplay==3.0
 
-# Dependências adicionais candidatas (NÃO adicionadas sem confirmação da resolução real):
-# - As dependências reais de execução do Agent S3 (ex.: PyAutoGUI, Pillow, python-xlib,
-#   numpy, openai/anthropic/httpx ou equivalentes) devem ser primeiro inspecionadas como
-#   transitivas de `gui-agents==0.3.2` durante o `pip-compile`.
-# - Só adicione um pacote diretamente neste arquivo se:
-#   (a) ele for importado pelo código do worker e não vier fixado como transitiva confiável, OU
-#   (b) for necessário para o bootstrap específico no Linux do Kaggle.
-# - Os módulos próprios em `src/kaggle_worker/` usam exclusivamente biblioteca padrão do
-#   Python (urllib, json, hashlib, dataclasses, pathlib, re, time, signal, threading)
-#   para minimizar superfície de ataque e evitar dependências extras obrigatórias.
-# - Ferramenta de manutenção (somente build, não vai para requirements.lock de runtime):
-#   pip-tools (pip-compile)
+# Dependências transitivas confirmadas no setup.py de `gui-agents==0.3.2` (python_requires >=3.9, <3.13):
+#   numpy, backoff, pandas, openai, anthropic, fastapi, uvicorn, paddleocr, paddlepaddle,
+#   together, scikit-learn, websockets, tiktoken, selenium, pyautogui, toml, pytesseract,
+#   google-genai (além de pyobjc no macOS e pywinauto/pywin32 no Windows).
+#
+# Atenção para resolução real do lockfile:
+# - `requirements.lock` deve ser gerado em Linux x86_64 com Python 3.11 (preferencial) ou 3.12
+#   por meio de `bash scripts/generate_lock.sh` e validado com `RUN_PIP_DRY_RUN=1 bash scripts/verify_lock.sh`.
+# - Não adicionar essas transitivas manualmente aqui antes de confirmar o output real de `pip-compile`.
+# - `playwright==1.66.1` foi confirmado como release oficial no PyPI (Chromium 161.0.8219.4, Node driver 26.15.1).
+# - Os módulos próprios em `src/kaggle_worker/` usam exclusivamente biblioteca padrão do Python.
+# - Ferramenta de manutenção (somente build, não vai para requirements.lock de runtime): pip-tools (pip-compile).

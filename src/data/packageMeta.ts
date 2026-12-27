@@ -9,9 +9,9 @@ export const NOTION_URL = 'https://app.notion.com/p/442e4cae41fb81bd8e5cd919f775
 
 export const STATIC_TEST_SUMMARY = {
   pythonVersion: 'Python 3.11.2',
-  durationSeconds: '0.092s',
-  total: 35,
-  passed: 31,
+  durationSeconds: '0.099s',
+  total: 38,
+  passed: 34,
   skipped: 4,
   failed: 0,
   bashSyntaxCheck: 'OK (3 scripts)',
@@ -21,7 +21,7 @@ export const STATIC_TEST_SUMMARY = {
 };
 
 export const TEST_RECORDS: TestRecord[] = [
-  { suite: 'test_allowlist_executor', name: 'test_agent_s3_adapter_integrates_with_allowlist_and_feedback', status: 'ok', note: 'Ciclo tipado observação -> predict -> executor -> feedback.' },
+  { suite: 'test_allowlist_executor', name: 'test_agent_s3_factory_and_observation_loop_with_png_bytes', status: 'ok', note: 'Mock unitário validando from_installed_sdk, bytes PNG, AST segura, feedback e close().' },
   { suite: 'test_allowlist_executor', name: 'test_agent_s3_rejects_raw_code_and_handles_model_unavailable', status: 'ok', note: 'Rejeita código bruto e trata erro de modelo indisponível.' },
   { suite: 'test_allowlist_executor', name: 'test_authorized_actions_execute', status: 'ok', note: 'screenshot, click, scroll, press_key, type_text (com field_id) e wait.' },
   { suite: 'test_allowlist_executor', name: 'test_double_click_requires_explicit_authorization', status: 'ok', note: 'Bloqueia double_click sem autorização explícita e aceita quando autorizado.' },
@@ -29,10 +29,13 @@ export const TEST_RECORDS: TestRecord[] = [
   { suite: 'test_allowlist_executor', name: 'test_mutating_action_error_raises_uncertain_effect', status: 'ok', note: 'Falha após despacho mutável gera UncertainActionEffectError.' },
   { suite: 'test_allowlist_executor', name: 'test_policy_mutation_does_not_expand_executor', status: 'ok', note: 'Mutação externa não reintroduz ações removidas.' },
   { suite: 'test_allowlist_executor', name: 'test_rejects_removed_actions_unauthorized_fields_and_code', status: 'ok', note: 'Rejeita right_click, move_to, drag_and_drop, hotkey, navigate, campos não autorizados e código.' },
+  { suite: 'test_allowlist_executor', name: 'test_rejects_unsafe_or_removed_pyautogui_snippets', status: 'ok', note: 'Rejeita imports os/subprocess, rightClick, button=right, moveTo, dragTo, hotkey e args não literais.' },
   { suite: 'test_allowlist_executor', name: 'test_static_ast_no_forbidden_calls_in_worker_package', status: 'ok', note: 'Auditoria AST aprovada em todos os módulos de src/kaggle_worker/.' },
+  { suite: 'test_allowlist_executor', name: 'test_translate_upstream_pyautogui_snippets_safely_without_exec', status: 'ok', note: 'Traduz click, doubleClick, scroll, write, press, time.sleep e sentinelas exatos sem exec/eval.' },
   { suite: 'test_allowlist_executor', name: 'test_validate_page_url_enforces_domain_rules', status: 'ok', note: 'Validação de domínio HTTPS fora da allowlist de ações do modelo.' },
   { suite: 'test_checkpoint_resume', name: 'test_artifact_budget_limits', status: 'ok', note: 'Bloqueia excesso de screenshots/bytes por tarefa.' },
   { suite: 'test_checkpoint_resume', name: 'test_atomic_save_load_tamper_and_stale_attempt_overwrite_rejected', status: 'ok', note: 'Gravação atômica, bloqueio de overwrite por attempt/generation antigos e SHA-256.' },
+  { suite: 'test_checkpoint_resume', name: 'test_cancel_requested_releases_saves_checkpoint_and_closes_adapter', status: 'ok', note: 'Cancelamento controlado salva checkpoint, libera lease e fecha adaptador.' },
   { suite: 'test_checkpoint_resume', name: 'test_idempotency_skips_already_executed_step_on_resume', status: 'ok', note: 'Passo já registrado com idempotency_key não é reexecutado na retomada.' },
   { suite: 'test_checkpoint_resume', name: 'test_runner_stops_on_blocked_authorization_with_full_contract', status: 'ok', note: 'Para em login/senha preservando os 6 campos de contrato.' },
   { suite: 'test_checkpoint_resume', name: 'test_stale_lease_rejected_by_identity_and_runner', status: 'ok', note: 'Rejeita lease_generation/lease_id antigos antes de executar.' },
@@ -80,9 +83,9 @@ export const IMPLEMENTATION_MATRIX = [
     scope: 'screenshot, click, double_click (autorizado), scroll, press_key, type_text (field_id autorizado), wait',
   },
   {
-    item: 'Adaptador tipado Agent S3 + loop de feedback',
+    item: 'Integração concreta AgentS3 + OSWorldACI (env=None) + tradutor AST seguro',
     status: 'Implementado',
-    scope: 'AgentS3SessionAdapter + parser estruturado sem código executável; assinatura real pendente da instalação',
+    scope: 'create_agent_s3_sdk_client, observação PNG bytes e tradutor ast.parse (ZERO exec/eval)',
   },
   {
     item: 'Política Python 3.11 preferencial / 3.12 aceito',
@@ -90,9 +93,9 @@ export const IMPLEMENTATION_MATRIX = [
     scope: 'Preflight, config, notebook, scripts e docs rejeitam Python 3.10 e >=3.13',
   },
   {
-    item: 'Confirmação real da assinatura do SDK gui-agents==0.3.2',
+    item: 'Execução real com gui-agents==0.3.2 instalado no Kaggle',
     status: 'Pendente',
-    scope: 'Depende da instalação real no Kaggle (sdk_signature_verified=False)',
+    scope: 'Pacote não instalado neste ambiente isolado; validar platform (linux vs ubuntu) em runtime',
   },
   {
     item: 'Geração e validação real de requirements.lock com hashes',

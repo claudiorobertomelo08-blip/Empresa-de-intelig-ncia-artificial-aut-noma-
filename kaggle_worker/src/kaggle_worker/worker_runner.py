@@ -95,6 +95,8 @@ class EpisodicWorkerRunner:
         agent_adapter: AgentS3SessionAdapter,
         resume_context: ResumeContext | None = None,
         active_lease_provider: Callable[[], LeaseIdentity] | None = None,
+        screenshot_bytes_provider: Callable[[], bytes] | None = None,
+        cancel_requested: Callable[[], bool] | None = None,
     ) -> WorkerOutcome:
         identity = lease.identity
 
@@ -191,6 +193,12 @@ class EpisodicWorkerRunner:
 
         try:
             for step in range(start_step, lease.max_steps):
+                if cancel_requested is not None and cancel_requested():
+                    final_status = "released"
+                    final_classification = "cancelled"
+                    final_reason = "Cancelamento controlado solicitado."
+                    break
+
                 if active_lease_provider is not None:
                     identity.assert_matches_active(active_lease_provider())
 
@@ -245,10 +253,12 @@ class EpisodicWorkerRunner:
                     continue
 
                 shot_ref = backend.screenshot()
+                shot_bytes = screenshot_bytes_provider() if screenshot_bytes_provider is not None else None
                 untrusted = wrap_untrusted_web_data(str(snapshot.get("visible_text_sample", "")))
                 obs = AgentS3Observation(
                     step_index=step,
                     screenshot_ref=shot_ref,
+                    screenshot_bytes=shot_bytes,
                     url=page_url,
                     title=str(snapshot.get("title", "")),
                     untrusted_text_sample=str(untrusted["content"]),
@@ -351,6 +361,7 @@ class EpisodicWorkerRunner:
         except (StaleLeaseError, StaleCheckpointError):
             raise
         finally:
+            agent_adapter.close()
             checkpoint.status = final_status
             checkpoint.classification = final_classification
             checkpoint.reason = final_reason

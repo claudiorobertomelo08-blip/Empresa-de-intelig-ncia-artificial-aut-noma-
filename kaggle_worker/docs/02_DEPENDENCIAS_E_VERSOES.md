@@ -16,11 +16,12 @@ O ambiente isolado de preparação dispõe apenas de `Python 3.11.2`, sem `pip3`
 - **Nenhuma versão transitiva foi declarada validada.**
 - Foi entregue `requirements.lock.TEMPLATE` como marcador explícito de pendência.
 
-## Dependências adicionais a confirmar na resolução real
+## Dependências adicionais confirmadas no `setup.py` de `gui-agents==0.3.2`
 
-1. **Transitivas do `gui-agents==0.3.2`**: provavelmente `PyAutoGUI`, `Pillow`, `python-xlib`, `numpy` e cliente HTTP/LLM. Elas devem ser inspecionadas no output de `pip-compile` antes de decidir se alguma precisa ser promovida para `requirements.in`.
-2. **Módulos próprios (`src/kaggle_worker/`)**: usam **somente biblioteca padrão do Python** (`urllib`, `json`, `hashlib`, `dataclasses`, `pathlib`, `re`, `ssl`, `time`, `ipaddress`).
-3. **Ferramenta de build (não vai para o lockfile de runtime)**: `pip-tools` (`pip-compile`).
+1. **Transitivas declaradas em `gui-agents==0.3.2` (`python_requires=">=3.9, <3.13"`)**: `numpy`, `backoff`, `pandas`, `openai`, `anthropic`, `fastapi`, `uvicorn`, `paddleocr`, `paddlepaddle`, `together`, `scikit-learn`, `websockets`, `tiktoken`, `selenium`, `pyautogui`, `toml`, `pytesseract`, `google-genai` (além de `pyobjc` no macOS e `pywinauto`/`pywin32` no Windows). Observe que `paddlepaddle`/`paddleocr` são dependências pesadas — conferir tempo de download, disco e compatibilidade com Python 3.11/3.12 durante o `pip-compile`.
+2. **Release `playwright==1.66.1`**: confirmado como release oficial (`microsoft/playwright-python`, driver Node `26.15.1`, Chromium `161.0.8219.4`).
+3. **Módulos próprios (`src/kaggle_worker/`)**: usam **somente biblioteca padrão do Python** (`ast`, `urllib`, `json`, `hashlib`, `dataclasses`, `pathlib`, `re`, `ssl`, `time`, `ipaddress`).
+4. **Ferramenta de build (não vai para o lockfile de runtime)**: `pip-tools` (`pip-compile`).
 
 ## Fluxo de geração e manutenção do lockfile
 
@@ -40,6 +41,6 @@ python3 -m pip install --require-hashes --no-deps -r requirements.lock
 ## Verificação de compatibilidade obrigatória
 
 Antes de aprovar o lockfile, confira no ambiente real:
-- Se `playwright==1.66.1` está disponível no índice PyPI para a versão Python do Kaggle.
-- Se não há conflito de versões transitivas entre `gui-agents==0.3.2` e `playwright==1.66.1`.
-- Se o binário Chromium baixado por `python3 -m playwright install chromium` é compatível com os pacotes APT de `scripts/install_system_deps.sh`.
+- Ausência de conflito de versões transitivas entre `gui-agents==0.3.2` (incluindo `paddlepaddle`/`paddleocr`/`selenium`) e `playwright==1.66.1` em Python 3.11/3.12.
+- Disponibilidade de wheels manylinux x86_64 para todas as transitivas (evita compilação demorada no Kaggle).
+- Compatibilidade do Chromium `161.0.8219.4` baixado por `python3 -m playwright install chromium` com os pacotes APT de `scripts/install_system_deps.sh`.

@@ -14,18 +14,21 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from kaggle_worker.agent_s3_adapter import (  # noqa: E402
+    AgentS3AdapterError,
     AgentS3InvalidResponseError,
     AgentS3ModelUnavailableError,
     AgentS3Observation,
     AgentS3SessionAdapter,
     build_agent_s3_engine_params,
     parse_agent_s3_response,
+    translate_pyautogui_snippet_to_action,
 )
 from kaggle_worker.allowlist_executor import (  # noqa: E402
     ActionRejectedError,
     AllowlistExecutor,
     UncertainActionEffectError,
 )
+from kaggle_worker.secrets_loader import SecretHandle  # noqa: E402
 
 
 class FakeBackend:
@@ -58,17 +61,19 @@ class FakeBackend:
 
 
 class FakeAgentS3SDK:
-    """Simula apenas o contrato tipado de predict(instruction, observation)."""
+    """Mock unitário que segue a assinatura real `AgentS3.predict(instruction, observation)`."""
 
     def __init__(self, scripted_outputs: list) -> None:
         self._outputs = list(scripted_outputs)
         self.reset_calls = 0
+        self.instructions: list[str] = []
         self.observations: list[dict] = []
 
     def reset(self) -> None:
         self.reset_calls += 1
 
-    def predict(self, *, instruction: str, observation: dict) -> tuple[dict, list]:
+    def predict(self, instruction: str, observation: dict) -> tuple[dict, list]:
+        self.instructions.append(instruction)
         self.observations.append(observation)
         item = self._outputs.pop(0)
         if isinstance(item, Exception):
@@ -175,29 +180,99 @@ class TestAllowlistExecutor(unittest.TestCase):
         with self.assertRaises(ActionRejectedError):
             self.executor.validate({"action": "right_click", "params": {"x": 10, "y": 10}})
 
-    def test_agent_s3_adapter_integrates_with_allowlist_and_feedback(self) -> None:
+    def test_translate_upstream_pyautogui_snippets_safely_without_exec(self) -> None:
+        c = translate_pyautogui_snippet_to_action("import pyautogui; pyautogui.click(542, 312)")
+        self.assertEqual(c.source_format, "pyautogui_ast")
+        self.assertEqual(c.action_payload, {"action": "click", "params": {"x": 542, "y": 312}})
+
+        dc = translate_pyautogui_snippet_to_action("import pyautogui; pyautogui.doubleClick(10, 20)")
+        self.assertEqual(dc.action_payload, {"action": "double_click", "params": {"x": 10, "y": 20}})
+
+        sc = translate_pyautogui_snippet_to_action("import pyautogui; pyautogui.scroll(-300, x=500, y=500)")
+        self.assertEqual(sc.action_payload, {"action": "scroll", "params": {"x": 500, "y": 500, "delta_x": 0, "delta_y": -300}})
+
+        # Garante que 'done' dentro do texto NÃO encerra a tarefa (corrige bug upstream do Agent S3).
+        wr = translate_pyautogui_snippet_to_action(
+            "import pyautogui; pyautogui.write('all done and wait', interval=0.05)",
+            default_field_id="search_box",
+        )
+        self.assertEqual(wr.kind, "action")
+        self.assertEqual(wr.action_payload, {"action": "type_text", "params": {"text": "all done and wait", "field_id": "search_box"}})
+
+        pr = translate_pyautogui_snippet_to_action("import pyautogui; pyautogui.press('enter')")
+        self.assertEqual(pr.action_payload, {"action": "press_key", "params": {"key": "enter"}})
+
+        wt = translate_pyautogui_snippet_to_action("import time; time.sleep(2.5)")
+        self.assertEqual(wt.action_payload, {"action": "wait", "params": {"seconds": 2.5}})
+
+        self.assertEqual(translate_pyautogui_snippet_to_action("DONE").kind, "done")
+        self.assertEqual(translate_pyautogui_snippet_to_action("FAIL").kind, "fail")
+        self.assertEqual(translate_pyautogui_snippet_to_action("WAIT").action_payload, {"action": "wait", "params": {"seconds": 1.0}})
+
+    def test_rejects_unsafe_or_removed_pyautogui_snippets(self) -> None:
+        bad_snippets = [
+            "import os; os.system('id')",
+            "import subprocess; subprocess.run(['ls'])",
+            "import pyautogui; pyautogui.rightClick(10, 10)",
+            "import pyautogui; pyautogui.click(10, 10, button='right')",
+            "import pyautogui; pyautogui.moveTo(10, 10)",
+            "import pyautogui; pyautogui.dragTo(10, 20)",
+            "import pyautogui; pyautogui.hotkey('ctrl', 'c')",
+            "import pyautogui; pyautogui.click(x, y)",
+            "import pyautogui; pyautogui.click(10, 10); pyautogui.click(20, 20)",
+            "eval('1+1')",
+        ]
+        for snippet in bad_snippets:
+            with self.subTest(snippet=snippet):
+                with self.assertRaises(AgentS3InvalidResponseError):
+                    translate_pyautogui_snippet_to_action(snippet)
+
+    def test_agent_s3_factory_and_observation_loop_with_png_bytes(self) -> None:
         params = build_agent_s3_engine_params(
             main_model_id="CONFIGURE_MAIN_MODEL_ID",
             main_endpoint_url="CONFIGURE_MAIN_MODEL_HTTPS_ENDPOINT",
             grounding_model_id="UI-TARS-1.5-7B",
             grounding_endpoint_url="CONFIGURE_GROUNDING_HTTPS_ENDPOINT",
         )
+        self.assertIn("engine_params", params)
+        self.assertIn("engine_params_for_grounding", params)
+        self.assertIsNone(params["safety_flags"]["env"])
+        self.assertFalse(params["safety_flags"]["enable_local_env"])
+
         sdk = FakeAgentS3SDK(
             [
-                ({"reason": "clique inicial"}, [{"action": "click", "params": {"x": 120, "y": 240}}]),
+                ({"reason": "clicar"}, ["import pyautogui; pyautogui.click(120, 240)"]),
                 ({"reason": "concluído"}, ["DONE"]),
             ]
         )
-        adapter = AgentS3SessionAdapter(sdk, engine_params=params)
+        captured_factory_args: dict = {}
+
+        def fake_factory(ep, *, main_api_key_handle=None, grounding_api_key_handle=None):
+            captured_factory_args["ep"] = ep
+            captured_factory_args["main_key_repr"] = repr(main_api_key_handle)
+            return sdk
+
+        adapter = AgentS3SessionAdapter.from_installed_sdk(
+            params,
+            main_api_key_handle=SecretHandle("KW_MAIN_MODEL_API_KEY", lambda: "secret-key"),
+            default_field_id="search_box",
+            factory=fake_factory,
+        )
+        self.assertNotIn("secret-key", captured_factory_args["main_key_repr"])
+
+        png_stub = b"\x89PNG\r\n\x1a\n"
         obs = AgentS3Observation(
             step_index=0,
             screenshot_ref="shot_0.png",
+            screenshot_bytes=png_stub,
             url="https://example.com/",
             title="Example",
             untrusted_text_sample="texto",
         )
         d1 = adapter.request_next_decision(instruction="testar", observation=obs)
         self.assertEqual(d1.kind, "action")
+        self.assertEqual(d1.source_format, "pyautogui_ast")
+        self.assertEqual(sdk.observations[0]["screenshot"], png_stub)
         res = self.executor.execute(d1.action_payload or {}, self.backend)
         self.assertTrue(res.accepted)
         adapter.record_execution_feedback(step_index=0, action=res.action, accepted=True, detail=res.detail)
@@ -205,6 +280,7 @@ class TestAllowlistExecutor(unittest.TestCase):
         obs2 = AgentS3Observation(
             step_index=1,
             screenshot_ref="shot_1.png",
+            screenshot_bytes=png_stub,
             url="https://example.com/",
             title="Example",
             untrusted_text_sample="texto",
@@ -213,7 +289,10 @@ class TestAllowlistExecutor(unittest.TestCase):
         d2 = adapter.request_next_decision(instruction="testar", observation=obs2)
         self.assertEqual(d2.kind, "done")
         self.assertEqual(sdk.reset_calls, 1)
-        self.assertEqual(sdk.observations[1]["last_execution_feedback"]["action"], "click")
+        self.assertIn("[feedback_ultima_acao]", sdk.instructions[1])
+        adapter.close()
+        with self.assertRaises(AgentS3AdapterError):
+            adapter.request_next_decision(instruction="depois", observation=obs2)
 
     def test_agent_s3_rejects_raw_code_and_handles_model_unavailable(self) -> None:
         with self.assertRaises(AgentS3InvalidResponseError):
