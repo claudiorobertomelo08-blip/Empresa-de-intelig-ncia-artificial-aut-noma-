@@ -66,8 +66,39 @@ _REQUIRED_SECTIONS = (
     "models",
     "artifacts_and_logs",
     "checkpoint",
+    "python_policy",
     "gateway",
     "safety",
+)
+
+OFFICIAL_GATEWAY_ENDPOINTS: dict[str, str] = {
+    "claim": "/v1/worker/claim",
+    "heartbeat": "/v1/worker/heartbeat",
+    "checkpoint": "/v1/worker/checkpoint",
+    "complete": "/v1/worker/complete",
+    "fail": "/v1/worker/fail",
+    "release": "/v1/worker/release",
+}
+
+REQUIRED_CONTRACT_FIELDS: tuple[str, ...] = (
+    "task_id",
+    "workflow_id",
+    "idempotency_key",
+    "attempt",
+    "lease_id",
+    "lease_generation",
+)
+
+ALLOWED_PROTOTYPE_ACTIONS: frozenset[str] = frozenset(
+    {
+        "screenshot",
+        "click",
+        "double_click",
+        "scroll",
+        "press_key",
+        "type_text",
+        "wait",
+    }
 )
 
 _FORBIDDEN_CONFIG_SUBSTRINGS = (
@@ -165,6 +196,15 @@ def validate_worker_config(data: dict[str, Any], *, require_resolved_endpoints: 
                 f"models.{key}.endpoint_url ainda é placeholder ({endpoint})."
             )
 
+    python_policy = data["python_policy"]
+    if python_policy.get("preferred") != "3.11":
+        raise ConfigValidationError("python_policy.preferred deve ser '3.11'.")
+    accepted_py = list(python_policy.get("accepted", []))
+    if set(accepted_py) != {"3.11", "3.12"}:
+        raise ConfigValidationError(
+            "python_policy.accepted deve conter exatamente ['3.11', '3.12'] (3.10 e >=3.13 não aceitos)."
+        )
+
     gateway = data["gateway"]
     if gateway.get("require_https") is not True or gateway.get("verify_tls") is not True:
         raise ConfigValidationError("Gateway exige require_https=true e verify_tls=true.")
@@ -178,10 +218,27 @@ def validate_worker_config(data: dict[str, Any], *, require_resolved_endpoints: 
     elif require_resolved_endpoints:
         raise ConfigValidationError(f"gateway.base_url ainda é placeholder ({base_url}).")
 
+    endpoints = gateway.get("endpoints")
+    if endpoints != OFFICIAL_GATEWAY_ENDPOINTS:
+        raise ConfigValidationError(
+            f"gateway.endpoints deve corresponder exatamente às 6 rotas oficiais do Teste 18: "
+            f"{OFFICIAL_GATEWAY_ENDPOINTS}."
+        )
+
+    contract_fields = tuple(gateway.get("required_contract_fields", ()))
+    if contract_fields != REQUIRED_CONTRACT_FIELDS:
+        raise ConfigValidationError(
+            f"gateway.required_contract_fields deve ser exatamente {REQUIRED_CONTRACT_FIELDS}."
+        )
+
     safety = data["safety"]
     if safety.get("blocked_classification") != "blocked_authorization":
         raise ConfigValidationError(
             "safety.blocked_classification deve ser 'blocked_authorization'."
+        )
+    if safety.get("uncertain_effect_classification") != "needs_reconciliation":
+        raise ConfigValidationError(
+            "safety.uncertain_effect_classification deve ser 'needs_reconciliation'."
         )
     if safety.get("untrusted_web_content_cannot_modify_policy") is not True:
         raise ConfigValidationError(
@@ -215,13 +272,25 @@ def load_worker_config(
 
 
 def load_allowlist_policy(path: str | Path) -> dict[str, Any]:
-    """Carrega política declarativa imutável da allowlist."""
+    """Carrega e valida política declarativa imutável restrita às 7 ações autorizadas."""
     policy_path = Path(path)
     if not policy_path.exists():
         raise FileNotFoundError(f"Política de allowlist não encontrada: {policy_path}")
     policy = json.loads(policy_path.read_text(encoding="utf-8"))
     if not isinstance(policy, dict) or policy.get("immutable_during_task") is not True:
         raise ConfigValidationError("Política deve declarar immutable_during_task=true.")
-    if not isinstance(policy.get("allowed_actions"), list) or not policy["allowed_actions"]:
+    actions = policy.get("allowed_actions")
+    if not isinstance(actions, list) or not actions:
         raise ConfigValidationError("Política deve listar allowed_actions não vazio.")
+    normalized = {str(a).strip().lower() for a in actions}
+    extra = normalized - ALLOWED_PROTOTYPE_ACTIONS
+    if extra:
+        raise ConfigValidationError(
+            f"Política contém ações não autorizadas para o protótipo: {sorted(extra)}."
+        )
+    if normalized != ALLOWED_PROTOTYPE_ACTIONS:
+        missing = ALLOWED_PROTOTYPE_ACTIONS - normalized
+        raise ConfigValidationError(
+            f"Política está incompleta em relação às 7 ações autorizadas: ausentes={sorted(missing)}."
+        )
     return policy

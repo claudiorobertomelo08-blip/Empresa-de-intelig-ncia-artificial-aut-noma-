@@ -14,17 +14,17 @@
 | Etapa | Finalidade | Comportamento padrão (`SAFE_PREP_MODE=True`) |
 | --- | --- | --- |
 | 0 | Flags de controle e paths | Mantém instalações, rede e smoke desabilitados |
-| 1 | Preflight do ambiente | Somente leitura do ambiente local |
+| 1 | Preflight do ambiente | Valida Linux e Python 3.11 (preferencial) ou 3.12 (rejeita 3.10 e >=3.13) |
 | 2 | Dependências de sistema (APT) | Não instala (`RUN_SYSTEM_INSTALL=False`) |
 | 3 | Dependências Python (`--require-hashes`) | Não instala (`RUN_PYTHON_INSTALL=False`) |
 | 4 | Xvfb + PyVirtualDisplay (1920×1080) | Apenas exibe configuração |
 | 5 | Chromium headed no mesmo `DISPLAY` | Apenas exibe configuração |
-| 6 | Import check do Agent S3 (`0.3.2`) | Checagem segura sem ações |
+| 6 | Adaptador tipado do Agent S3 (`0.3.2`) | Checagem segura; assinatura real pendente da instalação |
 | 7 | Endpoints principal e grounding (`UI-TARS-1.5-7B`) | Não abre rede; falha controlada se placeholder |
-| 8 | Executor restrito por allowlist | Valida carregamento da política imutável |
-| 9 | Smoke tests | Valida rejeições localmente; página pública desabilitada |
-| 10 | Cliente HTTPS do gateway | `dry_run=True` (preview de payload redigido) |
-| 11 | Checkpoint e encerramento controlado | Fecha browser e Xvfb em `finally` |
+| 8 | Executor restrito (7 ações autorizadas) | Valida carregamento da política imutável |
+| 9 | Smoke tests | Valida rejeições localmente; `validate_page_url` p/ página pública |
+| 10 | Cliente HTTPS do gateway (6 rotas oficiais) | `dry_run=True` em `POST /v1/worker/{claim,heartbeat,checkpoint,complete,fail,release}` |
+| 11 | Checkpoint e encerramento controlado | Salva contrato completo de 6 campos e libera recursos em `finally` |
 
 ## Ativação gradual recomendada (somente quando autorizado)
 

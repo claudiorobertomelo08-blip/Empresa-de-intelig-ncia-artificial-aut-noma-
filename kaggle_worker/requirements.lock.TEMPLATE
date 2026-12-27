@@ -8,8 +8,8 @@
 #   - Este arquivo NÃO deve ser usado com `pip install --require-hashes`.
 #
 # Como gerar o arquivo oficial `kaggle_worker/requirements.lock`:
-#   1. Em ambiente Linux x86_64 com a mesma versão minor do Python da imagem Kaggle
-#      (ex.: Python 3.10 ou 3.11 — confirmar no preflight do notebook), execute:
+#   1. Em ambiente Linux x86_64 com Python 3.11 (preferencial) ou 3.12 (alternativa aceita)
+#      — Python 3.10 NÃO é aceito e gui-agents==0.3.2 exige Python < 3.13 — execute:
 #        bash scripts/generate_lock.sh
 #   2. Verifique o resultado (incluindo dry-run de instalação e integridade dos hashes):
 #        bash scripts/verify_lock.sh

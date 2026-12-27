@@ -20,7 +20,7 @@ cd /caminho/para/seu-repositorio
 git status
 git diff --cached
 
-# 2. Rodar testes unitários e auditoria AST estática localmente (somente stdlib Python 3.10+)
+# 2. Rodar testes unitários e auditoria AST estática localmente (Python 3.11 preferencial ou 3.12)
 python3 -m unittest discover -s kaggle_worker/tests -v
 
 # 3. Adicionar apenas os arquivos revisados

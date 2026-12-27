@@ -28,6 +28,8 @@ class TestEnvironmentIntegration(unittest.TestCase):
     def test_preflight_runs_without_error(self) -> None:
         report = run_preflight(ROOT)
         self.assertTrue(report.python_version)
+        self.assertIsInstance(report.python_accepted, bool)
+        self.assertIsInstance(report.python_preferred, bool)
         self.assertIsInstance(report.blocking_issues, list)
 
     @unittest.skipUnless(RUN_ENV_TESTS, "Execução real de Xvfb/PyAutoGUI desabilitada (KW_RUN_INTEGRATION_TESTS!=1).")

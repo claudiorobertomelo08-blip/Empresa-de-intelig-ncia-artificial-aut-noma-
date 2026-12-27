@@ -1,4 +1,11 @@
-"""Preflight do ambiente Linux/Kaggle antes da inicialização do display e do navegador."""
+"""Preflight do ambiente Linux/Kaggle antes da inicialização do display e do navegador.
+
+Política de versão Python aprovada:
+- Python 3.11: versão preferencial.
+- Python 3.12: alternativa aceita.
+- Python 3.10: NÃO aceito.
+- Python >= 3.13 (e < 3.11): NÃO aceito (gui-agents==0.3.2 exige Python < 3.13).
+"""
 
 from __future__ import annotations
 
@@ -13,6 +20,18 @@ from typing import Any
 
 
 @dataclass(frozen=True)
+class PythonVersionCheck:
+    """Resultado determinístico da checagem de compatibilidade da versão Python."""
+
+    version_str: str
+    major: int
+    minor: int
+    accepted: bool
+    preferred: bool
+    reason: str
+
+
+@dataclass(frozen=True)
 class PreflightReport:
     """Relatório estruturado do ambiente (sem segredos ou tokens)."""
 
@@ -20,6 +39,9 @@ class PreflightReport:
     os_release: str
     machine: str
     python_version: str
+    python_accepted: bool
+    python_preferred: bool
+    python_policy_note: str
     is_linux: bool
     is_kaggle_runtime: bool
     cpu_count: int
@@ -39,6 +61,58 @@ class PreflightReport:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def evaluate_python_version(major: int, minor: int, micro: int = 0) -> PythonVersionCheck:
+    """Valida versão Python conforme política: 3.11 preferencial, 3.12 aceito, 3.10 e >=3.13 rejeitados."""
+    version_str = f"{major}.{minor}.{micro}"
+    if (major, minor) == (3, 11):
+        return PythonVersionCheck(
+            version_str=version_str,
+            major=major,
+            minor=minor,
+            accepted=True,
+            preferred=True,
+            reason="Python 3.11 é a versão preferencial.",
+        )
+    if (major, minor) == (3, 12):
+        return PythonVersionCheck(
+            version_str=version_str,
+            major=major,
+            minor=minor,
+            accepted=True,
+            preferred=False,
+            reason="Python 3.12 é aceito como alternativa ao 3.11 (compatível com <3.13).",
+        )
+    if (major, minor) == (3, 10):
+        return PythonVersionCheck(
+            version_str=version_str,
+            major=major,
+            minor=minor,
+            accepted=False,
+            preferred=False,
+            reason="Python 3.10 NÃO é aceito pela política do projeto (use 3.11 preferencial ou 3.12).",
+        )
+    if (major, minor) >= (3, 13):
+        return PythonVersionCheck(
+            version_str=version_str,
+            major=major,
+            minor=minor,
+            accepted=False,
+            preferred=False,
+            reason=(
+                f"Python {major}.{minor} NÃO é aceito: gui-agents==0.3.2 exige Python < 3.13 "
+                "(use 3.11 preferencial ou 3.12)."
+            ),
+        )
+    return PythonVersionCheck(
+        version_str=version_str,
+        major=major,
+        minor=minor,
+        accepted=False,
+        preferred=False,
+        reason=f"Python {major}.{minor} NÃO é aceito (use 3.11 preferencial ou 3.12).",
+    )
 
 
 def _read_ram_total_mb() -> int | None:
@@ -101,13 +175,22 @@ def run_preflight(target_dir: str | Path = "/kaggle/working") -> PreflightReport
     is_linux = platform.system().lower() == "linux"
     is_kaggle_runtime = Path("/kaggle").exists() or bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE"))
 
+    py_check = evaluate_python_version(
+        sys.version_info.major,
+        sys.version_info.minor,
+        sys.version_info.micro,
+    )
+
     blocking_issues: list[str] = []
     warnings: list[str] = []
 
     if not is_linux:
         blocking_issues.append(f"Sistema operacional não é Linux: {platform.system()}.")
-    if sys.version_info < (3, 10):
-        blocking_issues.append(f"Python >= 3.10 recomendado; detectado {platform.python_version()}.")
+    if not py_check.accepted:
+        blocking_issues.append(py_check.reason)
+    elif not py_check.preferred:
+        warnings.append(py_check.reason)
+
     if disk_free_mb < 2048:
         warnings.append(f"Espaço livre em disco abaixo de 2048 MB ({disk_free_mb} MB).")
     if ram_total_mb is not None and ram_total_mb < 4096:
@@ -131,6 +214,9 @@ def run_preflight(target_dir: str | Path = "/kaggle/working") -> PreflightReport
         os_release=platform.release(),
         machine=platform.machine(),
         python_version=platform.python_version(),
+        python_accepted=py_check.accepted,
+        python_preferred=py_check.preferred,
+        python_policy_note=py_check.reason,
         is_linux=is_linux,
         is_kaggle_runtime=is_kaggle_runtime,
         cpu_count=os.cpu_count() or 1,

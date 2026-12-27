@@ -29,12 +29,12 @@ class TestSmokePublicPage(unittest.TestCase):
         policy = json.loads((ROOT / "config" / "allowlist.policy.json").read_text(encoding="utf-8"))
         domains = policy["navigation"]["smoke_test_public_domains"]
         executor = AllowlistExecutor(policy, allowed_domains_override=domains)
-        cmd = executor.validate({"action": "navigate", "params": {"url": "https://example.com/"}})
+        safe_url = executor.validate_page_url("https://example.com/")
 
         with VirtualDisplaySession(width=1920, height=1080, color_depth=24) as disp:
             cfg = BrowserRuntimeConfig(width=1920, height=1080, headless=False)
             with HeadedChromiumSession(cfg, expected_display=disp.display_env or "") as browser:
-                browser.page.goto(cmd.params["url"], wait_until="domcontentloaded")
+                browser.page.goto(safe_url, wait_until="domcontentloaded")
                 snap = browser.read_page_snapshot()
                 self.assertIn("Example", snap["title"])
 

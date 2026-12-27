@@ -1,9 +1,12 @@
-"""Checkpoint atômico local, manifesto de evidências SHA-256 e retomada em nova sessão.
+"""Checkpoint atômico local, guarda de tentativa/lease, idempotência e retomada em nova sessão.
 
 Nota arquitetural:
 - DBOS/Postgres (via gateway HTTPS) continuam sendo a fonte de verdade durável.
-- Os arquivos locais em disco do Kaggle servem apenas como buffer resiliente para
-  recuperação e envio controlado de evidências.
+- Checkpoints de tentativas/leases anteriores NUNCA sobrescrevem a tentativa atual.
+- A retomada reconstrói contexto a partir do checkpoint sem presumir que o objeto Agent S3
+  ou a sessão gráfica anterior continuam vivos.
+- Ações de navegador NÃO garantem execução exatamente uma vez; efeitos externos incertos
+  são registrados como `needs_reconciliation`.
 """
 
 from __future__ import annotations
@@ -21,6 +24,10 @@ from .safety import redact_mapping, redact_url
 
 class CheckpointError(RuntimeError):
     """Erro de integridade, cota ou leitura de checkpoint."""
+
+
+class StaleCheckpointError(CheckpointError):
+    """Lançado quando uma tentativa/lease antiga tenta sobrescrever um checkpoint mais recente."""
 
 
 @dataclass(frozen=True)
@@ -51,7 +58,11 @@ class TaskCheckpoint:
 
     schema_version: str
     task_id: str
+    workflow_id: str
+    idempotency_key: str
+    attempt: int
     lease_id: str
+    lease_generation: int
     step_index: int
     max_steps: int
     status: str
@@ -64,6 +75,7 @@ class TaskCheckpoint:
     elapsed_seconds: float
     screenshots_count: int = 0
     total_artifact_bytes: int = 0
+    executed_action_keys: list[str] = field(default_factory=list)
     artifacts: list[ArtifactRecord] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -72,6 +84,25 @@ class TaskCheckpoint:
         payload["current_url"] = redact_url(self.current_url)
         payload["metadata"] = redact_mapping(self.metadata)
         return payload
+
+
+@dataclass(frozen=True)
+class ResumeContext:
+    """Contexto reconstruído a partir de checkpoint para uma nova sessão limpa."""
+
+    task_id: str
+    workflow_id: str
+    idempotency_key: str
+    previous_attempt: int
+    previous_lease_id: str
+    previous_lease_generation: int
+    resume_from_step: int
+    last_known_url: str
+    last_action: str | None
+    previous_classification: str | None
+    executed_action_keys: frozenset[str]
+    requires_reconciliation: bool
+    reused_live_session: bool = False
 
 
 def sha256_file(path: Path) -> str:
@@ -83,7 +114,7 @@ def sha256_file(path: Path) -> str:
 
 
 class CheckpointStore:
-    """Persistência atômica (temp + fsync + os.replace) com validação de integridade."""
+    """Persistência atômica (temp + fsync + os.replace) com proteção contra sobrescrita por attempt antigo."""
 
     def __init__(
         self,
@@ -104,15 +135,52 @@ class CheckpointStore:
             raise CheckpointError("task_id inválido para armazenamento de checkpoint.")
         return self.checkpoint_dir / safe_id
 
+    def _guard_monotonic_attempt_and_lease(self, latest_file: Path, incoming: TaskCheckpoint) -> None:
+        """Impede que tentativas/leases anteriores sobrescrevam o estado atual."""
+        if not latest_file.exists():
+            return
+        existing = self._parse_and_verify(latest_file)
+        if incoming.workflow_id != existing.workflow_id:
+            raise StaleCheckpointError("workflow_id diverge do checkpoint existente.")
+        if incoming.attempt < existing.attempt:
+            raise StaleCheckpointError(
+                f"Checkpoint de tentativa anterior rejeitado "
+                f"(recebido={incoming.attempt}, atual={existing.attempt})."
+            )
+        if incoming.attempt == existing.attempt and incoming.lease_generation < existing.lease_generation:
+            raise StaleCheckpointError(
+                f"Checkpoint de lease_generation anterior rejeitado "
+                f"(recebido={incoming.lease_generation}, atual={existing.lease_generation})."
+            )
+        if (
+            incoming.attempt == existing.attempt
+            and incoming.lease_generation == existing.lease_generation
+            and incoming.lease_id != existing.lease_id
+        ):
+            raise StaleCheckpointError(
+                "lease_id divergente na mesma tentativa/geração; gravação bloqueada."
+            )
+        if (
+            incoming.attempt == existing.attempt
+            and incoming.lease_generation == existing.lease_generation
+            and incoming.step_index < existing.step_index
+        ):
+            raise StaleCheckpointError(
+                f"Regressão de step_index rejeitada na mesma lease "
+                f"(recebido={incoming.step_index}, atual={existing.step_index})."
+            )
+
     def save(self, checkpoint: TaskCheckpoint) -> Path:
-        """Grava checkpoint de forma atômica e retorna o caminho do arquivo gravado."""
+        """Grava checkpoint de forma atômica preservando histórico por tentativa e geração."""
         task_dir = self._task_dir(checkpoint.task_id)
         task_dir.mkdir(parents=True, exist_ok=True)
+        latest_file = task_dir / "latest.json"
+
+        self._guard_monotonic_attempt_and_lease(latest_file, checkpoint)
 
         payload = checkpoint.to_dict()
         serialized = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
-        raw_bytes = serialized.encode("utf-8")
-        digest = hashlib.sha256(raw_bytes).hexdigest()
+        digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
         wrapper = {
             "payload_sha256": digest,
@@ -120,21 +188,20 @@ class CheckpointStore:
         }
         wrapper_bytes = json.dumps(wrapper, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
 
-        step_file = task_dir / f"step_{checkpoint.step_index:04d}.json"
-        latest_file = task_dir / "latest.json"
+        step_file = task_dir / (
+            f"attempt_{checkpoint.attempt:03d}_gen_{checkpoint.lease_generation:04d}"
+            f"_step_{checkpoint.step_index:04d}.json"
+        )
+        attempt_latest = task_dir / f"attempt_{checkpoint.attempt:03d}_latest.json"
 
         self._atomic_write(step_file, wrapper_bytes)
+        self._atomic_write(attempt_latest, wrapper_bytes)
         self._atomic_write(latest_file, wrapper_bytes)
         self._prune_old_steps(task_dir)
         return latest_file
 
-    def load_latest(self, task_id: str) -> TaskCheckpoint:
-        """Carrega e verifica o hash SHA-256 do checkpoint mais recente."""
-        latest_file = self._task_dir(task_id) / "latest.json"
-        if not latest_file.exists():
-            raise FileNotFoundError(f"Nenhum checkpoint encontrado para task_id={task_id!r}.")
-
-        wrapper = json.loads(latest_file.read_text(encoding="utf-8"))
+    def _parse_and_verify(self, path: Path) -> TaskCheckpoint:
+        wrapper = json.loads(path.read_text(encoding="utf-8"))
         expected_hash = str(wrapper.get("payload_sha256", ""))
         payload = wrapper.get("checkpoint")
         if not isinstance(payload, dict) or not expected_hash:
@@ -150,7 +217,11 @@ class CheckpointStore:
         return TaskCheckpoint(
             schema_version=str(payload["schema_version"]),
             task_id=str(payload["task_id"]),
+            workflow_id=str(payload["workflow_id"]),
+            idempotency_key=str(payload["idempotency_key"]),
+            attempt=int(payload["attempt"]),
             lease_id=str(payload["lease_id"]),
+            lease_generation=int(payload["lease_generation"]),
             step_index=int(payload["step_index"]),
             max_steps=int(payload["max_steps"]),
             status=str(payload["status"]),
@@ -163,8 +234,39 @@ class CheckpointStore:
             elapsed_seconds=float(payload["elapsed_seconds"]),
             screenshots_count=int(payload.get("screenshots_count", 0)),
             total_artifact_bytes=int(payload.get("total_artifact_bytes", 0)),
+            executed_action_keys=list(payload.get("executed_action_keys", [])),
             artifacts=artifacts,
             metadata=dict(payload.get("metadata", {})),
+        )
+
+    def load_latest(self, task_id: str) -> TaskCheckpoint:
+        """Carrega e verifica o hash SHA-256 do checkpoint mais recente."""
+        latest_file = self._task_dir(task_id) / "latest.json"
+        if not latest_file.exists():
+            raise FileNotFoundError(f"Nenhum checkpoint encontrado para task_id={task_id!r}.")
+        return self._parse_and_verify(latest_file)
+
+    def build_resume_context(self, task_id: str) -> ResumeContext:
+        """Reconstrói contexto mínimo de retomada sem presumir sessão gráfica ou Agent S3 vivos."""
+        ckpt = self.load_latest(task_id)
+        requires_reconciliation = ckpt.classification == "needs_reconciliation"
+        next_step = ckpt.step_index
+        if ckpt.status == "running" and not requires_reconciliation:
+            next_step = ckpt.step_index + 1
+        return ResumeContext(
+            task_id=ckpt.task_id,
+            workflow_id=ckpt.workflow_id,
+            idempotency_key=ckpt.idempotency_key,
+            previous_attempt=ckpt.attempt,
+            previous_lease_id=ckpt.lease_id,
+            previous_lease_generation=ckpt.lease_generation,
+            resume_from_step=min(next_step, ckpt.max_steps),
+            last_known_url=ckpt.current_url,
+            last_action=ckpt.last_action,
+            previous_classification=ckpt.classification,
+            executed_action_keys=frozenset(ckpt.executed_action_keys),
+            requires_reconciliation=requires_reconciliation,
+            reused_live_session=False,
         )
 
     def register_artifact(self, checkpoint: TaskCheckpoint, file_path: Path, kind: str) -> ArtifactRecord:
@@ -209,7 +311,7 @@ class CheckpointStore:
         os.replace(tmp, destination)
 
     def _prune_old_steps(self, task_dir: Path) -> None:
-        step_files = sorted(task_dir.glob("step_*.json"))
+        step_files = sorted(task_dir.glob("attempt_*_gen_*_step_*.json"))
         excess = len(step_files) - self.retention_count
         if excess > 0:
             for old in step_files[:excess]:

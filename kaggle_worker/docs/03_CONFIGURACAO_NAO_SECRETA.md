@@ -19,11 +19,13 @@ Todos os parâmetros não secretos ficam em:
 | `models.grounding_model` | `UI-TARS-1.5-7B`, `kaggle_gpu_validated: false` | Grounding de referência; GPU Kaggle ainda não comprovada |
 | `artifacts_and_logs` | `max_screenshots: 60`, `2 MB/img`, `120 MB total`, `5000 linhas`, `5 MB log` | Redação automática de dados sensíveis |
 | `checkpoint` | Escrita atômica (`tmp + fsync + replace`), manifesto SHA-256, retenção local `5` | Cópia enviada ao gateway HTTPS |
-| `gateway` | `CONFIGURE_GATEWAY_HTTPS_URL`, `require_https: true`, `verify_tls: true`, `heartbeat: 30s` | Rotas finais a confirmar nos Testes 17–20 |
-| `safety` | `blocked_classification: "blocked_authorization"` | Conteúdo web nunca altera permissões |
+| `python_policy` | `preferred: "3.11"`, `accepted: ["3.11", "3.12"]` | Rejeita Python 3.10 e >=3.13 (`gui-agents==0.3.2`) |
+| `gateway` | `POST /v1/worker/{claim,heartbeat,checkpoint,complete,fail,release}` | Exatamente as 6 rotas oficiais do Teste 18 com os 6 campos de contrato |
+| `safety` | `blocked_authorization` e `needs_reconciliation` | Conteúdo web nunca altera permissões |
 
 ## Política imutável (`allowlist.policy.json`)
 
-- **Ações permitidas:** `click`, `double_click`, `right_click`, `move_to`, `drag_and_drop`, `scroll`, `type_text`, `press_key`, `hotkey`, `wait`, `navigate`, `screenshot`, `done`, `fail`.
+- **Ações permitidas (somente 7):** `screenshot`, `click`, `double_click` (somente quando autorizado), `scroll`, `press_key`, `type_text` (em campo autorizado), `wait`.
+- **Ações removidas e bloqueadas:** `right_click`, `move_to`, `drag_and_drop`, `hotkey`, `navigate`.
 - **Bloqueio de código:** campos `code`, `script` ou `command` e padrões como `exec(`, `eval(`, `subprocess`, `os.system`, `shell`, `enable_local_env` são rejeitados antes de qualquer execução.
-- **Navegação:** apenas `https`, sem endereços IP literais, sem hosts privados/localhost e **fail-closed** quando `allowed_domains` está vazio.
+- **Domínios e campos:** URLs são validadas apenas por `validate_page_url` (`https`, sem IP literal, sem host privado e fail-closed sem `allowed_domains`); `type_text` exige `field_id` autorizado e bloqueia campos `password`.

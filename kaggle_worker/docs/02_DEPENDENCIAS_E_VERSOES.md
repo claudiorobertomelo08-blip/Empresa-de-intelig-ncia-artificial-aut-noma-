@@ -24,7 +24,7 @@ O ambiente isolado de preparação dispõe apenas de `Python 3.11.2`, sem `pip3`
 
 ## Fluxo de geração e manutenção do lockfile
 
-Em um ambiente Linux x86_64 com a mesma versão minor do Python da imagem Kaggle:
+Em um ambiente Linux x86_64 com **Python 3.11 (preferencial)** ou **3.12 (alternativa aceita)** — **Python 3.10 não é aceito** e `gui-agents==0.3.2` exige **Python < 3.13**:
 
 ```bash
 bash scripts/generate_lock.sh

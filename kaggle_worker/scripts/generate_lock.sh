@@ -2,8 +2,8 @@
 # Gera requirements.lock com versões transitivas fixadas e hashes SHA-256.
 #
 # ATENÇÃO:
-# - Execute SOMENTE em um ambiente Linux x86_64 com a mesma versão minor de Python
-#   da imagem Kaggle (confirmada pelo preflight.py).
+# - Execute SOMENTE em um ambiente Linux x86_64 com Python 3.11 (preferencial) ou 3.12
+#   (alternativa aceita). Python 3.10 NÃO é aceito; gui-agents==0.3.2 exige Python < 3.13.
 # - Requer `pip-tools` instalado apenas no ambiente de build (não no runtime).
 # - NÃO execute se não houver autorização explícita para acessar o PyPI.
 

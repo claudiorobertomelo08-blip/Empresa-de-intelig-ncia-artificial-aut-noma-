@@ -93,6 +93,13 @@
     "upload_to_gateway": true,
     "local_retention_checkpoints": 5
   },
+  "python_policy": {
+    "preferred": "3.11",
+    "accepted": ["3.11", "3.12"],
+    "rejected_below": "3.11",
+    "rejected_at_or_above": "3.13",
+    "constraint_reason": "Python 3.11 preferencial, 3.12 alternativo; gui-agents==0.3.2 exige <3.13 e Python 3.10 não é aceito."
+  },
   "gateway": {
     "base_url": "CONFIGURE_GATEWAY_HTTPS_URL",
     "api_version": "v1",
@@ -105,15 +112,21 @@
     "retry_backoff_seconds": 2.0,
     "heartbeat_interval_seconds": 30,
     "lease_renewal_margin_seconds": 60,
+    "required_contract_fields": [
+      "task_id",
+      "workflow_id",
+      "idempotency_key",
+      "attempt",
+      "lease_id",
+      "lease_generation"
+    ],
     "endpoints": {
-      "claim_task": "/v1/worker/tasks/claim",
-      "heartbeat": "/v1/worker/tasks/{task_id}/heartbeat",
-      "checkpoint": "/v1/worker/tasks/{task_id}/checkpoint",
-      "artifact": "/v1/worker/tasks/{task_id}/artifacts",
-      "complete": "/v1/worker/tasks/{task_id}/complete",
-      "block": "/v1/worker/tasks/{task_id}/block",
-      "fail": "/v1/worker/tasks/{task_id}/fail",
-      "release": "/v1/worker/tasks/{task_id}/release"
+      "claim": "/v1/worker/claim",
+      "heartbeat": "/v1/worker/heartbeat",
+      "checkpoint": "/v1/worker/checkpoint",
+      "complete": "/v1/worker/complete",
+      "fail": "/v1/worker/fail",
+      "release": "/v1/worker/release"
     }
   },
   "safety": {
@@ -123,6 +136,7 @@
     "stop_on_captcha": true,
     "stop_on_expired_session": true,
     "blocked_classification": "blocked_authorization",
+    "uncertain_effect_classification": "needs_reconciliation",
     "untrusted_web_content_cannot_modify_policy": true
   }
 }

@@ -2,21 +2,30 @@
   "schema_version": "1.0",
   "immutable_during_task": true,
   "allowed_actions": [
+    "screenshot",
     "click",
     "double_click",
+    "scroll",
+    "press_key",
+    "type_text",
+    "wait"
+  ],
+  "removed_actions": [
     "right_click",
     "move_to",
     "drag_and_drop",
-    "scroll",
-    "type_text",
-    "press_key",
     "hotkey",
-    "wait",
-    "navigate",
-    "screenshot",
-    "done",
-    "fail"
+    "navigate"
   ],
+  "double_click_policy": {
+    "authorized_by_default": false,
+    "require_explicit_task_authorization": true
+  },
+  "authorized_fields": {
+    "default_allowed_field_ids": [],
+    "require_field_id_for_type_text": true,
+    "deny_password_fields": true
+  },
   "forbidden_action_patterns": [
     "exec(",
     "eval(",
@@ -55,23 +64,6 @@
     "end",
     "pageup",
     "pagedown"
-  ],
-  "allowed_hotkeys": [
-    ["ctrl", "a"],
-    ["ctrl", "c"],
-    ["ctrl", "l"],
-    ["ctrl", "f"],
-    ["shift", "tab"],
-    ["alt", "left"]
-  ],
-  "forbidden_hotkeys": [
-    ["ctrl", "alt", "delete"],
-    ["ctrl", "alt", "t"],
-    ["ctrl", "shift", "i"],
-    ["ctrl", "shift", "j"],
-    ["alt", "f4"],
-    ["ctrl", "w"],
-    ["ctrl", "q"]
   ],
   "navigation": {
     "allowed_schemes": ["https"],
