@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,6 +12,28 @@ from typing import Any
 
 class BrowserError(RuntimeError):
     """Erro ao inicializar ou operar o Chromium headed."""
+
+
+_SAFE_FIELD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+_PLAYWRIGHT_KEY_MAP: dict[str, str] = {
+    "enter": "Enter",
+    "return": "Enter",
+    "tab": "Tab",
+    "escape": "Escape",
+    "esc": "Escape",
+    "backspace": "Backspace",
+    "delete": "Delete",
+    "space": "Space",
+    "up": "ArrowUp",
+    "down": "ArrowDown",
+    "left": "ArrowLeft",
+    "right": "ArrowRight",
+    "home": "Home",
+    "end": "End",
+    "pageup": "PageUp",
+    "pagedown": "PageDown",
+}
 
 
 @dataclass(frozen=True)
@@ -148,3 +172,80 @@ class HeadedChromiumSession:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+
+class PlaywrightActionBackend:
+    """Implementa `ActionBackend` operando sobre a MESMA `HeadedChromiumSession` e DISPLAY.
+
+    Nunca cria uma segunda sessão de navegador independente e nunca executa código arbitrário.
+    """
+
+    def __init__(
+        self,
+        session: HeadedChromiumSession,
+        *,
+        max_screenshot_bytes: int = 2_097_152,
+    ) -> None:
+        if not isinstance(session, HeadedChromiumSession):
+            raise BrowserError("PlaywrightActionBackend exige uma instância HeadedChromiumSession.")
+        if max_screenshot_bytes <= 0:
+            raise BrowserError("max_screenshot_bytes deve ser > 0.")
+        self.session = session
+        self.max_screenshot_bytes = int(max_screenshot_bytes)
+        self.screenshot_counter = 0
+
+    def _require_active_page(self) -> Any:
+        if self.session.page is None:
+            raise BrowserError("Página do Chromium não inicializada para executar ação.")
+        actual_display = os.environ.get("DISPLAY")
+        if actual_display != self.session.expected_display:
+            raise BrowserError(
+                f"Ação bloqueada: DISPLAY divergente "
+                f"(esperado={self.session.expected_display}, atual={actual_display!r})."
+            )
+        return self.session.page
+
+    def click(self, x: int, y: int, clicks: int = 1) -> None:
+        if isinstance(clicks, bool) or clicks not in (1, 2):
+            raise BrowserError(f"Quantidade de cliques não autorizada no backend: {clicks!r}.")
+        page = self._require_active_page()
+        page.mouse.click(int(x), int(y), click_count=int(clicks))
+
+    def scroll(self, x: int, y: int, delta_x: int, delta_y: int) -> None:
+        page = self._require_active_page()
+        page.mouse.move(int(x), int(y))
+        page.mouse.wheel(int(delta_x), int(delta_y))
+
+    def type_text(self, text: str, field_id: str) -> None:
+        cleaned_id = str(field_id or "").strip()
+        if not _SAFE_FIELD_ID_RE.fullmatch(cleaned_id):
+            raise BrowserError(f"field_id inválido para seletor Playwright: {cleaned_id!r}.")
+        page = self._require_active_page()
+        locator = page.locator(f'[data-field-id="{cleaned_id}"], [id="{cleaned_id}"]')
+        count = int(locator.count())
+        if count != 1:
+            raise BrowserError(
+                f"Campo autorizado '{cleaned_id}' não encontrado de forma única (matches={count})."
+            )
+        input_type = str(locator.get_attribute("type") or "").strip().lower()
+        if input_type == "password":
+            raise BrowserError("Digitação bloqueada em input[type=password].")
+        locator.fill(str(text))
+
+    def press_key(self, key: str) -> None:
+        normalized = str(key or "").strip().lower()
+        mapped = _PLAYWRIGHT_KEY_MAP.get(normalized)
+        if mapped is None:
+            raise BrowserError(f"Tecla não mapeada/permitida no backend Playwright: {key!r}.")
+        page = self._require_active_page()
+        page.keyboard.press(mapped)
+
+    def wait(self, seconds: float) -> None:
+        duration = max(0.0, float(seconds))
+        time.sleep(duration)
+
+    def screenshot(self) -> str:
+        # Confirma captura PNG válida na mesma sessão gráfica/navegador.
+        self.session.capture_screenshot_png_bytes(max_bytes=self.max_screenshot_bytes)
+        self.screenshot_counter += 1
+        return f"playwright_session_step_{self.screenshot_counter}.png"

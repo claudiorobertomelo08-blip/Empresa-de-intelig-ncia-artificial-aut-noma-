@@ -9,10 +9,10 @@ export const NOTION_URL = 'https://app.notion.com/p/442e4cae41fb81bd8e5cd919f775
 
 export const STATIC_TEST_SUMMARY = {
   pythonVersion: 'Python 3.11.2',
-  durationSeconds: '0.118s',
-  total: 44,
-  passed: 39,
-  skipped: 5,
+  durationSeconds: '0.136s',
+  total: 46,
+  passed: 40,
+  skipped: 6,
   failed: 0,
   bashSyntaxCheck: 'OK (3 scripts)',
   jsonValidation: 'OK (worker.config.json, allowlist.policy.json, kaggle_worker_base.ipynb)',
@@ -40,6 +40,7 @@ export const TEST_RECORDS: TestRecord[] = [
   { suite: 'test_checkpoint_resume', name: 'test_artifact_budget_limits', status: 'ok', note: 'Bloqueia excesso de screenshots/bytes por tarefa.' },
   { suite: 'test_checkpoint_resume', name: 'test_atomic_save_load_tamper_and_stale_attempt_overwrite_rejected', status: 'ok', note: 'Gravação atômica, bloqueio de overwrite por attempt/generation antigos e SHA-256.' },
   { suite: 'test_checkpoint_resume', name: 'test_cancel_requested_releases_saves_checkpoint_and_closes_adapter', status: 'ok', note: 'Cancelamento controlado salva checkpoint, libera lease e fecha adaptador.' },
+  { suite: 'test_checkpoint_resume', name: 'test_full_orchestration_structural_wiring_simulated_done_only', status: 'ok', note: 'Integração estrutural SIMULADA (DONE apenas): conecta os 8 componentes na mesma HeadedChromiumSession, zero ações mutáveis e teardown limpo.' },
   { suite: 'test_checkpoint_resume', name: 'test_idempotency_skips_already_executed_step_on_resume', status: 'ok', note: 'Passo já registrado com idempotency_key não é reexecutado na retomada.' },
   { suite: 'test_checkpoint_resume', name: 'test_missing_or_invalid_screenshot_stops_task_without_calling_predict', status: 'ok', note: 'None, ref textual, bytes corrompidos ou erro de captura encerram com screenshot_capture_invalid sem chamar predict().' },
   { suite: 'test_checkpoint_resume', name: 'test_runner_stops_on_blocked_authorization_with_full_contract', status: 'ok', note: 'Para em login/senha preservando os 6 campos de contrato.' },
@@ -50,14 +51,15 @@ export const TEST_RECORDS: TestRecord[] = [
   { suite: 'test_config_and_contracts', name: 'test_default_config_matches_consolidated_architecture', status: 'ok', note: '1920x1080, headed, enable_local_env=false, Python 3.11/3.12.' },
   { suite: 'test_config_and_contracts', name: 'test_exact_six_official_gateway_routes', status: 'ok', note: 'Confirma exatamente POST /v1/worker/{claim,heartbeat,checkpoint,complete,fail,release}.' },
   { suite: 'test_config_and_contracts', name: 'test_gateway_requires_https_and_exact_endpoints', status: 'ok', note: 'Recusa HTTP puro e qualquer rota fora do contrato oficial.' },
-  { suite: 'test_config_and_contracts', name: 'test_notebook_json_and_python_cells_parse', status: 'ok', note: 'Notebook nbformat v4 válido, células compiláveis e ligado à fábrica real + captura PNG.' },
+  { suite: 'test_config_and_contracts', name: 'test_notebook_json_and_python_cells_parse', status: 'ok', note: 'Notebook nbformat v4 válido, células compiláveis e run_task() ligado com PlaywrightActionBackend.' },
   { suite: 'test_config_and_contracts', name: 'test_python_version_policy_matrix', status: 'ok', note: '3.11 preferencial, 3.12 aceito; 3.9, 3.10, 3.13 e 3.14 rejeitados.' },
   { suite: 'test_config_and_contracts', name: 'test_rejects_enable_local_env_and_direct_postgres', status: 'ok', note: 'ConfigValidationError em enable_local_env=true ou postgresql://.' },
   { suite: 'test_config_and_contracts', name: 'test_requirements_in_contains_exact_direct_pins', status: 'ok', note: 'Confirma gui-agents==0.3.2, playwright==1.66.1 e PyVirtualDisplay==3.0.' },
   { suite: 'test_environment_integration', name: 'test_agent_s3_imports_and_version', status: 'skipped', note: 'Aguarda instalação real do requirements.lock no Kaggle.' },
   { suite: 'test_environment_integration', name: 'test_chromium_headed_shares_same_display', status: 'skipped', note: 'Aguarda sessão Linux com Xvfb + Playwright (KW_RUN_INTEGRATION_TESTS=1).' },
   { suite: 'test_environment_integration', name: 'test_preflight_runs_without_error', status: 'ok', note: 'Preflight verifica python_accepted e python_preferred.' },
-  { suite: 'test_environment_integration', name: 'test_real_agent_s3_sdk_end_to_end_pipeline', status: 'skipped', note: 'PENDENTE (ZERO mocks): exige KW_RUN_REAL_SDK_TEST=1 com SDK 0.3.2, Xvfb/Chromium, endpoints HTTPS, credenciais e GPU.' },
+  { suite: 'test_environment_integration', name: 'test_real_agent_s3_sdk_end_to_end_pipeline', status: 'skipped', note: 'PENDENTE (ZERO mocks): exige KW_RUN_REAL_SDK_TEST=1 com SDK 0.3.2, endpoints separados, credenciais e GPU.' },
+  { suite: 'test_environment_integration', name: 'test_real_browser_orchestration_without_mutating_actions', status: 'skipped', note: 'PENDENTE (ambiente Linux): Xvfb + Chromium + PlaywrightActionBackend com DONE simulado (KW_RUN_INTEGRATION_TESTS=1).' },
   { suite: 'test_environment_integration', name: 'test_xvfb_resolution_and_pyautogui_capture', status: 'skipped', note: 'Aguarda sessão Linux com Xvfb + PyAutoGUI (KW_RUN_INTEGRATION_TESTS=1).' },
   { suite: 'test_safety_and_auth', name: 'test_allows_normal_public_page', status: 'ok', note: 'Página pública comum não gera falso bloqueio.' },
   { suite: 'test_safety_and_auth', name: 'test_detects_login_mfa_captcha_and_expired_session', status: 'ok', note: 'Classifica login, MFA, CAPTCHA, sessão expirada e campo senha como blocked_authorization.' },
@@ -99,12 +101,17 @@ export const IMPLEMENTATION_MATRIX = [
     scope: 'build_agent_s3_adapter_from_config -> from_installed_sdk -> create_agent_s3_sdk_client; bounds, bool, aliases, max_raw_action_chars',
   },
   {
+    item: 'Orquestração completa run_task() na mesma sessão Playwright',
+    status: 'Implementado',
+    scope: 'PlaywrightActionBackend + HeadedChromiumSession + snapshot_provider + PNG bytes + AgentS3SessionAdapter + AllowlistExecutor + EpisodicWorkerRunner + GatewayClient',
+  },
+  {
     item: 'Política Python 3.11 preferencial / 3.12 aceito',
     status: 'Implementado',
     scope: 'Preflight, config, notebook, generate_lock.sh, verify_lock.sh e docs rejeitam Python 3.10 e >=3.13',
   },
   {
-    item: 'Teste real gui-agents==0.3.2 (sem mocks)',
+    item: 'Teste real gui-agents==0.3.2 (sem mocks, sem ações mutáveis)',
     status: 'Pendente',
     scope: 'Preparado em test_real_agent_s3_sdk_end_to_end_pipeline (KW_RUN_REAL_SDK_TEST=1); aguarda Kaggle/endpoints/GPU',
   },
@@ -114,7 +121,7 @@ export const IMPLEMENTATION_MATRIX = [
     scope: 'Ambiente atual não tem pip3 nem acesso ao PyPI; gerar em Python 3.11 ou 3.12',
   },
   {
-    item: 'Testes reais de Xvfb, PyAutoGUI, Chromium e smoke público',
+    item: 'Testes reais de Xvfb, PyAutoGUI, Chromium, orquestração DONE e smoke público',
     status: 'Pendente',
     scope: 'Permanecem skipped conforme limites da autorização',
   },
@@ -127,9 +134,9 @@ export const IMPLEMENTATION_MATRIX = [
 
 export const INCOMPATIBILITIES = [
   {
-    title: 'Testes unitários simulados não comprovam SDK real',
+    title: 'Testes unitários e estruturais simulados não comprovam SDK real',
     detail:
-      'Os 39 testes aprovados validam contratos e segurança com objetos simulados. A execução real de AgentS3/OSWorldACI sem mocks permanece pendente em KW_RUN_REAL_SDK_TEST=1.',
+      'Os 40 testes aprovados validam contratos, segurança e ligação estrutural (DONE simulado) com objetos em memória. Execução real de AgentS3/OSWorldACI permanece pendente em KW_RUN_REAL_SDK_TEST=1.',
   },
   {
     title: 'Compatibilidade de playwright==1.66.1 e gui-agents==0.3.2 não verificada',

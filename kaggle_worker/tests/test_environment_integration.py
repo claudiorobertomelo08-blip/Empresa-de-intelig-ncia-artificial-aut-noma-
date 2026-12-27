@@ -60,6 +60,106 @@ class TestEnvironmentIntegration(unittest.TestCase):
                 png_bytes = browser.capture_screenshot_png_bytes()
                 self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
 
+    @unittest.skipUnless(
+        RUN_ENV_TESTS,
+        "PENDENTE (ambiente Linux): orquestração real com Xvfb + Chromium + PlaywrightActionBackend "
+        "(resposta DONE simulada, zero ações mutáveis) exige KW_RUN_INTEGRATION_TESTS=1.",
+    )
+    def test_real_browser_orchestration_without_mutating_actions(self) -> None:
+        """Valida ambiente Linux + navegador real com SDK SIMULADO retornando apenas DONE.
+
+        NÃO comprova integração real com `gui-agents==0.3.2` (use `test_real_agent_s3_sdk_end_to_end_pipeline`).
+        """
+        import tempfile
+        from kaggle_worker.browser import PlaywrightActionBackend
+        from kaggle_worker.checkpoint import CheckpointStore
+        from kaggle_worker.gateway_client import GatewayClient, GatewayConfig, LeaseIdentity
+        from kaggle_worker.worker_runner import EpisodicWorkerRunner, TaskLease
+
+        class _DoneOnlySimulatedSDK:
+            def __init__(self) -> None:
+                self.received_png: bytes | None = None
+
+            def reset(self) -> None:
+                pass
+
+            def predict(self, instruction: str, observation: dict) -> tuple[dict, list]:
+                self.received_png = observation.get("screenshot")
+                return {"reason": "teste estrutural sem acoes mutaveis"}, ["DONE"]
+
+        worker_cfg = load_worker_config(ROOT / "config" / "worker.config.json", require_resolved_endpoints=False)
+        policy = load_allowlist_policy(ROOT / "config" / "allowlist.policy.json")
+        fake_sdk = _DoneOnlySimulatedSDK()
+        params = build_agent_s3_engine_params(
+            main_model_id="CONFIGURE_MAIN_MODEL_ID",
+            main_endpoint_url="CONFIGURE_MAIN_MODEL_HTTPS_ENDPOINT",
+            grounding_model_id="UI-TARS-1.5-7B",
+            grounding_endpoint_url="CONFIGURE_GROUNDING_HTTPS_ENDPOINT",
+            display_width=worker_cfg.display_width,
+            display_height=worker_cfg.display_height,
+            platform=str(worker_cfg.raw["agent_s3"]["platform"]),
+        )
+        adapter = AgentS3SessionAdapter(fake_sdk, engine_params=params)
+        max_png = int(worker_cfg.raw["artifacts_and_logs"]["max_screenshot_bytes"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            gw = GatewayClient(
+                GatewayConfig(
+                    base_url=worker_cfg.raw["gateway"]["base_url"],
+                    worker_id="env-orch-test",
+                    endpoints=worker_cfg.raw["gateway"]["endpoints"],
+                ),
+                dry_run=True,
+            )
+            runner = EpisodicWorkerRunner(
+                policy=policy,
+                checkpoint_store=CheckpointStore(base / "ckpts", base / "arts"),
+                gateway=gw,
+                max_screenshot_bytes=max_png,
+            )
+            task = TaskLease(
+                identity=LeaseIdentity(
+                    task_id="env-orch-001",
+                    workflow_id="wf-env-orch",
+                    idempotency_key="idem-env-orch-001",
+                    attempt=1,
+                    lease_id="lease-env-orch-1",
+                    lease_generation=1,
+                ),
+                instruction="Ler estado da pagina atual e retornar DONE sem acoes mutaveis.",
+                allowed_domains=list(policy["navigation"]["smoke_test_public_domains"]),
+                allowed_field_ids=[],
+                allow_double_click=False,
+                max_steps=2,
+                max_duration_seconds=30,
+            )
+            with VirtualDisplaySession(
+                width=worker_cfg.display_width,
+                height=worker_cfg.display_height,
+                color_depth=24,
+            ) as disp:
+                bcfg = BrowserRuntimeConfig(
+                    width=worker_cfg.display_width,
+                    height=worker_cfg.display_height,
+                    headless=False,
+                )
+                with HeadedChromiumSession(bcfg, expected_display=disp.display_env or "") as browser:
+                    backend = PlaywrightActionBackend(browser, max_screenshot_bytes=max_png)
+                    outcome = runner.run_task(
+                        task,
+                        backend=backend,
+                        snapshot_provider=browser.read_page_snapshot,
+                        agent_adapter=adapter,
+                        screenshot_bytes_provider=lambda: browser.capture_screenshot_png_bytes(
+                            max_bytes=max_png
+                        ),
+                    )
+                    self.assertEqual(outcome.status, "completed")
+                    self.assertIsInstance(fake_sdk.received_png, bytes)
+                    self.assertTrue(fake_sdk.received_png.startswith(b"\x89PNG\r\n\x1a\n"))
+                    self.assertTrue(adapter.closed)
+
     @unittest.skipUnless(RUN_ENV_TESTS, "Import check real do Agent S3 aguarda instalação do lockfile no Kaggle.")
     def test_agent_s3_imports_and_version(self) -> None:
         result = check_agent_s3_imports(
@@ -77,6 +177,7 @@ class TestEnvironmentIntegration(unittest.TestCase):
     def test_real_agent_s3_sdk_end_to_end_pipeline(self) -> None:
         """Validação REAL (ZERO mocks) dos 8 passos do ciclo completo do Agent S3.
 
+        Não executa ações mutáveis externas: apenas valida a decisão pela allowlist.
         Classifica explicitamente como pendente (`skipTest`) se endpoint, credencial ou GPU
         estiverem ausentes, sem nunca simular sucesso com objetos fake.
         """
@@ -114,6 +215,7 @@ class TestEnvironmentIntegration(unittest.TestCase):
         from gui_agents.s3.agents.agent_s import AgentS3  # type: ignore[import-not-found]
         from gui_agents.s3.agents.grounding import OSWorldACI  # type: ignore[import-not-found]
 
+        # 4) Endpoints separados explicitamente configurados e flags de segurança preservadas.
         engine_params = build_agent_s3_engine_params(
             main_model_id=main_spec.model_id,
             main_endpoint_url=main_spec.endpoint_url,
@@ -123,6 +225,11 @@ class TestEnvironmentIntegration(unittest.TestCase):
             display_height=worker_cfg.display_height,
             platform=str(worker_cfg.raw["agent_s3"]["platform"]),
         )
+        self.assertIsNone(engine_params["safety_flags"]["env"])
+        self.assertFalse(engine_params["safety_flags"]["enable_local_env"])
+        self.assertFalse(engine_params["safety_flags"]["execute_model_code"])
+        self.assertEqual(engine_params["engine_params"]["base_url"], main_spec.endpoint_url)
+        self.assertEqual(engine_params["engine_params_for_grounding"]["base_url"], grounding_spec.endpoint_url)
         main_ep = dict(engine_params["engine_params"], api_key=main_api_key)
         ground_ep = dict(engine_params["engine_params_for_grounding"], api_key=ground_api_key)
 
@@ -135,7 +242,6 @@ class TestEnvironmentIntegration(unittest.TestCase):
             width=worker_cfg.display_width,
             height=worker_cfg.display_height,
         )
-        # 4) Construção real do AgentS3.
         real_agent = AgentS3(
             main_ep,
             grounding_agent,
@@ -160,7 +266,7 @@ class TestEnvironmentIntegration(unittest.TestCase):
             allow_double_click=False,
         )
 
-        # 5, 6, 7 e 8) Screenshot PNG real -> predict() real -> tradução AST segura -> allowlist.
+        # 5, 6, 7 e 8) Screenshot PNG real -> predict() real -> tradução AST segura -> allowlist (sem executar ação mutável).
         with VirtualDisplaySession(
             width=worker_cfg.display_width,
             height=worker_cfg.display_height,
@@ -191,6 +297,7 @@ class TestEnvironmentIntegration(unittest.TestCase):
                 finally:
                     adapter.close()
                 self.assertIn(decision.kind, ("action", "done", "fail"))
+                self.assertIn(decision.source_format, ("pyautogui_ast", "sentinel", "structured_dict"))
                 if decision.kind == "action":
                     cmd = executor.validate(decision.action_payload or {})
                     self.assertIn(cmd.action, executor.allowed_actions)

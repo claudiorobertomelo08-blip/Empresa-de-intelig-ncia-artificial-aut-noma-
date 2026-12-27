@@ -469,6 +469,183 @@ class TestCheckpointAndResume(unittest.TestCase):
                     self.assertEqual(sdk.predict_calls, 0)
                     self.assertTrue(adapter.closed)
 
+    def test_full_orchestration_structural_wiring_simulated_done_only(self) -> None:
+        """TESTE SIMULADO DE INTEGRAÇÃO ESTRUTURAL (não valida SDK real nem Chromium/Xvfb reais).
+
+        Conecta todos os componentes reais de orquestração sobre uma única instância
+        `HeadedChromiumSession` com página em memória e SDK fake retornando apenas `DONE`.
+        """
+        import os
+        from kaggle_worker.browser import (
+            BrowserError,
+            BrowserRuntimeConfig,
+            HeadedChromiumSession,
+            PlaywrightActionBackend,
+        )
+
+        class _FakeLocator:
+            def __init__(self, count: int = 0, text: str = "", input_type: str = "text") -> None:
+                self._count = count
+                self._text = text
+                self._input_type = input_type
+                self.filled: list[str] = []
+
+            def count(self) -> int:
+                return self._count
+
+            def inner_text(self, timeout: int = 3000) -> str:
+                return self._text
+
+            def get_attribute(self, name: str) -> str:
+                return self._input_type if name == "type" else ""
+
+            def fill(self, value: str) -> None:
+                self.filled.append(value)
+
+        class _FakeMouse:
+            def __init__(self) -> None:
+                self.clicks: list[tuple] = []
+                self.moves: list[tuple] = []
+                self.wheels: list[tuple] = []
+
+            def click(self, x: int, y: int, click_count: int = 1) -> None:
+                self.clicks.append((x, y, click_count))
+
+            def move(self, x: int, y: int) -> None:
+                self.moves.append((x, y))
+
+            def wheel(self, dx: int, dy: int) -> None:
+                self.wheels.append((dx, dy))
+
+        class _FakeKeyboard:
+            def __init__(self) -> None:
+                self.presses: list[str] = []
+
+            def press(self, key: str) -> None:
+                self.presses.append(key)
+
+        class _FakePage:
+            def __init__(self) -> None:
+                self.url = "https://example.com/"
+                self.mouse = _FakeMouse()
+                self.keyboard = _FakeKeyboard()
+                self.screenshot_calls = 0
+                self.pw_locator = _FakeLocator(count=1, input_type="password")
+
+            def title(self) -> str:
+                return "Example Domain"
+
+            def screenshot(self, *, type: str = "png") -> bytes:
+                self.screenshot_calls += 1
+                assert type == "png"
+                return _make_valid_png_bytes(4, 4)
+
+            def locator(self, selector: str) -> _FakeLocator:
+                if selector == 'input[type="password"]':
+                    return _FakeLocator(count=0)
+                if selector == "body":
+                    return _FakeLocator(count=1, text="Example Domain content")
+                if "secret_pw" in selector:
+                    return self.pw_locator
+                return _FakeLocator(count=0)
+
+        class _FakeBrowser:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeContext:
+            def __init__(self) -> None:
+                self.browser = _FakeBrowser()
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        prev_display = os.environ.get("DISPLAY")
+        os.environ["DISPLAY"] = ":99"
+        try:
+            session = HeadedChromiumSession(
+                BrowserRuntimeConfig(width=1920, height=1080, headless=False),
+                expected_display=":99",
+            )
+            fake_page = _FakePage()
+            fake_ctx = _FakeContext()
+            session._context = fake_ctx
+            session.page = fake_page
+
+            backend = PlaywrightActionBackend(session, max_screenshot_bytes=1024 * 1024)
+            self.assertIs(backend.session, session)
+            self.assertIs(backend.session.page, fake_page)
+
+            # Proteções do backend: seletor inseguro e campo password bloqueados.
+            with self.assertRaises(BrowserError):
+                backend.type_text("x", "bad\"]")
+            with self.assertRaises(BrowserError):
+                backend.type_text("x", "secret_pw")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                store = CheckpointStore(base / "ckpts", base / "arts")
+                runner = EpisodicWorkerRunner(
+                    policy=self.policy,
+                    checkpoint_store=store,
+                    gateway=self._make_gateway(),
+                )
+                sdk = _ScriptedSDK([({"reason": "pagina valida, sem acao mutavel"}, ["DONE"])])
+                params = build_agent_s3_engine_params(
+                    main_model_id="CONFIGURE_MAIN_MODEL_ID",
+                    main_endpoint_url="CONFIGURE_MAIN_MODEL_HTTPS_ENDPOINT",
+                    grounding_model_id="UI-TARS-1.5-7B",
+                    grounding_endpoint_url="CONFIGURE_GROUNDING_HTTPS_ENDPOINT",
+                )
+                adapter = AgentS3SessionAdapter(sdk, engine_params=params)
+                task = TaskLease(
+                    identity=_make_identity(attempt=1, lease_id="lease-orch", lease_generation=1),
+                    instruction="Observar pagina publica e concluir sem acoes mutaveis.",
+                    allowed_domains=["example.com"],
+                    allowed_field_ids=[],
+                    allow_double_click=False,
+                    max_steps=3,
+                    max_duration_seconds=30,
+                )
+                try:
+                    outcome = runner.run_task(
+                        task,
+                        backend=backend,
+                        snapshot_provider=session.read_page_snapshot,
+                        agent_adapter=adapter,
+                        screenshot_bytes_provider=lambda: session.capture_screenshot_png_bytes(
+                            max_bytes=1024 * 1024
+                        ),
+                    )
+                finally:
+                    session.close()
+
+                self.assertEqual(outcome.status, "completed")
+                self.assertEqual(outcome.classification, "ok")
+                self.assertFalse(outcome.reused_live_session)
+                self.assertEqual(sdk.predict_calls, 1)
+                self.assertIsInstance(sdk.received_screenshots[0], bytes)
+                self.assertTrue(sdk.received_screenshots[0].startswith(b"\x89PNG\r\n\x1a\n"))
+                # Nenhuma ação mutável disparada no navegador.
+                self.assertEqual(fake_page.mouse.clicks, [])
+                self.assertEqual(fake_page.mouse.wheels, [])
+                self.assertEqual(fake_page.keyboard.presses, [])
+                # Mesma sessão utilizada e encerrada corretamente.
+                self.assertGreaterEqual(fake_page.screenshot_calls, 1)
+                self.assertTrue(adapter.closed)
+                self.assertTrue(fake_ctx.closed)
+                self.assertTrue(fake_ctx.browser.closed)
+                self.assertIsNone(session.page)
+        finally:
+            if prev_display is None:
+                os.environ.pop("DISPLAY", None)
+            else:
+                os.environ["DISPLAY"] = prev_display
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -169,8 +169,13 @@ class TestConfigAndContracts(unittest.TestCase):
                 src = "".join(cell["source"])
                 compile(src, f"{nb_path.name}#cell-{idx}", "exec")
         self.assertIn("build_agent_s3_adapter_from_config", nb_text)
+        self.assertIn("PlaywrightActionBackend", nb_text)
+        self.assertIn("snapshot_provider", nb_text)
         self.assertIn("capture_screenshot_png_bytes", nb_text)
+        self.assertIn("capture_png_from_active_browser", nb_text)
         self.assertIn("EpisodicWorkerRunner", nb_text)
+        self.assertIn("run_orchestrated_task", nb_text)
+        self.assertIn("worker_runner.run_task(", nb_text)
 
 
 if __name__ == "__main__":
