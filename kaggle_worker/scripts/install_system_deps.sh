@@ -5,7 +5,9 @@
 
 set -euo pipefail
 
-DRY_RUN="${DRY_RUN:-0}"
+# Fail-closed: por padrão executa apenas verificação (DRY_RUN=1).
+# O notebook-base passa DRY_RUN=0 explicitamente quando RUN_SYSTEM_INSTALL=True e SAFE_PREP_MODE=False.
+DRY_RUN="${DRY_RUN:-1}"
 
 SYSTEM_PACKAGES=(
   "xvfb"

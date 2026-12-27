@@ -621,22 +621,42 @@ class TestCheckpointAndResume(unittest.TestCase):
                             max_bytes=1024 * 1024
                         ),
                     )
+                    self.assertEqual(outcome.status, "completed")
+                    self.assertEqual(outcome.classification, "ok")
+                    self.assertFalse(outcome.reused_live_session)
+                    self.assertEqual(sdk.predict_calls, 1)
+                    self.assertIsInstance(sdk.received_screenshots[0], bytes)
+                    self.assertTrue(sdk.received_screenshots[0].startswith(b"\x89PNG\r\n\x1a\n"))
+                    # Nenhuma ação mutável disparada no navegador durante run_task().
+                    self.assertEqual(fake_page.mouse.clicks, [])
+                    self.assertEqual(fake_page.mouse.wheels, [])
+                    self.assertEqual(fake_page.keyboard.presses, [])
+                    # Mesma sessão utilizada e adaptador encerrado corretamente.
+                    self.assertGreaterEqual(fake_page.screenshot_calls, 1)
+                    self.assertTrue(adapter.closed)
+
+                    # Validações diretas do contrato de PlaywrightActionBackend (antes do close).
+                    with self.assertRaises(BrowserError):
+                        backend.click(10, 20, clicks=3)
+                    with self.assertRaises(BrowserError):
+                        backend.click(10, 20, clicks=True)
+                    with self.assertRaises(BrowserError):
+                        backend.press_key("ctrl+c")
+                    os.environ["DISPLAY"] = ":42"
+                    try:
+                        with self.assertRaises(BrowserError):
+                            backend.click(10, 20)
+                    finally:
+                        os.environ["DISPLAY"] = ":99"
+                    shot_ref = backend.screenshot()
+                    self.assertTrue(shot_ref.startswith("playwright_session_step_"))
+                    backend.scroll(10, 20, 0, 120)
+                    backend.press_key("enter")
+                    self.assertEqual(fake_page.mouse.wheels, [(0, 120)])
+                    self.assertEqual(fake_page.keyboard.presses, ["Enter"])
                 finally:
                     session.close()
 
-                self.assertEqual(outcome.status, "completed")
-                self.assertEqual(outcome.classification, "ok")
-                self.assertFalse(outcome.reused_live_session)
-                self.assertEqual(sdk.predict_calls, 1)
-                self.assertIsInstance(sdk.received_screenshots[0], bytes)
-                self.assertTrue(sdk.received_screenshots[0].startswith(b"\x89PNG\r\n\x1a\n"))
-                # Nenhuma ação mutável disparada no navegador.
-                self.assertEqual(fake_page.mouse.clicks, [])
-                self.assertEqual(fake_page.mouse.wheels, [])
-                self.assertEqual(fake_page.keyboard.presses, [])
-                # Mesma sessão utilizada e encerrada corretamente.
-                self.assertGreaterEqual(fake_page.screenshot_calls, 1)
-                self.assertTrue(adapter.closed)
                 self.assertTrue(fake_ctx.closed)
                 self.assertTrue(fake_ctx.browser.closed)
                 self.assertIsNone(session.page)

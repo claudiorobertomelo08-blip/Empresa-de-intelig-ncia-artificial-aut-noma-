@@ -9,7 +9,7 @@ export const NOTION_URL = 'https://app.notion.com/p/442e4cae41fb81bd8e5cd919f775
 
 export const STATIC_TEST_SUMMARY = {
   pythonVersion: 'Python 3.11.2',
-  durationSeconds: '0.136s',
+  durationSeconds: '0.139s',
   total: 46,
   passed: 40,
   skipped: 6,
@@ -40,7 +40,7 @@ export const TEST_RECORDS: TestRecord[] = [
   { suite: 'test_checkpoint_resume', name: 'test_artifact_budget_limits', status: 'ok', note: 'Bloqueia excesso de screenshots/bytes por tarefa.' },
   { suite: 'test_checkpoint_resume', name: 'test_atomic_save_load_tamper_and_stale_attempt_overwrite_rejected', status: 'ok', note: 'Gravação atômica, bloqueio de overwrite por attempt/generation antigos e SHA-256.' },
   { suite: 'test_checkpoint_resume', name: 'test_cancel_requested_releases_saves_checkpoint_and_closes_adapter', status: 'ok', note: 'Cancelamento controlado salva checkpoint, libera lease e fecha adaptador.' },
-  { suite: 'test_checkpoint_resume', name: 'test_full_orchestration_structural_wiring_simulated_done_only', status: 'ok', note: 'Integração estrutural SIMULADA (DONE apenas): conecta os 8 componentes na mesma HeadedChromiumSession, zero ações mutáveis e teardown limpo.' },
+  { suite: 'test_checkpoint_resume', name: 'test_full_orchestration_structural_wiring_simulated_done_only', status: 'ok', note: 'Integração estrutural SIMULADA (DONE apenas): conecta os 8 componentes na mesma HeadedChromiumSession, zero ações mutáveis, validações PlaywrightActionBackend (clicks, teclas, DISPLAY, scroll, screenshot) e teardown limpo.' },
   { suite: 'test_checkpoint_resume', name: 'test_idempotency_skips_already_executed_step_on_resume', status: 'ok', note: 'Passo já registrado com idempotency_key não é reexecutado na retomada.' },
   { suite: 'test_checkpoint_resume', name: 'test_missing_or_invalid_screenshot_stops_task_without_calling_predict', status: 'ok', note: 'None, ref textual, bytes corrompidos ou erro de captura encerram com screenshot_capture_invalid sem chamar predict().' },
   { suite: 'test_checkpoint_resume', name: 'test_runner_stops_on_blocked_authorization_with_full_contract', status: 'ok', note: 'Para em login/senha preservando os 6 campos de contrato.' },
@@ -147,6 +147,11 @@ export const INCOMPATIBILITIES = [
     title: 'Ações de navegador sem garantia exactly-once',
     detail:
       'Timeouts ou falhas após despacho de ações mutáveis são classificados como needs_reconciliation para impedir repetição cega.',
+  },
+  {
+    title: 'Sandbox Linux gVisor sem pip, Xvfb, Chromium, GPU ou Secrets',
+    detail:
+      'Ambiente atual (Linux 4.19.0 gVisor, Python 3.11.2) tem zero pacotes de terceiros e não possui pip, Xvfb, scrot, Chromium, PyAutoGUI nem variáveis KW_*. scripts/install_system_deps.sh agora usa DRY_RUN=1 por padrão (fail-closed).',
   },
   {
     title: 'Política Python bloqueia 3.10 e >=3.13',
