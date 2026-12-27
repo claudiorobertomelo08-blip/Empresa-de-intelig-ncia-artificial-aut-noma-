@@ -14,6 +14,7 @@ SYSTEM_PACKAGES=(
   "x11-utils"
   "xauth"
   "scrot"
+  "gnome-screenshot"
   "python3-tk"
   "python3-dev"
   "libglib2.0-0"

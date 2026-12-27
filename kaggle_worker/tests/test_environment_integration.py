@@ -41,6 +41,11 @@ class TestEnvironmentIntegration(unittest.TestCase):
         self.assertIsInstance(report.python_accepted, bool)
         self.assertIsInstance(report.python_preferred, bool)
         self.assertIsInstance(report.blocking_issues, list)
+        for binary in ("Xvfb", "scrot", "gnome-screenshot", "xauth"):
+            self.assertIn(binary, report.binaries)
+        install_script = (ROOT / "scripts" / "install_system_deps.sh").read_text(encoding="utf-8")
+        self.assertIn('"gnome-screenshot"', install_script)
+        self.assertIn('DRY_RUN="${DRY_RUN:-1}"', install_script)
 
     @unittest.skipUnless(RUN_ENV_TESTS, "Execução real de Xvfb/PyAutoGUI desabilitada (KW_RUN_INTEGRATION_TESTS!=1).")
     def test_xvfb_resolution_and_pyautogui_capture(self) -> None:

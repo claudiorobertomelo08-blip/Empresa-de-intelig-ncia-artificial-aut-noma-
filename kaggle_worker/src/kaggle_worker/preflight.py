@@ -145,6 +145,7 @@ def run_preflight(target_dir: str | Path = "/kaggle/working") -> PreflightReport
         "Xvfb": shutil.which("Xvfb") is not None,
         "xdpyinfo": shutil.which("xdpyinfo") is not None,
         "scrot": shutil.which("scrot") is not None,
+        "gnome-screenshot": shutil.which("gnome-screenshot") is not None,
         "xauth": shutil.which("xauth") is not None,
         "chromium": (
             shutil.which("chromium") is not None
@@ -196,7 +197,7 @@ def run_preflight(target_dir: str | Path = "/kaggle/working") -> PreflightReport
     if ram_total_mb is not None and ram_total_mb < 4096:
         warnings.append(f"RAM total abaixo de 4096 MB ({ram_total_mb} MB).")
 
-    for binary in ("Xvfb", "scrot", "xauth"):
+    for binary in ("Xvfb", "scrot", "gnome-screenshot", "xauth"):
         if not binaries[binary]:
             blocking_issues.append(f"Binário de sistema ausente: {binary}.")
 
