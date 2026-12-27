@@ -1,8 +1,13 @@
 name: Validate Kaggle Worker (Manual Review Only)
 
 # Draft isolado para revisão do fundador (Opção B).
+# Localização atual (quarentena — não ativo):
+#   github_actions_draft/.github/workflows/validate_kaggle_worker.yml
+#   github_actions_draft/scripts/ci/kaggle_auth_probe.py
 # Destino futuro no repositório oficial (somente após aprovação):
 #   .github/workflows/validate_kaggle_worker.yml
+#   scripts/ci/kaggle_auth_probe.py
+#   (ao promover, altere KAGGLE_AUTH_PROBE_SCRIPT para "scripts/ci/kaggle_auth_probe.py")
 #
 # Garantias de segurança:
 # - Disparo exclusivamente manual (`workflow_dispatch`).
@@ -44,7 +49,7 @@ on:
         required: true
         default: false
       run_agent_s3_real_sdk_test:
-        description: "Tentar test_real_agent_s3_sdk_end_to_end_pipeline (pula se endpoints/credenciais/GPU ausentes; sem custos)"
+        description: "Tentar test_real_agent_s3_sdk_end_to_end_pipeline (exige run_linux_gui_tests=true; pula se endpoints/credenciais/GPU ausentes; sem custos)"
         type: boolean
         required: true
         default: false
@@ -66,6 +71,7 @@ jobs:
       PYTHONUNBUFFERED: "1"
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
       KW_EVIDENCE_DIR: "evidence"
+      KAGGLE_AUTH_PROBE_SCRIPT: "github_actions_draft/scripts/ci/kaggle_auth_probe.py"
 
     steps:
       - name: Checkout official main (read-only, no persisted token)
@@ -157,7 +163,11 @@ jobs:
         run: |
           set +x
           set -euo pipefail
-          python3 scripts/ci/kaggle_auth_probe.py | tee "${KW_EVIDENCE_DIR}/kaggle_auth_probe.txt"
+          if [[ ! -f "${KAGGLE_AUTH_PROBE_SCRIPT}" ]]; then
+            echo "[erro] Script de sonda não encontrado: ${KAGGLE_AUTH_PROBE_SCRIPT}" >&2
+            exit 1
+          fi
+          python3 "${KAGGLE_AUTH_PROBE_SCRIPT}" | tee "${KW_EVIDENCE_DIR}/kaggle_auth_probe.txt"
 
       - name: Generate and verify requirements.lock with real SHA-256 hashes
         if: ${{ inputs.generate_requirements_lock }}
@@ -203,6 +213,12 @@ jobs:
                   print(f"{pkg}=MISSING")
           PY
           rm -rf .venv-runtime
+
+      - name: Notice if real SDK test requested without Linux GUI tests
+        if: ${{ inputs.run_agent_s3_real_sdk_test && !inputs.run_linux_gui_tests }}
+        run: |
+          set -euo pipefail
+          echo "::notice::run_agent_s3_real_sdk_test=true ignorado porque run_linux_gui_tests=false."
 
       - name: Write validation summary (no secrets)
         if: always()
