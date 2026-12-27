@@ -53,13 +53,20 @@ class BrowserRuntimeConfig:
 class HeadedChromiumSession:
     """Gerencia ciclo de vida do Chromium headed garantindo isolamento entre tarefas."""
 
-    def __init__(self, config: BrowserRuntimeConfig, expected_display: str) -> None:
+    def __init__(
+        self,
+        config: BrowserRuntimeConfig,
+        expected_display: str,
+        *,
+        expected_xauthority: str | None = None,
+    ) -> None:
         if config.headless is not False:
             raise BrowserError("Política exige Chromium em modo headed (headless=False).")
         if not expected_display:
             raise BrowserError("DISPLAY virtual esperado não foi informado.")
         self.config = config
         self.expected_display = expected_display
+        self.expected_xauthority = expected_xauthority
         self._playwright: Any = None
         self._context: Any = None
         self.page: Any = None
@@ -71,6 +78,18 @@ class HeadedChromiumSession:
                 f"Chromium deve compartilhar o mesmo DISPLAY do Xvfb "
                 f"(esperado={self.expected_display}, atual={actual_display!r})."
             )
+
+        launch_env: dict[str, str] = {"DISPLAY": self.expected_display}
+        actual_xauth = os.environ.get("XAUTHORITY")
+        if self.expected_xauthority is not None:
+            if actual_xauth != self.expected_xauthority:
+                raise BrowserError(
+                    f"Chromium deve compartilhar o mesmo XAUTHORITY do Xvfb "
+                    f"(esperado={self.expected_xauthority!r}, atual={actual_xauth!r})."
+                )
+            launch_env["XAUTHORITY"] = self.expected_xauthority
+        elif actual_xauth:
+            launch_env["XAUTHORITY"] = actual_xauth
 
         try:
             from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
@@ -95,7 +114,7 @@ class HeadedChromiumSession:
         browser = self._playwright.chromium.launch(
             headless=False,
             args=args,
-            env={"DISPLAY": self.expected_display},
+            env=launch_env,
         )
         # Novo contexto efêmero por tarefa: sem persistência de cookies ou sessão.
         self._context = browser.new_context(

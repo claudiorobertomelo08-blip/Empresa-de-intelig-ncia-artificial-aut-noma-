@@ -44,16 +44,46 @@ class TestEnvironmentIntegration(unittest.TestCase):
 
     @unittest.skipUnless(RUN_ENV_TESTS, "Execução real de Xvfb/PyAutoGUI desabilitada (KW_RUN_INTEGRATION_TESTS!=1).")
     def test_xvfb_resolution_and_pyautogui_capture(self) -> None:
+        import stat
+
+        prev_display = os.environ.get("DISPLAY")
+        prev_xauth = os.environ.get("XAUTHORITY")
+        prev_authfile = os.environ.get("AUTHFILE")
+        created_xauth: Path | None = None
+
         with VirtualDisplaySession(width=1920, height=1080, color_depth=24) as session:
+            self.assertTrue(session.is_alive)
+            self.assertIsNotNone(session.display_env)
+            self.assertTrue((session.display_env or "").startswith(":"))
+            self.assertIsNotNone(session.xauthority_path)
+            created_xauth = Path(session.xauthority_path or "")
+            self.assertTrue(created_xauth.is_file())
+            self.assertGreater(created_xauth.stat().st_size, 0)
+            self.assertEqual(stat.S_IMODE(created_xauth.stat().st_mode), 0o600)
+            self.assertEqual(os.environ.get("XAUTHORITY"), str(created_xauth))
+            self.assertEqual(os.environ.get("AUTHFILE"), str(created_xauth))
+
             status = session.verify_pyautogui_capture()
             self.assertTrue(status.capture_ok)
             self.assertEqual(status.captured_size, (1920, 1080))
+            self.assertEqual(status.xauthority_path, str(created_xauth))
+
+        self.assertFalse(session.is_alive)
+        self.assertIsNotNone(created_xauth)
+        self.assertFalse(created_xauth.exists())
+        self.assertEqual(os.environ.get("DISPLAY"), prev_display)
+        self.assertEqual(os.environ.get("XAUTHORITY"), prev_xauth)
+        self.assertEqual(os.environ.get("AUTHFILE"), prev_authfile)
 
     @unittest.skipUnless(RUN_ENV_TESTS, "Execução real do Chromium desabilitada (KW_RUN_INTEGRATION_TESTS!=1).")
     def test_chromium_headed_shares_same_display(self) -> None:
         with VirtualDisplaySession(width=1920, height=1080, color_depth=24) as disp:
             cfg = BrowserRuntimeConfig(width=1920, height=1080, headless=False)
-            with HeadedChromiumSession(cfg, expected_display=disp.display_env or "") as browser:
+            with HeadedChromiumSession(
+                cfg,
+                expected_display=disp.display_env or "",
+                expected_xauthority=disp.xauthority_path,
+            ) as browser:
                 self.assertIsNotNone(browser.page)
                 snap = browser.read_page_snapshot()
                 self.assertIn("url", snap)
@@ -144,7 +174,11 @@ class TestEnvironmentIntegration(unittest.TestCase):
                     height=worker_cfg.display_height,
                     headless=False,
                 )
-                with HeadedChromiumSession(bcfg, expected_display=disp.display_env or "") as browser:
+                with HeadedChromiumSession(
+                    bcfg,
+                    expected_display=disp.display_env or "",
+                    expected_xauthority=disp.xauthority_path,
+                ) as browser:
                     backend = PlaywrightActionBackend(browser, max_screenshot_bytes=max_png)
                     outcome = runner.run_task(
                         task,
@@ -277,7 +311,11 @@ class TestEnvironmentIntegration(unittest.TestCase):
                 height=worker_cfg.display_height,
                 headless=False,
             )
-            with HeadedChromiumSession(bcfg, expected_display=disp.display_env or "") as browser:
+            with HeadedChromiumSession(
+                bcfg,
+                expected_display=disp.display_env or "",
+                expected_xauthority=disp.xauthority_path,
+            ) as browser:
                 png_bytes = browser.capture_screenshot_png_bytes(
                     max_bytes=int(worker_cfg.raw["artifacts_and_logs"]["max_screenshot_bytes"])
                 )
@@ -301,6 +339,244 @@ class TestEnvironmentIntegration(unittest.TestCase):
                 if decision.kind == "action":
                     cmd = executor.validate(decision.action_payload or {})
                     self.assertIn(cmd.action, executor.allowed_actions)
+
+
+class TestVirtualDisplayXauthUnit(unittest.TestCase):
+    """Testes unitários simulados (sem Xvfb/PyAutoGUI reais) da autenticação X11/Xauthority."""
+
+    def test_start_enables_use_xauth_enforces_0600_and_cleans_up(self) -> None:
+        import stat
+        import tempfile
+        import types
+        from unittest import mock
+
+        created: dict[str, object] = {}
+
+        class _FakeDisplay:
+            def __init__(self, **kwargs) -> None:
+                created["kwargs"] = kwargs
+                self.display = 1001
+                self._alive = False
+                self._xauth_file: str | None = None
+
+            def start(self) -> None:
+                self._alive = True
+                fd, name = tempfile.mkstemp(prefix="PyVirtualDisplay.", suffix=".Xauthority")
+                os.write(fd, b"dummy-xauth-cookie")
+                os.close(fd)
+                os.chmod(name, 0o644)  # força VirtualDisplaySession a restringir para 0600
+                self._xauth_file = name
+                os.environ["XAUTHORITY"] = name
+                os.environ["AUTHFILE"] = name
+                created["xauth_file"] = name
+
+            def is_alive(self) -> bool:
+                return self._alive
+
+            def stop(self) -> None:
+                self._alive = False
+                if self._xauth_file and os.path.exists(self._xauth_file):
+                    os.unlink(self._xauth_file)
+                created["stopped"] = True
+
+        fake_pvd = types.ModuleType("pyvirtualdisplay")
+        fake_pvd.Display = _FakeDisplay  # type: ignore[attr-defined]
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.dict(sys.modules, {"pyvirtualdisplay": fake_pvd}),
+            mock.patch("kaggle_worker.display.shutil.which", return_value="/usr/bin/xauth"),
+        ):
+            with VirtualDisplaySession(width=1920, height=1080, color_depth=24) as session:
+                self.assertTrue(created["kwargs"]["use_xauth"])
+                self.assertEqual(created["kwargs"]["backend"], "xvfb")
+                self.assertTrue(session.is_alive)
+                self.assertEqual(session.display_env, ":1001")
+                self.assertEqual(os.environ.get("DISPLAY"), ":1001")
+                xauth_path = str(created["xauth_file"])
+                self.assertEqual(session.xauthority_path, xauth_path)
+                self.assertEqual(os.environ.get("XAUTHORITY"), xauth_path)
+                self.assertEqual(os.environ.get("AUTHFILE"), xauth_path)
+                self.assertEqual(stat.S_IMODE(os.stat(xauth_path).st_mode), 0o600)
+
+            self.assertTrue(created.get("stopped"))
+            self.assertFalse(session.is_alive)
+            self.assertFalse(os.path.exists(str(created["xauth_file"])))
+            self.assertNotIn("DISPLAY", os.environ)
+            self.assertNotIn("XAUTHORITY", os.environ)
+            self.assertNotIn("AUTHFILE", os.environ)
+
+    def test_start_fails_closed_when_xauth_binary_missing(self) -> None:
+        from unittest import mock
+        from kaggle_worker.display import DisplayError
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("kaggle_worker.display.shutil.which", return_value=None),
+        ):
+            session = VirtualDisplaySession()
+            with self.assertRaises(DisplayError):
+                session.start()
+            self.assertFalse(session.is_alive)
+            self.assertIsNone(session.xauthority_path)
+
+    def test_start_cleans_up_empty_xauth_and_restores_previous_env(self) -> None:
+        import tempfile
+        import types
+        from unittest import mock
+        from kaggle_worker.display import DisplayError
+
+        leaked: dict[str, object] = {}
+
+        class _BrokenDisplay:
+            def __init__(self, **kwargs) -> None:
+                self.display = 1002
+                self._alive = False
+
+            def start(self) -> None:
+                self._alive = True
+                fd, name = tempfile.mkstemp(prefix="PyVirtualDisplay.", suffix=".Xauthority")
+                os.close(fd)  # vazio propositalmente (simula falha silenciosa do xauth add)
+                os.environ["XAUTHORITY"] = name
+                os.environ["AUTHFILE"] = name
+                leaked["path"] = name
+
+            def is_alive(self) -> bool:
+                return self._alive
+
+            def stop(self) -> None:
+                self._alive = False
+                leaked["stopped"] = True
+                raise TypeError("simula bug _clear_xauth com path None")
+
+        fake_pvd = types.ModuleType("pyvirtualdisplay")
+        fake_pvd.Display = _BrokenDisplay  # type: ignore[attr-defined]
+        base_env = {"DISPLAY": ":0", "XAUTHORITY": "/tmp/orig_user_auth", "AUTHFILE": "/tmp/orig_auth"}
+
+        with (
+            mock.patch.dict(os.environ, base_env, clear=True),
+            mock.patch.dict(sys.modules, {"pyvirtualdisplay": fake_pvd}),
+            mock.patch("kaggle_worker.display.shutil.which", return_value="/usr/bin/xauth"),
+        ):
+            session = VirtualDisplaySession()
+            with self.assertRaises(DisplayError):
+                session.start()
+            self.assertTrue(leaked.get("stopped"))
+            self.assertFalse(os.path.exists(str(leaked["path"])))
+            self.assertEqual(os.environ.get("DISPLAY"), ":0")
+            self.assertEqual(os.environ.get("XAUTHORITY"), "/tmp/orig_user_auth")
+            self.assertEqual(os.environ.get("AUTHFILE"), "/tmp/orig_auth")
+
+    def test_verify_pyautogui_capture_checks_xauth_and_closes_image(self) -> None:
+        import tempfile
+        import types
+        from unittest import mock
+        from kaggle_worker.display import DisplayError
+
+        closed = {"flag": False}
+
+        class _FakeImage:
+            width = 1920
+            height = 1080
+
+            def close(self) -> None:
+                closed["flag"] = True
+
+        fake_pg = types.ModuleType("pyautogui")
+        fake_pg.size = lambda: (1920, 1080)  # type: ignore[attr-defined]
+        fake_pg.screenshot = lambda: _FakeImage()  # type: ignore[attr-defined]
+
+        with tempfile.NamedTemporaryFile(prefix="PyVirtualDisplay.", suffix=".Xauthority") as tf:
+            tf.write(b"cookie")
+            tf.flush()
+            session = VirtualDisplaySession(width=1920, height=1080, color_depth=24)
+            session.display_env = ":1003"
+            session.xauthority_path = tf.name
+
+            with (
+                mock.patch.dict(os.environ, {"DISPLAY": ":1003", "XAUTHORITY": "/wrong"}, clear=True),
+                mock.patch.dict(sys.modules, {"pyautogui": fake_pg}),
+            ):
+                with self.assertRaises(DisplayError):
+                    session.verify_pyautogui_capture()
+
+            with (
+                mock.patch.dict(os.environ, {"DISPLAY": ":1003", "XAUTHORITY": tf.name}, clear=True),
+                mock.patch.dict(sys.modules, {"pyautogui": fake_pg}),
+            ):
+                status = session.verify_pyautogui_capture()
+                self.assertTrue(status.capture_ok)
+                self.assertEqual(status.captured_size, (1920, 1080))
+                self.assertEqual(status.xauthority_path, tf.name)
+                self.assertTrue(closed["flag"])
+
+    def test_headed_chromium_forwards_xauthority_and_rejects_mismatch(self) -> None:
+        import types
+        from unittest import mock
+        from kaggle_worker.browser import BrowserError
+
+        captured_launch: dict[str, object] = {}
+
+        class _FakeContext:
+            browser = None
+
+            def set_default_navigation_timeout(self, _ms: int) -> None:
+                pass
+
+            def set_default_timeout(self, _ms: int) -> None:
+                pass
+
+            def new_page(self) -> object:
+                return object()
+
+            def close(self) -> None:
+                pass
+
+        class _FakeBrowser:
+            def new_context(self, **_kwargs) -> _FakeContext:
+                return _FakeContext()
+
+            def close(self) -> None:
+                pass
+
+        class _FakeChromium:
+            def launch(self, **kwargs) -> _FakeBrowser:
+                captured_launch["kwargs"] = kwargs
+                return _FakeBrowser()
+
+        class _FakePW:
+            chromium = _FakeChromium()
+
+            def stop(self) -> None:
+                pass
+
+        class _FakeSyncPW:
+            def start(self) -> _FakePW:
+                return _FakePW()
+
+        fake_pw_mod = types.ModuleType("playwright.sync_api")
+        fake_pw_mod.sync_playwright = lambda: _FakeSyncPW()  # type: ignore[attr-defined]
+        fake_pw_pkg = types.ModuleType("playwright")
+
+        cfg = BrowserRuntimeConfig(width=1920, height=1080, headless=False)
+        with (
+            mock.patch.dict(os.environ, {"DISPLAY": ":1004", "XAUTHORITY": "/tmp/a.Xauthority"}, clear=True),
+            mock.patch.dict(sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_pw_mod}),
+        ):
+            bad_session = HeadedChromiumSession(
+                cfg, expected_display=":1004", expected_xauthority="/tmp/other.Xauthority"
+            )
+            with self.assertRaises(BrowserError):
+                bad_session.start()
+
+            with HeadedChromiumSession(
+                cfg, expected_display=":1004", expected_xauthority="/tmp/a.Xauthority"
+            ) as good_session:
+                self.assertIsNotNone(good_session.page)
+                self.assertEqual(
+                    captured_launch["kwargs"]["env"],
+                    {"DISPLAY": ":1004", "XAUTHORITY": "/tmp/a.Xauthority"},
+                )
 
 
 if __name__ == "__main__":

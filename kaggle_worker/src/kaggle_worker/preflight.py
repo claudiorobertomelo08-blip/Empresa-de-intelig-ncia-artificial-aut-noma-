@@ -196,7 +196,7 @@ def run_preflight(target_dir: str | Path = "/kaggle/working") -> PreflightReport
     if ram_total_mb is not None and ram_total_mb < 4096:
         warnings.append(f"RAM total abaixo de 4096 MB ({ram_total_mb} MB).")
 
-    for binary in ("Xvfb", "scrot"):
+    for binary in ("Xvfb", "scrot", "xauth"):
         if not binaries[binary]:
             blocking_issues.append(f"Binário de sistema ausente: {binary}.")
 
