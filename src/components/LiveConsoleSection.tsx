@@ -762,6 +762,44 @@ export function LiveConsoleSection() {
           <button
             type="button"
             disabled={busyAction !== null}
+            onClick={() => {
+              void (async () => {
+                setBusyAction('readiness');
+                setErrorMsg(null);
+                try {
+                  const res = await fetch('/api/gateway/readiness', { headers: authHeaders() });
+                  if (res.status === 401 || res.status === 403) {
+                    setAdminToken(null);
+                    setErrorMsg('Sessão administrativa expirada ou recusada.');
+                    return;
+                  }
+                  const json = await res.json();
+                  setActionResult({
+                    title: 'Diagnóstico de prontidão (sem revelar segredos)',
+                    ok:
+                      res.ok &&
+                      json.checks?.gatewayHttps === 'CONEXÃO APROVADA' &&
+                      json.checks?.tlsCertificate === 'TLS APROVADO' &&
+                      json.checks?.workerAuth === 'CONEXÃO APROVADA' &&
+                      json.checks?.opencodeAuth === 'CONEXÃO APROVADA',
+                    data: json,
+                  });
+                } catch (err) {
+                  setErrorMsg(err instanceof Error ? err.message : 'Falha ao verificar prontidão.');
+                } finally {
+                  setBusyAction(null);
+                }
+              })();
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-md hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            {busyAction === 'readiness' ? 'Validando...' : 'Verificar prontidão'}
+          </button>
+
+          <button
+            type="button"
+            disabled={busyAction !== null}
             onClick={() =>
               void runAction(
                 'tests',

@@ -300,6 +300,28 @@ class TestConsoleAdminSecurity(unittest.TestCase):
         self.assertTrue(r_res.get("preserved"))
         self.assertNotEqual(r_res.get("beforePid"), r_res.get("afterPid"))
 
+        # Readiness endpoint returns safe statuses without leaking any credentials.
+        code_rd, rd = _http_json(
+            "GET",
+            f"{self.base_url}/api/gateway/readiness",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(code_rd, 200)
+        rd_str = json.dumps(rd)
+        self.assertNotIn(self.admin_password, rd_str)
+        self.assertNotIn(self.opencode_token, rd_str)
+        self.assertNotIn(self.worker_token, rd_str)
+        self.assertFalse(rd.get("secretsExposed"))
+        self.assertEqual(rd["secrets"]["CONSOLE_ADMIN_PASSWORD"]["status"], "CONFIGURADO")
+        self.assertEqual(rd["secrets"]["OPENCODE_GATEWAY_TOKEN"]["status"], "CONFIGURADO")
+        self.assertEqual(rd["secrets"]["KW_GATEWAY_WORKER_TOKEN"]["status"], "CONFIGURADO")
+        self.assertEqual(rd["secrets"]["roleSeparation"], "CONFIGURADO")
+        self.assertEqual(rd["checks"]["gatewayHttps"], "CONEXÃO APROVADA")
+        self.assertEqual(rd["checks"]["tlsCertificate"], "TLS APROVADO")
+        self.assertEqual(rd["checks"]["opencodeAuth"], "CONEXÃO APROVADA")
+        self.assertEqual(rd["checks"]["workerAuth"], "CONEXÃO APROVADA")
+        self.assertEqual(rd["checks"]["officialWorkerRoutes"], "CONFIGURADO")
+
         # Logout revokes session token immediately.
         code_lo, _ = _http_json(
             "POST",

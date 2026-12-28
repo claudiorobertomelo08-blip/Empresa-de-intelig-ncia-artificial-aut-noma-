@@ -1213,6 +1213,184 @@ async function bootstrap() {
     res.json(getTunnelStatus());
   });
 
+  // Zero-leak readiness check: returns only safe status labels, never secret values, hashes or lengths.
+  app.get('/api/gateway/readiness', async (_req: Request, res: Response) => {
+    const rawAdmin = process.env.CONSOLE_ADMIN_PASSWORD?.trim() || '';
+    const rawOpencode = process.env.OPENCODE_GATEWAY_TOKEN?.trim() || '';
+    const rawWorker = process.env.KW_GATEWAY_WORKER_TOKEN?.trim() || '';
+    const currentMode = getAuthMode();
+
+    const adminOpencodeClash = Boolean(rawAdmin && rawOpencode && safeEqualStrings(rawAdmin, rawOpencode));
+    const adminWorkerClash = Boolean(rawAdmin && rawWorker && safeEqualStrings(rawAdmin, rawWorker));
+    const opencodeWorkerClash = Boolean(rawOpencode && rawWorker && safeEqualStrings(rawOpencode, rawWorker));
+    const rolesDistinct = !adminOpencodeClash && !adminWorkerClash && !opencodeWorkerClash;
+
+    const adminStatus = rawAdmin
+      ? rawAdmin.length < MIN_ADMIN_PASSWORD_LEN
+        ? 'INVÁLIDO'
+        : adminOpencodeClash || adminWorkerClash
+          ? 'INCOMPATÍVEL'
+          : 'CONFIGURADO'
+      : currentMode === 'claimed'
+        ? 'CONFIGURADO'
+        : 'AUSENTE';
+
+    const opencodeStatus = rawOpencode
+      ? rawOpencode.length < MIN_ADMIN_PASSWORD_LEN
+        ? 'INVÁLIDO'
+        : adminOpencodeClash || opencodeWorkerClash
+          ? 'INCOMPATÍVEL'
+          : 'CONFIGURADO'
+      : 'AUSENTE';
+
+    const workerStatus = rawWorker
+      ? rawWorker.length < MIN_ADMIN_PASSWORD_LEN
+        ? 'INVÁLIDO'
+        : adminWorkerClash || opencodeWorkerClash
+          ? 'INCOMPATÍVEL'
+          : 'CONFIGURADO'
+      : 'AUSENTE';
+
+    let gatewayHealthStatus = 'REPROVADO';
+    let tlsStatus = 'REPROVADO';
+    let opencodeAuthStatus = 'REPROVADO';
+    let workerAuthStatus = 'REPROVADO';
+    let workerRoutesStatus = 'REPROVADO';
+    let kaggleLiveObserved = false;
+
+    if (gwState.pid && gwState.port) {
+      try {
+        const health = await requestGatewayHttps({ method: 'GET', path: '/healthz', timeoutMs: 3_000 });
+        if (health.status === 200 && health.data.service === 'eda-gateway-minimal') {
+          gatewayHealthStatus = 'CONEXÃO APROVADA';
+          tlsStatus = 'TLS APROVADO';
+        }
+      } catch {
+        gatewayHealthStatus = 'REPROVADO';
+        tlsStatus = 'REPROVADO';
+      }
+
+      try {
+        const ocHealth = await requestGatewayHttps({
+          method: 'GET',
+          path: '/v1/opencode/health',
+          bearerToken: OPENCODE_TOKEN,
+          timeoutMs: 3_000,
+        });
+        opencodeAuthStatus =
+          ocHealth.status === 200
+            ? 'CONEXÃO APROVADA'
+            : ocHealth.status === 401 || ocHealth.status === 403
+              ? 'INCOMPATÍVEL'
+              : 'REPROVADO';
+      } catch {
+        opencodeAuthStatus = 'REPROVADO';
+      }
+
+      // Non-mutating verification: Worker token passes auth before payload validation (400),
+      // while OpenCode token is blocked by role check (403).
+      try {
+        const [wkCheck, ocOnWkCheck] = await Promise.all([
+          requestGatewayHttps({
+            method: 'POST',
+            path: '/v1/worker/heartbeat',
+            bearerToken: WORKER_TOKEN,
+            body: {},
+            timeoutMs: 3_000,
+          }),
+          requestGatewayHttps({
+            method: 'POST',
+            path: '/v1/worker/heartbeat',
+            bearerToken: OPENCODE_TOKEN,
+            body: {},
+            timeoutMs: 3_000,
+          }),
+        ]);
+        workerAuthStatus =
+          wkCheck.status === 400 && ocOnWkCheck.status === 403
+            ? 'CONEXÃO APROVADA'
+            : 'INCOMPATÍVEL';
+      } catch {
+        workerAuthStatus = 'REPROVADO';
+      }
+
+      try {
+        const routeStatuses = await Promise.all(
+          Array.from(OFFICIAL_WORKER_ROUTES).map((route) =>
+            requestGatewayHttps({ method: 'GET', path: route, timeoutMs: 3_000 }),
+          ),
+        );
+        workerRoutesStatus = routeStatuses.every((r) => r.status === 405)
+          ? 'CONFIGURADO'
+          : 'INCOMPATÍVEL';
+      } catch {
+        workerRoutesStatus = 'REPROVADO';
+      }
+
+      try {
+        const auditResp = await requestGatewayHttps({
+          method: 'GET',
+          path: '/v1/opencode/audit',
+          bearerToken: OPENCODE_TOKEN,
+          timeoutMs: 3_000,
+        });
+        const events = Array.isArray(auditResp.data.events) ? auditResp.data.events : [];
+        kaggleLiveObserved = events.some(
+          (ev) =>
+            ev &&
+            typeof ev === 'object' &&
+            typeof (ev as Record<string, unknown>).worker_id === 'string' &&
+            String((ev as Record<string, unknown>).worker_id).startsWith('kaggle-'),
+        );
+      } catch {
+        kaggleLiveObserved = false;
+      }
+    }
+
+    const tunnel = getTunnelStatus();
+    const tunnelReady = Boolean(tunnel.running && tunnel.registered && tunnel.publicUrl);
+
+    res.json({
+      checkedAt: new Date().toISOString(),
+      secrets: {
+        CONSOLE_ADMIN_PASSWORD: {
+          status: adminStatus,
+          source: rawAdmin ? 'env' : currentMode === 'claimed' ? 'claimed_hash_dev' : 'ausente',
+        },
+        OPENCODE_GATEWAY_TOKEN: {
+          status: opencodeStatus,
+          source: rawOpencode ? 'env' : 'efemero_em_memoria',
+        },
+        KW_GATEWAY_WORKER_TOKEN: {
+          status: workerStatus,
+          source: rawWorker ? 'env' : 'efemero_em_memoria',
+        },
+        KW_GATEWAY_BASE_URL: {
+          status: tunnelReady ? 'CONFIGURADO' : 'AUSENTE',
+          source: tunnelReady ? 'tunel_cloudflare_ativo' : 'sem_tunel_ativo',
+        },
+        roleSeparation: rolesDistinct ? 'CONFIGURADO' : 'INCOMPATÍVEL',
+      },
+      checks: {
+        gatewayHttps: gatewayHealthStatus,
+        tlsCertificate: tlsStatus,
+        opencodeAuth: opencodeAuthStatus,
+        workerAuth: workerAuthStatus,
+        officialWorkerRoutes: workerRoutesStatus,
+        cloudflareTunnel: tunnelReady ? 'CONEXÃO APROVADA' : 'AUSENTE',
+        kaggleRealExecution: kaggleLiveObserved ? 'CONEXÃO APROVADA' : 'PENDENTE',
+      },
+      tunnel: {
+        running: Boolean(tunnel.running),
+        registered: Boolean(tunnel.registered),
+        publicUrl: tunnel.publicUrl ?? null,
+        urlChanged: Boolean(tunnel.urlChanged),
+        tlsVerifiedOrigin: true,
+      },
+      secretsExposed: false,
+    });
+  });
+
   app.post('/api/gateway/tunnel/start', async (_req: Request, res: Response) => {
     try {
       const status = await startCloudflareTunnel(Boolean(tunnelState.startedAt));
