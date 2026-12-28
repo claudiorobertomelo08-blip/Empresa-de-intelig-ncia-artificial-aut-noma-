@@ -46,6 +46,8 @@ interface TunnelStatus {
   running: boolean;
   pid: number | null;
   publicUrl: string | null;
+  previousPublicUrl?: string | null;
+  urlChanged?: boolean;
   registered: boolean;
   tlsVerifiedOrigin: boolean;
   protocol: string;
@@ -614,6 +616,12 @@ export function LiveConsoleSection() {
                 {tun.registered ? 'Registrado' : 'Conectando'}
               </span>
             </div>
+          )}
+          {tun?.urlChanged && (
+            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5 mt-2">
+              A URL temporária do túnel mudou. Atualize <span className="font-mono">KW_GATEWAY_BASE_URL</span>{' '}
+              no Kaggle Secrets antes de executar o Worker.
+            </p>
           )}
         </div>
 

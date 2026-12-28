@@ -10,15 +10,21 @@ Fluxo executado:
 
 from __future__ import annotations
 
+import json
 import ssl
+import time
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from kaggle_worker.agent_s3_adapter import AgentS3SessionAdapter
 from kaggle_worker.allowlist_executor import ActionBackend
 from kaggle_worker.checkpoint import CheckpointStore
 from kaggle_worker.config import OFFICIAL_GATEWAY_ENDPOINTS, load_allowlist_policy
 from kaggle_worker.gateway_client import GatewayClient, GatewayConfig, LeaseIdentity
+from kaggle_worker.safety import redact_text
 from kaggle_worker.secrets_loader import SecretHandle
 from kaggle_worker.worker_runner import EpisodicWorkerRunner, TaskLease, WorkerOutcome
 
@@ -69,6 +75,167 @@ class _DemoDoneClient:
 
     def predict(self, instruction: str, observation: dict[str, Any]):
         return ({"mode": "demo_noop", "has_screenshot": bool(observation.get("screenshot"))}, ["DONE"])
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def probe_gateway_healthz(
+    gateway_base_url: str,
+    *,
+    ssl_context: ssl.SSLContext | None = None,
+    timeout_seconds: int = 10,
+) -> dict[str, Any]:
+    """Verifica HTTPS, certificado TLS e identidade do Gateway em GET /healthz antes de iniciar o Worker.
+
+    Não envia credenciais, não segue redirects e nunca desativa verificação de certificado TLS.
+    """
+    raw_url = str(gateway_base_url or "").strip()
+    parsed = urlparse(raw_url)
+    if (
+        not raw_url
+        or parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or "postgres" in raw_url.lower()
+    ):
+        return {
+            "ok": False,
+            "verify_tls": True,
+            "status_code": None,
+            "host": parsed.hostname,
+            "service": None,
+            "error_code": "invalid_url",
+            "reason": "KW_GATEWAY_BASE_URL deve ser uma URL HTTPS limpa (sem credenciais, query ou fragmento).",
+            "elapsed_ms": 0,
+        }
+
+    if ssl_context is not None and ssl_context.verify_mode != ssl.CERT_REQUIRED:
+        raise ValueError("ssl_context deve manter verify_mode=CERT_REQUIRED.")
+
+    normalized = raw_url.rstrip("/")
+    health_url = f"{normalized}/healthz"
+    ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
+    opener = build_opener(_NoRedirectHandler(), HTTPSHandler(context=ctx))
+    req = Request(health_url, headers={"Accept": "application/json"}, method="GET")
+    t0 = time.monotonic()
+
+    try:
+        with opener.open(req, timeout=timeout_seconds) as resp:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            status = int(getattr(resp, "status", 200))
+            content_type = str(resp.headers.get("Content-Type", "")) if getattr(resp, "headers", None) else ""
+            media_type = content_type.split(";", 1)[0].strip().lower()
+            if media_type != "application/json" and not media_type.endswith("+json"):
+                return {
+                    "ok": False,
+                    "verify_tls": True,
+                    "status_code": status,
+                    "host": parsed.hostname,
+                    "service": None,
+                    "error_code": "unexpected_response",
+                    "reason": "Resposta de /healthz não é JSON (verifique se a URL do túnel mudou).",
+                    "elapsed_ms": elapsed_ms,
+                }
+            raw_body = resp.read(65_536).decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw_body) if raw_body else {}
+            except json.JSONDecodeError:
+                return {
+                    "ok": False,
+                    "verify_tls": True,
+                    "status_code": status,
+                    "host": parsed.hostname,
+                    "service": None,
+                    "error_code": "unexpected_response",
+                    "reason": "JSON inválido recebido de /healthz.",
+                    "elapsed_ms": elapsed_ms,
+                }
+            if not isinstance(data, dict) or data.get("status") != "ok" or data.get("service") != "eda-gateway-minimal":
+                return {
+                    "ok": False,
+                    "verify_tls": True,
+                    "status_code": status,
+                    "host": parsed.hostname,
+                    "service": data.get("service") if isinstance(data, dict) else None,
+                    "error_code": "unexpected_response",
+                    "reason": "Serviço respondendo em /healthz não corresponde ao Gateway EDA esperado.",
+                    "elapsed_ms": elapsed_ms,
+                }
+            return {
+                "ok": True,
+                "verify_tls": True,
+                "status_code": status,
+                "host": parsed.hostname,
+                "service": str(data["service"]),
+                "error_code": None,
+                "reason": "Gateway HTTPS verificado com TLS válido.",
+                "elapsed_ms": elapsed_ms,
+            }
+    except HTTPError as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if 300 <= exc.code < 400:
+            return {
+                "ok": False,
+                "verify_tls": True,
+                "status_code": int(exc.code),
+                "host": parsed.hostname,
+                "service": None,
+                "error_code": "redirect_blocked",
+                "reason": f"Redirecionamento HTTP {exc.code} bloqueado por segurança.",
+                "elapsed_ms": elapsed_ms,
+            }
+        return {
+            "ok": False,
+            "verify_tls": True,
+            "status_code": int(exc.code),
+            "host": parsed.hostname,
+            "service": None,
+            "error_code": "tunnel_unreachable_or_url_changed",
+            "reason": f"Gateway respondeu HTTP {exc.code}; confirme se o túnel Cloudflare está ativo e a URL não mudou.",
+            "elapsed_ms": elapsed_ms,
+        }
+    except ssl.SSLError as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return {
+            "ok": False,
+            "verify_tls": True,
+            "status_code": None,
+            "host": parsed.hostname,
+            "service": None,
+            "error_code": "tls_verification_failed",
+            "reason": f"Falha na validação TLS do certificado: {redact_text(type(exc).__name__)}.",
+            "elapsed_ms": elapsed_ms,
+        }
+    except (URLError, TimeoutError, OSError) as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        reason_obj = getattr(exc, "reason", None)
+        if isinstance(reason_obj, ssl.SSLError):
+            return {
+                "ok": False,
+                "verify_tls": True,
+                "status_code": None,
+                "host": parsed.hostname,
+                "service": None,
+                "error_code": "tls_verification_failed",
+                "reason": f"Falha na validação TLS do certificado: {redact_text(type(reason_obj).__name__)}.",
+                "elapsed_ms": elapsed_ms,
+            }
+        return {
+            "ok": False,
+            "verify_tls": True,
+            "status_code": None,
+            "host": parsed.hostname,
+            "service": None,
+            "error_code": "tunnel_unreachable_or_url_changed",
+            "reason": f"Não foi possível conectar ao Gateway ({redact_text(type(exc).__name__)}); verifique se o túnel está aberto.",
+            "elapsed_ms": elapsed_ms,
+        }
 
 
 def run_single_demo_cycle(

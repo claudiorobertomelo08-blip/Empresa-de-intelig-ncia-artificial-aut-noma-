@@ -20,7 +20,7 @@ from pathlib import Path
 
 from kaggle_worker.secrets_loader import SecretHandle
 
-from .demo_worker import run_single_demo_cycle
+from .demo_worker import probe_gateway_healthz, run_single_demo_cycle
 from .opencode_client import OpenCodeGatewayClient
 from .server import GatewayServerConfig, create_gateway_server
 
@@ -199,6 +199,7 @@ def _cmd_run_worker_once(args: argparse.Namespace) -> int:
         "worker_id": worker_id,
         "task_id": outcome.identity.task_id,
         "attempt": outcome.identity.attempt,
+        "lease_id": outcome.identity.lease_id,
         "lease_generation": outcome.identity.lease_generation,
         "status": outcome.status,
         "classification": outcome.classification,
@@ -489,6 +490,18 @@ def _cmd_inspect_env(_args: argparse.Namespace) -> int:
     return 0 if all_ast_ok else 1
 
 
+def _cmd_probe_gateway(args: argparse.Namespace) -> int:
+    base_url = args.base_url or _require_env("KW_GATEWAY_BASE_URL")
+    ca_file = args.ca_file or os.environ.get("GATEWAY_TLS_CA") or None
+    res = probe_gateway_healthz(
+        base_url,
+        ssl_context=_build_ssl_context(ca_file),
+        timeout_seconds=int(args.timeout_seconds),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=True))
+    return 0 if res.get("ok") else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Gateway HTTPS mínimo (OpenCode <-> Kaggle Worker).")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -498,6 +511,12 @@ def main() -> int:
     p_serve.add_argument("--port", type=int, default=8443)
     p_serve.add_argument("--db-path", default="")
     p_serve.set_defaults(func=_cmd_serve)
+
+    p_probe = sub.add_parser("probe-gateway", help="Testa HTTPS/TLS e /healthz do Gateway sem enviar tokens.")
+    p_probe.add_argument("--base-url", default="")
+    p_probe.add_argument("--ca-file", default="")
+    p_probe.add_argument("--timeout-seconds", type=int, default=10)
+    p_probe.set_defaults(func=_cmd_probe_gateway)
 
     p_demo = sub.add_parser("demo-e2e", help="Executa o fluxo demonstrativo ponta a ponta via HTTPS.")
     p_demo.add_argument("--cert", default="")

@@ -456,6 +456,8 @@ interface TunnelRuntimeState {
   process: ChildProcess | null;
   pid: number | null;
   publicUrl: string | null;
+  previousPublicUrl: string | null;
+  urlChanged: boolean;
   registered: boolean;
   startedAt: string | null;
   restartCount: number;
@@ -467,6 +469,8 @@ const tunnelState: TunnelRuntimeState = {
   process: null,
   pid: null,
   publicUrl: null,
+  previousPublicUrl: null,
+  urlChanged: false,
   registered: false,
   startedAt: null,
   restartCount: 0,
@@ -711,6 +715,9 @@ async function startPythonGateway(isRestart = false): Promise<void> {
 
 async function stopCloudflareTunnel(): Promise<void> {
   const proc = tunnelState.process;
+  if (tunnelState.publicUrl) {
+    tunnelState.previousPublicUrl = tunnelState.publicUrl;
+  }
   tunnelState.process = null;
   tunnelState.pid = null;
   tunnelState.publicUrl = null;
@@ -726,7 +733,9 @@ async function startCloudflareTunnel(isRestart = false): Promise<Record<string, 
   if (!fs.existsSync(CLOUDFLARED_BIN)) {
     throw new Error('Binário cloudflared ausente em .runtime/bin/cloudflared.');
   }
+  const priorUrl = tunnelState.publicUrl || tunnelState.previousPublicUrl;
   await stopCloudflareTunnel();
+  tunnelState.urlChanged = false;
   const targetPort = gwState.port;
 
   // Verified TLS end-to-end: origin-ca-pool pins our exact local cert.
@@ -763,7 +772,13 @@ async function startCloudflareTunnel(isRestart = false): Promise<Record<string, 
     logBuf = (logBuf + text).slice(-8000);
     if (!tunnelState.publicUrl) {
       const m = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
-      if (m) tunnelState.publicUrl = m[0];
+      if (m) {
+        tunnelState.publicUrl = m[0];
+        if (priorUrl && priorUrl !== m[0]) {
+          tunnelState.previousPublicUrl = priorUrl;
+          tunnelState.urlChanged = true;
+        }
+      }
     }
     if (text.includes('Registered tunnel connection')) {
       tunnelState.registered = true;
@@ -798,6 +813,8 @@ function getTunnelStatus(): Record<string, unknown> {
     running: Boolean(tunnelState.pid && tunnelState.process),
     pid: tunnelState.pid,
     publicUrl: tunnelState.publicUrl,
+    previousPublicUrl: tunnelState.previousPublicUrl,
+    urlChanged: tunnelState.urlChanged,
     registered: tunnelState.registered,
     tlsVerifiedOrigin: true,
     protocol: 'http2',
