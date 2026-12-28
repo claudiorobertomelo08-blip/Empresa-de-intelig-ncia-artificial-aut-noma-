@@ -19,9 +19,14 @@ const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const MAX_BODY_BYTES = 65_536;
 const MIN_ADMIN_PASSWORD_LEN = 12;
+const MAX_ADMIN_PASSWORD_LEN = 256;
 const SESSION_TTL_MS = 4 * 60 * 60 * 1000;
+const MAX_ADMIN_SESSIONS = 100;
 const LOGIN_WINDOW_MS = 60 * 1000;
 const LOGIN_MAX_FAILURES = 5;
+const LOGIN_MAX_TRACKED_KEYS = 2_000;
+const LOGIN_OVERFLOW_KEY = '__overflow__';
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
 const RUNTIME_DIR = path.resolve(__dirname, '.runtime');
 const TLS_DIR = path.join(RUNTIME_DIR, 'tls');
@@ -130,25 +135,94 @@ function readClaimedAdminHash(): StoredAdminHash | null {
   }
 }
 
-function writeClaimedAdminHash(record: StoredAdminHash): void {
-  ensureSafeDirs();
-  const tmpPath = `${ADMIN_AUTH_PATH}.tmp.${crypto.randomBytes(6).toString('hex')}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2), { mode: 0o600, encoding: 'utf8' });
-  fs.renameSync(tmpPath, ADMIN_AUTH_PATH);
-  fs.chmodSync(ADMIN_AUTH_PATH, 0o600);
+function isCloudRunEnv(): boolean {
+  return Boolean(process.env.K_SERVICE || process.env.K_REVISION);
 }
 
-function getAuthMode(): 'env' | 'claimed' | 'unclaimed' {
+function resolveTrustProxyConfig(): false | number | string[] {
+  const raw = process.env.TRUST_PROXY?.trim();
+  if (raw) {
+    const lower = raw.toLowerCase();
+    if (lower === 'false' || lower === '0' || lower === 'off') {
+      return false;
+    }
+    // Never accept unrestricted wildcard trust proxy ("true" or "*").
+    if (lower === 'true' || lower === '*') {
+      console.warn('[eda-runtime] TRUST_PROXY irrestrito ignorado; aplicando configuração segura.');
+      return isCloudRunEnv() ? 1 : false;
+    }
+    if (/^\d+$/.test(raw)) {
+      const hops = Number.parseInt(raw, 10);
+      if (hops >= 1 && hops <= 5) {
+        return hops;
+      }
+      return isCloudRunEnv() ? 1 : false;
+    }
+    const validEntries = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((entry) => {
+        if (!entry || entry === '*' || entry.toLowerCase() === 'true') return false;
+        const [ipPart, maskPart] = entry.split('/');
+        const ipVersion = net.isIP(ipPart);
+        if (ipVersion === 0) return false;
+        if (maskPart === undefined) return true;
+        if (!/^\d+$/.test(maskPart)) return false;
+        const prefix = Number.parseInt(maskPart, 10);
+        const maxPrefix = ipVersion === 6 ? 128 : 32;
+        return prefix >= 1 && prefix <= maxPrefix;
+      });
+    if (validEntries.length > 0) {
+      return validEntries;
+    }
+    return isCloudRunEnv() ? 1 : false;
+  }
+  return isCloudRunEnv() ? 1 : false;
+}
+
+const TRUST_PROXY_CONFIG = resolveTrustProxyConfig();
+const TRUST_PROXY_ENABLED = TRUST_PROXY_CONFIG !== false;
+
+function writeClaimedAdminHashExclusive(record: StoredAdminHash): boolean {
+  ensureSafeDirs();
+  const tmpPath = `${ADMIN_AUTH_PATH}.tmp.${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2), { mode: 0o600, encoding: 'utf8' });
+    fs.linkSync(tmpPath, ADMIN_AUTH_PATH);
+    fs.chmodSync(ADMIN_AUTH_PATH, 0o600);
+    return true;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EEXIST') {
+      return false;
+    }
+    throw err;
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp cleanup error.
+    }
+  }
+}
+
+type AuthMode = 'env' | 'unconfigured' | 'claimed' | 'unclaimed';
+
+function getAuthMode(): AuthMode {
   if (adminEnvPassword.length > 0) return 'env';
+  // In production, CONSOLE_ADMIN_PASSWORD is mandatory; public setup and local fallback are disabled.
+  if (IS_PRODUCTION) return 'unconfigured';
   if (readClaimedAdminHash() !== null) return 'claimed';
   return 'unclaimed';
 }
 
 function verifyAdminPassword(candidate: string): boolean {
-  if (!candidate) return false;
+  if (!candidate || candidate.length > MAX_ADMIN_PASSWORD_LEN) return false;
   if (adminEnvPassword.length > 0) {
     return safeEqualStrings(candidate, adminEnvPassword);
   }
+  // Never fall back to a local claimed hash file in production.
+  if (IS_PRODUCTION) return false;
   const stored = readClaimedAdminHash();
   if (!stored) return false;
   const computed = hashPasswordScrypt(candidate, stored.saltHex);
@@ -168,6 +242,11 @@ function issueAdminSession(): { token: string; expiresAt: string } {
   for (const [tok, s] of adminSessions.entries()) {
     if (s.expiresAt <= now) adminSessions.delete(tok);
   }
+  while (adminSessions.size >= MAX_ADMIN_SESSIONS) {
+    const oldest = adminSessions.keys().next().value;
+    if (oldest === undefined) break;
+    adminSessions.delete(oldest);
+  }
   const token = crypto.randomBytes(32).toString('base64url');
   const expiresAtMs = now + SESSION_TTL_MS;
   adminSessions.set(token, { role: 'admin', createdAt: now, expiresAt: expiresAtMs });
@@ -185,21 +264,87 @@ function getValidAdminSession(token: string | undefined): AdminSession | null {
   return sess;
 }
 
+function normalizeIpKey(rawIp: string | undefined): string {
+  if (!rawIp) return 'unknown';
+  const trimmed = rawIp.trim();
+  if (!trimmed) return 'unknown';
+  return trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
+}
+
+function getClientIpKey(req: Request): string {
+  return normalizeIpKey(req.ip || req.socket.remoteAddress);
+}
+
+function pruneExpiredLoginFailures(now: number): void {
+  for (const [key, entry] of loginFailures.entries()) {
+    if (entry.resetAt <= now) {
+      loginFailures.delete(key);
+    }
+  }
+}
+
 function isLoginRateLimited(ipKey: string): boolean {
   const now = Date.now();
   const entry = loginFailures.get(ipKey);
-  if (!entry || entry.resetAt <= now) return false;
-  return entry.count >= LOGIN_MAX_FAILURES;
+  if (entry) {
+    if (entry.resetAt <= now) {
+      loginFailures.delete(ipKey);
+    } else if (entry.count >= LOGIN_MAX_FAILURES) {
+      return true;
+    }
+  } else if (loginFailures.size >= LOGIN_MAX_TRACKED_KEYS) {
+    const overflow = loginFailures.get(LOGIN_OVERFLOW_KEY);
+    if (overflow) {
+      if (overflow.resetAt <= now) {
+        loginFailures.delete(LOGIN_OVERFLOW_KEY);
+      } else if (overflow.count >= LOGIN_MAX_FAILURES) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function recordLoginFailure(ipKey: string): void {
   const now = Date.now();
   const entry = loginFailures.get(ipKey);
-  if (!entry || entry.resetAt <= now) {
-    loginFailures.set(ipKey, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
-  } else {
+  if (entry && entry.resetAt > now) {
     entry.count += 1;
+    return;
   }
+  if (entry) {
+    loginFailures.delete(ipKey);
+  }
+
+  if (loginFailures.size >= LOGIN_MAX_TRACKED_KEYS) {
+    pruneExpiredLoginFailures(now);
+  }
+
+  if (loginFailures.size >= LOGIN_MAX_TRACKED_KEYS) {
+    // Prefer evicting a non-blocked entry with earliest expiry so attackers cannot evict active lockouts.
+    let evictKey: string | null = null;
+    let evictResetAt = Infinity;
+    for (const [k, v] of loginFailures.entries()) {
+      if (k === LOGIN_OVERFLOW_KEY) continue;
+      if (v.count < LOGIN_MAX_FAILURES && v.resetAt < evictResetAt) {
+        evictKey = k;
+        evictResetAt = v.resetAt;
+      }
+    }
+    if (evictKey !== null) {
+      loginFailures.delete(evictKey);
+    } else {
+      const overflow = loginFailures.get(LOGIN_OVERFLOW_KEY);
+      if (!overflow || overflow.resetAt <= now) {
+        loginFailures.set(LOGIN_OVERFLOW_KEY, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+      } else {
+        overflow.count += 1;
+      }
+      return;
+    }
+  }
+
+  loginFailures.set(ipKey, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
 }
 
 function clearLoginFailures(ipKey: string): void {
@@ -213,16 +358,26 @@ function checkCsrfProtection(req: Request): boolean {
   }
   const origin = req.headers.origin;
   const customHeader = req.headers['x-requested-with'];
-  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const allowedHosts = new Set<string>();
+  const directHost = String(req.headers.host || '').split(',')[0].trim();
+  if (directHost) allowedHosts.add(directHost);
+  if (TRUST_PROXY_ENABLED && typeof req.headers['x-forwarded-host'] === 'string') {
+    const fwdHost = req.headers['x-forwarded-host'].split(',')[0].trim();
+    if (fwdHost) allowedHosts.add(fwdHost);
+  }
+  if (process.env.APP_URL) {
+    try {
+      const appUrlHost = new URL(process.env.APP_URL).host;
+      if (appUrlHost) allowedHosts.add(appUrlHost);
+    } catch {
+      // Ignore invalid APP_URL.
+    }
+  }
 
   if (typeof origin === 'string' && origin.length > 0) {
     try {
       const originHost = new URL(origin).host;
-      if (hostHeader && originHost === hostHeader) {
-        return true;
-      }
-      // Mismatched Origin is rejected even if a custom header is missing.
-      return false;
+      return allowedHosts.has(originHost);
     } catch {
       return false;
     }
@@ -704,8 +859,13 @@ async function runPythonCliJson(
 async function bootstrap() {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', true);
+  app.set('trust proxy', TRUST_PROXY_CONFIG);
   app.use(express.json({ limit: `${MAX_BODY_BYTES}b` }));
+
+  const cleanupTimer = setInterval(() => {
+    pruneExpiredLoginFailures(Date.now());
+  }, LOGIN_WINDOW_MS);
+  cleanupTimer.unref();
 
   try {
     await startPythonGateway(false);
@@ -769,12 +929,20 @@ async function bootstrap() {
       !safeEqualStrings(token, OPENCODE_TOKEN) &&
       getValidAdminSession(token) !== null;
     res.json({
-      configured: mode !== 'unclaimed',
+      configured: mode === 'env' || mode === 'claimed',
       mode,
+      setupEnabled: mode === 'unclaimed',
       authenticated: Boolean(valid),
       role: valid ? 'admin' : null,
       tokenSource: {
-        admin: adminEnvPassword ? 'env' : mode === 'claimed' ? 'claimed_hash' : 'unclaimed',
+        admin:
+          mode === 'env'
+            ? 'env'
+            : mode === 'claimed'
+              ? 'claimed_hash'
+              : mode === 'unconfigured'
+                ? 'unconfigured_production'
+                : 'unclaimed',
         opencode: opencodeEnvSet ? 'env' : 'ephemeral_memory',
         worker: workerEnvSet ? 'env' : 'ephemeral_memory',
       },
@@ -788,6 +956,25 @@ async function bootstrap() {
       res.status(403).json({ accepted: false, error_code: 'csrf_rejected' });
       return;
     }
+    const ipKey = getClientIpKey(req);
+    if (isLoginRateLimited(ipKey)) {
+      res.setHeader('Retry-After', String(Math.ceil(LOGIN_WINDOW_MS / 1000)));
+      res.status(429).json({
+        accepted: false,
+        error_code: 'rate_limited',
+        reason: 'Muitas tentativas. Aguarde 1 minuto.',
+      });
+      return;
+    }
+    if (IS_PRODUCTION && adminEnvPassword.length === 0) {
+      res.status(403).json({
+        accepted: false,
+        error_code: 'setup_disabled_in_production',
+        reason:
+          'Cadastro administrativo inicial desabilitado em produção. Configure CONSOLE_ADMIN_PASSWORD no ambiente do servidor.',
+      });
+      return;
+    }
     if (getAuthMode() !== 'unclaimed') {
       res.status(409).json({
         accepted: false,
@@ -796,17 +983,22 @@ async function bootstrap() {
       });
       return;
     }
-    const rawPassword =
-      req.body && typeof req.body === 'object' ? String((req.body as Record<string, unknown>).password ?? '') : '';
-    if (rawPassword.length < MIN_ADMIN_PASSWORD_LEN) {
+    const passwordField =
+      req.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>).password
+        : undefined;
+    const rawPassword = typeof passwordField === 'string' ? passwordField : '';
+    if (rawPassword.length < MIN_ADMIN_PASSWORD_LEN || rawPassword.length > MAX_ADMIN_PASSWORD_LEN) {
+      recordLoginFailure(ipKey);
       res.status(400).json({
         accepted: false,
         error_code: 'weak_password',
-        reason: `A senha administrativa deve ter ao menos ${MIN_ADMIN_PASSWORD_LEN} caracteres.`,
+        reason: `A senha administrativa deve ter entre ${MIN_ADMIN_PASSWORD_LEN} e ${MAX_ADMIN_PASSWORD_LEN} caracteres.`,
       });
       return;
     }
     if (safeEqualStrings(rawPassword, WORKER_TOKEN) || safeEqualStrings(rawPassword, OPENCODE_TOKEN)) {
+      recordLoginFailure(ipKey);
       res.status(400).json({
         accepted: false,
         error_code: 'role_token_reuse',
@@ -815,11 +1007,20 @@ async function bootstrap() {
       return;
     }
     const hashed = hashPasswordScrypt(rawPassword);
-    writeClaimedAdminHash({
+    const created = writeClaimedAdminHashExclusive({
       saltHex: hashed.saltHex,
       hashHex: hashed.hashHex,
       claimedAt: new Date().toISOString(),
     });
+    if (!created) {
+      res.status(409).json({
+        accepted: false,
+        error_code: 'already_configured',
+        reason: 'Administrador já configurado.',
+      });
+      return;
+    }
+    clearLoginFailures(ipKey);
     const session = issueAdminSession();
     res.status(201).json({
       accepted: true,
@@ -837,8 +1038,9 @@ async function bootstrap() {
       res.status(403).json({ accepted: false, error_code: 'csrf_rejected' });
       return;
     }
-    const ipKey = req.ip || 'unknown';
+    const ipKey = getClientIpKey(req);
     if (isLoginRateLimited(ipKey)) {
+      res.setHeader('Retry-After', String(Math.ceil(LOGIN_WINDOW_MS / 1000)));
       res.status(429).json({
         accepted: false,
         error_code: 'rate_limited',
@@ -846,7 +1048,17 @@ async function bootstrap() {
       });
       return;
     }
-    if (getAuthMode() === 'unclaimed') {
+    const mode = getAuthMode();
+    if (mode === 'unconfigured') {
+      res.status(503).json({
+        accepted: false,
+        error_code: 'admin_password_not_configured',
+        reason:
+          'CONSOLE_ADMIN_PASSWORD não configurada em produção. Login administrativo desabilitado.',
+      });
+      return;
+    }
+    if (mode === 'unclaimed') {
       res.status(409).json({
         accepted: false,
         error_code: 'setup_required',
@@ -854,10 +1066,16 @@ async function bootstrap() {
       });
       return;
     }
-    const rawPassword =
-      req.body && typeof req.body === 'object' ? String((req.body as Record<string, unknown>).password ?? '') : '';
+    const passwordField =
+      req.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>).password
+        : undefined;
+    const rawPassword = typeof passwordField === 'string' ? passwordField : '';
 
-    if (safeEqualStrings(rawPassword, WORKER_TOKEN) || safeEqualStrings(rawPassword, OPENCODE_TOKEN)) {
+    if (
+      rawPassword.length > 0 &&
+      (safeEqualStrings(rawPassword, WORKER_TOKEN) || safeEqualStrings(rawPassword, OPENCODE_TOKEN))
+    ) {
       recordLoginFailure(ipKey);
       res.status(403).json({
         accepted: false,
@@ -904,6 +1122,7 @@ async function bootstrap() {
 
   app.get('/api/gateway/overview', async (_req: Request, res: Response) => {
     const db = getDbStats();
+    const currentMode = getAuthMode();
     const baseInfo = {
       gateway: {
         running: Boolean(gwState.pid && gwState.port),
@@ -914,7 +1133,14 @@ async function bootstrap() {
         lastError: gwState.lastError,
         tlsMode: 'TLS 1.2+ (certificado local verificado)',
         tokenSource: {
-          admin: adminEnvPassword ? 'env' : getAuthMode() === 'claimed' ? 'claimed_hash' : 'unclaimed',
+          admin:
+            currentMode === 'env'
+              ? 'env'
+              : currentMode === 'claimed'
+                ? 'claimed_hash'
+                : currentMode === 'unconfigured'
+                  ? 'unconfigured_production'
+                  : 'unclaimed',
           opencode: opencodeEnvSet ? 'env' : 'ephemeral_memory',
           worker: workerEnvSet ? 'env' : 'ephemeral_memory',
         },
@@ -1246,7 +1472,9 @@ async function bootstrap() {
   const server = app.listen(PORT, HOST, () => {
     console.log(`[eda-runtime] Console protegido & Gateway Proxy em http://127.0.0.1:${PORT}`);
     console.log(`[eda-runtime] Gateway HTTPS Python PID=${gwState.pid ?? 'erro'} SQLite=${DB_PATH}`);
-    console.log(`[eda-runtime] Auth admin mode=${getAuthMode()}`);
+    console.log(
+      `[eda-runtime] Auth admin mode=${getAuthMode()} trustProxy=${String(TRUST_PROXY_CONFIG)}`,
+    );
   });
 
   const shutdown = async () => {

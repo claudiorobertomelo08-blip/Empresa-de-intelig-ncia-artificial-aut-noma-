@@ -97,7 +97,8 @@ interface ActionResult {
 
 interface AuthStatus {
   configured: boolean;
-  mode: 'env' | 'claimed' | 'unclaimed';
+  mode: 'env' | 'unconfigured' | 'claimed' | 'unclaimed';
+  setupEnabled?: boolean;
   authenticated: boolean;
   role: 'admin' | null;
 }
@@ -206,7 +207,11 @@ export function LiveConsoleSection() {
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-    const isSetup = authStatus?.mode === 'unclaimed';
+    const isSetup = authStatus?.mode === 'unclaimed' && authStatus.setupEnabled !== false;
+    if (authStatus?.mode === 'unconfigured') {
+      setAuthError('CONSOLE_ADMIN_PASSWORD não está configurada em produção.');
+      return;
+    }
     if (passwordInput.length < (isSetup ? 12 : 1)) {
       setAuthError(
         isSetup
@@ -380,7 +385,34 @@ export function LiveConsoleSection() {
   }
 
   if (!adminToken) {
-    const isSetup = authStatus?.mode === 'unclaimed';
+    if (authStatus?.mode === 'unconfigured') {
+      return (
+        <div className="max-w-lg mx-auto py-8">
+          <div className="bg-white border border-slate-200 rounded-md p-8 space-y-4">
+            <div className="flex items-center gap-2 text-xs font-medium text-amber-800">
+              <Lock className="w-3.5 h-3.5" />
+              <span>Console administrativo bloqueado em produção</span>
+            </div>
+            <h1 className="text-xl font-semibold tracking-tight text-slate-900">
+              CONSOLE_ADMIN_PASSWORD não configurada
+            </h1>
+            <p className="text-xs leading-relaxed text-slate-600">
+              Por segurança, o cadastro público inicial está desabilitado em produção e não existe
+              senha padrão. Defina a variável <span className="font-mono">CONSOLE_ADMIN_PASSWORD</span>{' '}
+              (separada dos tokens de OpenCode e Worker) nas configurações do servidor para
+              habilitar o login administrativo.
+            </p>
+            <p className="text-xs text-slate-500 pt-2 border-t border-slate-100 leading-relaxed">
+              As seis rotas oficiais do Worker (<span className="font-mono">/v1/worker/*</span>)
+              permanecem isoladas e autenticadas apenas por{' '}
+              <span className="font-mono">KW_GATEWAY_WORKER_TOKEN</span>.
+            </p>
+          </div>
+        </div>
+      );
+    }
+
+    const isSetup = authStatus?.mode === 'unclaimed' && authStatus.setupEnabled !== false;
     return (
       <div className="max-w-lg mx-auto py-8">
         <div className="bg-white border border-slate-200 rounded-md p-8 space-y-6">
@@ -394,7 +426,7 @@ export function LiveConsoleSection() {
             </h1>
             <p className="text-xs leading-relaxed text-slate-600">
               {isSetup
-                ? 'A variável CONSOLE_ADMIN_PASSWORD não está definida. Crie uma senha local (mínimo 12 caracteres) para proteger as rotas /api/gateway/*. Ela é armazenada apenas como hash scrypt no servidor e é distinta dos tokens de Worker e OpenCode.'
+                ? 'Ambiente de desenvolvimento controlado: a variável CONSOLE_ADMIN_PASSWORD não está definida. Crie uma senha local (mínimo 12 caracteres) para proteger as rotas /api/gateway/*. Em produção, este cadastro inicial fica desabilitado.'
                 : 'As rotas administrativas (/api/gateway/overview, /api/gateway/restart, /api/gateway/worker/run-once e túnel HTTPS) exigem autenticação separada das credenciais do Worker.'}
             </p>
           </div>
