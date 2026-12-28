@@ -10,7 +10,11 @@ Regras de segurança:
 - Rejeita espaços (inclusive nas extremidades), caracteres de controle e não-ASCII.
 - Nunca imprime, grava em arquivo, registra em log ou devolve o valor do token.
 - Não segue redirecionamentos HTTP (evita encaminhar `Authorization`).
-- Exige HTTP 200 com JSON válido no formato oficial `ApiListKernelsResponse` (`{"kernels": [...]}`).
+- Exige HTTP 200 com JSON válido em um dos dois formatos oficiais de `GET /api/v1/kernels/list`:
+  (1) array JSON na raiz (`[]` ou lista de objetos kernel com `ref` não vazio e `title` string),
+      conforme observado na resposta REST real de `www.kaggle.com/api/v1/kernels/list`; ou
+  (2) objeto `ApiListKernelsResponse` (`{"kernels": [...]}`, com `"nextPageToken"` string opcional).
+- Rejeita objeto vazio (`{}`), paginação sem `"kernels"`, tipos inesperados e itens malformados.
 - Detecta explicitamente envelopes de erro dentro de HTTP 200 antes da validação estrutural.
 - Emite apenas diagnóstico estrutural sanitizado (tipos, contagens e nomes de chaves sanitizados),
   nunca valores, referências, títulos, mensagens de erro, cookies, cabeçalhos ou tokens.
@@ -168,28 +172,54 @@ def _emit_structural_diagnostics(parsed: Any, *secrets: str) -> None:
         _emit_list_diagnostics(parsed, *secrets)
 
 
-def _is_valid_kernels_list_payload(parsed: Any) -> bool:
-    """Valida se o JSON corresponde ao formato oficial `ApiListKernelsResponse` de `GET /api/v1/kernels/list`.
-
-    Estrutura esperada: objeto JSON contendo a chave `"kernels"` com uma lista de objetos kernel
-    (lista `"kernels": []` é válida quando a conta autenticada não possui kernels). Quando não
-    vazia, cada item precisa ser um objeto (`dict`) com `"ref"` (string não vazia) e `"title"` (string).
-    """
-    if not isinstance(parsed, dict) or "kernels" not in parsed:
+def _is_valid_kernel_item(item: Any) -> bool:
+    if not isinstance(item, dict):
         return False
-    kernels = parsed["kernels"]
-    if not isinstance(kernels, list):
+    ref = item.get("ref")
+    title = item.get("title")
+    if not isinstance(ref, str) or not ref.strip():
         return False
-    for item in kernels:
-        if not isinstance(item, dict):
-            return False
-        ref = item.get("ref")
-        title = item.get("title")
-        if not isinstance(ref, str) or not ref.strip():
-            return False
-        if not isinstance(title, str):
-            return False
+    if not isinstance(title, str):
+        return False
     return True
+
+
+def _classify_kernels_list_payload(parsed: Any) -> tuple[str, int, bool] | None:
+    """Classifica os formatos legítimos de `GET /api/v1/kernels/list`.
+
+    Retorna `(response_format, item_count, has_next_page_token)` quando válido, ou `None`:
+    - `json_array`: resposta REST em lista na raiz (`[]` ou lista de kernels válidos).
+    - `kernels_object`: envelope `ApiListKernelsResponse` com `"kernels"` (lista de kernels
+      válidos) e `"nextPageToken"` opcional do tipo `str` (nunca exposto em log).
+
+    Rejeita explicitamente `{}`, objetos genéricos, `"nextPageToken"` sem `"kernels"`,
+    tipos incorretos e itens malformados.
+    """
+    if isinstance(parsed, list):
+        if not all(_is_valid_kernel_item(item) for item in parsed):
+            return None
+        return ("json_array", len(parsed), False)
+
+    if isinstance(parsed, dict) and "kernels" in parsed:
+        kernels = parsed["kernels"]
+        if not isinstance(kernels, list):
+            return None
+        if not all(_is_valid_kernel_item(item) for item in kernels):
+            return None
+        has_next_page_token = False
+        if "nextPageToken" in parsed:
+            next_token = parsed["nextPageToken"]
+            if not isinstance(next_token, str):
+                return None
+            has_next_page_token = bool(next_token)
+        return ("kernels_object", len(kernels), has_next_page_token)
+
+    return None
+
+
+def _is_valid_kernels_list_payload(parsed: Any) -> bool:
+    """Valida se o JSON corresponde a um formato legítimo de `GET /api/v1/kernels/list`."""
+    return _classify_kernels_list_payload(parsed) is not None
 
 
 def _is_json_content_type(content_type: str | None) -> bool:
@@ -284,18 +314,24 @@ def main() -> int:
                 )
                 return 1
 
-            structure_valid = _is_valid_kernels_list_payload(parsed)
+            classification = _classify_kernels_list_payload(parsed)
+            structure_valid = classification is not None
             print(f"structure_valid={structure_valid}")
-            if not structure_valid:
+            if classification is None:
                 _emit_structural_diagnostics(parsed, token)
                 print("status=unexpected_response_structure")
                 print(
-                    "detail=JSON recebido não corresponde a ApiListKernelsResponse "
-                    "({'kernels': [...]}) de /api/v1/kernels/list."
+                    "detail=JSON recebido não corresponde à resposta REST em array ([...]) nem a "
+                    "ApiListKernelsResponse ({'kernels': [...]}) de /api/v1/kernels/list."
                 )
                 return 1
 
-            print(f"returned_items={len(parsed['kernels'])}")
+            response_format, item_count, has_next_page_token = classification
+            result_kind = "empty" if item_count == 0 else "non_empty"
+            print(f"response_format={response_format}")
+            print(f"returned_items={item_count}")
+            print(f"result_kind={result_kind}")
+            print(f"has_next_page_token={has_next_page_token}")
             print("status=authenticated_read_only_ok")
             return 0
     except urllib.error.HTTPError as exc:

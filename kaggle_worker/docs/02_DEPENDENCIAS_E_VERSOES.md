@@ -8,13 +8,13 @@
 | `playwright` | `1.66.1` | Controle do Chromium headed e snapshots de segurança | Fixado no `requirements.in`; disponibilidade/resolução pendente |
 | `PyVirtualDisplay` | `3.0` | Gerenciamento do display virtual Xvfb (1920×1080) | Fixado no `requirements.in`; resolução transitiva pendente |
 
-## Por que `requirements.lock` ainda não existe
+## Status de `requirements.lock`
 
-O ambiente isolado de preparação dispõe apenas de `Python 3.11.2`, sem `pip3` e sem autorização para acessar o PyPI. Conforme a ordem de construção:
+O ambiente isolado local dispõe apenas de `Python 3.11.2`, sem `pip3` e sem autorização para acessar o PyPI. No GitHub Actions (execução manual #3 de `validate_kaggle_worker.yml`), o lockfile foi gerado e validado com hashes SHA-256 reais (`f1d608c3da2257a7cf8649e533ca8a4579aa064fe6d4ed087a8a298eeb2dd153`), mas ainda não está versionado na raiz de `kaggle_worker/`.
 
-- **Nenhum hash SHA-256 foi inventado.**
-- **Nenhuma versão transitiva foi declarada validada.**
-- Foi entregue `requirements.lock.TEMPLATE` como marcador explícito de pendência.
+- **Nenhum hash SHA-256 foi inventado neste ambiente.**
+- **Dependências de sistema (`scripts/install_system_deps.sh`):** incluem `xauth` e `gnome-screenshot` (necessários para autenticação X11 e captura real do PyAutoGUI em Xvfb, identificados nas execuções #3 e #5).
+- `requirements.lock.TEMPLATE` permanece como referência de pendência para versionamento futuro autorizado.
 
 ## Dependências adicionais confirmadas no `setup.py` de `gui-agents==0.3.2`
 

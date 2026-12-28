@@ -111,7 +111,10 @@ class TestKaggleAuthProbe(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(opener.calls, 1)
         self.assertIn("status=authenticated_read_only_ok", stdout)
+        self.assertIn("response_format=kernels_object", stdout)
         self.assertIn("returned_items=1", stdout)
+        self.assertIn("result_kind=non_empty", stdout)
+        self.assertIn("has_next_page_token=False", stdout)
         self.assertNotIn("sample-notebook", stdout)
 
     def test_http_200_empty_kernels_list_succeeds(self) -> None:
@@ -120,7 +123,69 @@ class TestKaggleAuthProbe(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(opener.calls, 1)
         self.assertIn("status=authenticated_read_only_ok", stdout)
+        self.assertIn("response_format=kernels_object", stdout)
         self.assertIn("returned_items=0", stdout)
+        self.assertIn("result_kind=empty", stdout)
+        self.assertIn("has_next_page_token=False", stdout)
+
+    def test_http_200_empty_json_array_succeeds(self) -> None:
+        opener = _FakeOpener(_FakeHTTPResponse(b"[]", status=200, content_type="application/json; charset=utf-8"))
+        rc, stdout, _ = self._run_probe(FAKE_VALID_TOKEN, opener)
+        self.assertEqual(rc, 0)
+        self.assertEqual(opener.calls, 1)
+        self.assertIn("structure_valid=True", stdout)
+        self.assertIn("response_format=json_array", stdout)
+        self.assertIn("returned_items=0", stdout)
+        self.assertIn("result_kind=empty", stdout)
+        self.assertIn("has_next_page_token=False", stdout)
+        self.assertIn("status=authenticated_read_only_ok", stdout)
+
+    def test_http_200_root_array_with_valid_kernels_succeeds(self) -> None:
+        payload = json.dumps(
+            [
+                {"id": 10, "ref": "owner/secret-notebook-1", "title": "Secret One"},
+                {"id": 11, "ref": "owner/secret-notebook-2", "title": ""},
+            ]
+        ).encode("utf-8")
+        opener = _FakeOpener(_FakeHTTPResponse(payload, status=200, content_type="application/json"))
+        rc, stdout, stderr = self._run_probe(FAKE_VALID_TOKEN, opener)
+        self.assertEqual(rc, 0)
+        self.assertEqual(opener.calls, 1)
+        self.assertIn("structure_valid=True", stdout)
+        self.assertIn("response_format=json_array", stdout)
+        self.assertIn("returned_items=2", stdout)
+        self.assertIn("result_kind=non_empty", stdout)
+        self.assertIn("has_next_page_token=False", stdout)
+        self.assertIn("status=authenticated_read_only_ok", stdout)
+        for forbidden in ("secret-notebook-1", "secret-notebook-2", "Secret One"):
+            self.assertNotIn(forbidden, stdout)
+            self.assertNotIn(forbidden, stderr)
+
+    def test_http_200_kernels_object_pagination_succeeds_without_leaking_token(self) -> None:
+        cases = [
+            ({"kernels": [], "nextPageToken": "secret_page_tok_empty"}, 0, "empty", True),
+            (
+                {"kernels": [{"ref": "owner/secret-nb", "title": "Secret Title"}], "nextPageToken": "secret_page_tok_full"},
+                1,
+                "non_empty",
+                True,
+            ),
+            ({"kernels": [], "nextPageToken": ""}, 0, "empty", False),
+        ]
+        for payload_obj, expected_count, expected_kind, expected_has_next in cases:
+            with self.subTest(kind=expected_kind, has_next=expected_has_next):
+                body = json.dumps(payload_obj).encode("utf-8")
+                opener = _FakeOpener(_FakeHTTPResponse(body, status=200, content_type="application/json"))
+                rc, stdout, stderr = self._run_probe(FAKE_VALID_TOKEN, opener)
+                self.assertEqual(rc, 0)
+                self.assertIn("response_format=kernels_object", stdout)
+                self.assertIn(f"returned_items={expected_count}", stdout)
+                self.assertIn(f"result_kind={expected_kind}", stdout)
+                self.assertIn(f"has_next_page_token={expected_has_next}", stdout)
+                self.assertIn("status=authenticated_read_only_ok", stdout)
+                for forbidden in ("secret_page_tok_empty", "secret_page_tok_full", "secret-nb", "Secret Title"):
+                    self.assertNotIn(forbidden, stdout)
+                    self.assertNotIn(forbidden, stderr)
 
     def test_request_uses_official_get_host_path_and_query_params(self) -> None:
         opener = _FakeOpener(_FakeHTTPResponse(b'{"kernels": []}', status=200, content_type="application/json"))
@@ -161,8 +226,13 @@ class TestKaggleAuthProbe(unittest.TestCase):
 
     def test_http_200_unexpected_json_structures_fail(self) -> None:
         bad_payloads = [
-            b"[]",
-            b'[{"ref": "owner/sample", "title": "RootListNotObject"}]',
+            b'["not-a-dict"]',
+            b"[{}]",
+            b'[{"ref": "", "title": "EmptyRef"}]',
+            b'[{"ref": "   ", "title": "BlankRef"}]',
+            b'[{"ref": 123, "title": "NonStringRef"}]',
+            b'[{"ref": "owner/slug"}]',
+            b'[{"ref": "owner/slug", "title": 456}]',
             b'{"status": "ok"}',
             b'{"kernels": null}',
             b'{"kernels": "not-a-list"}',
@@ -174,6 +244,9 @@ class TestKaggleAuthProbe(unittest.TestCase):
             b'{"kernels": [{"ref": 123, "title": "NonStringRef"}]}',
             b'{"kernels": [{"ref": "owner/slug"}]}',
             b'{"kernels": [{"ref": "owner/slug", "title": 456}]}',
+            b'{"kernels": [], "nextPageToken": 123}',
+            b'{"kernels": [], "nextPageToken": null}',
+            b'{"kernels": [], "nextPageToken": []}',
             b"123",
         ]
         for body in bad_payloads:
@@ -276,6 +349,7 @@ class TestKaggleAuthProbe(unittest.TestCase):
             ({"error": {"detail": "nested_secret_err"}}, False),
             ({"errors": ["list_secret_err"]}, False),
             ({"kernels": [], "error": "Unauthorized_secret"}, False),
+            ({"kernels": [], "nextPageToken": "page_tok_err", "error": "Unauthorized_secret"}, False),
             ({"kernels": [{"ref": "owner/secret-nb", "title": "SecretTitle"}], "code": 403}, True),
         ]
         secrets_to_hide = [
@@ -285,6 +359,7 @@ class TestKaggleAuthProbe(unittest.TestCase):
             "nested_secret_err",
             "list_secret_err",
             "Unauthorized_secret",
+            "page_tok_err",
             "secret-nb",
             "SecretTitle",
         ]
@@ -366,7 +441,7 @@ class TestKaggleAuthProbe(unittest.TestCase):
         self.assertNotIn("opaque_secret_page_tok", stderr)
 
     def test_http_200_root_list_diagnostics_without_leaking_values(self) -> None:
-        body = json.dumps([{"ref": "owner/secret-nb", "title": "Secret Title"}]).encode("utf-8")
+        body = json.dumps([{"ref": "owner/secret-nb", "title": None}]).encode("utf-8")
         opener = _FakeOpener(_FakeHTTPResponse(body, status=200, content_type="application/json"))
         rc, stdout, stderr = self._run_probe(FAKE_VALID_TOKEN, opener)
         self.assertEqual(rc, 1)
@@ -376,11 +451,9 @@ class TestKaggleAuthProbe(unittest.TestCase):
         self.assertIn("first_item_type=dict", stdout)
         self.assertIn("first_item_key_count=2", stdout)
         self.assertIn('first_item_keys=["ref", "title"]', stdout)
-        self.assertIn('first_item_key_types={"ref": "str", "title": "str"}', stdout)
+        self.assertIn('first_item_key_types={"ref": "str", "title": "null"}', stdout)
         self.assertNotIn("secret-nb", stdout)
-        self.assertNotIn("Secret Title", stdout)
         self.assertNotIn("secret-nb", stderr)
-        self.assertNotIn("Secret Title", stderr)
 
     def test_http_200_malformed_kernels_items_emit_safe_diagnostics(self) -> None:
         cases = [
