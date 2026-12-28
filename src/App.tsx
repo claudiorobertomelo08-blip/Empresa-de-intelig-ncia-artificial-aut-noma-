@@ -2,30 +2,25 @@ import { useState } from 'react';
 import { Download } from 'lucide-react';
 import { PACKAGE_FILES } from './data/packageBundle';
 import { buildPackageZipBlob, triggerDownload } from './utils/zipBuilder';
-import { OverviewSection } from './components/OverviewSection';
+import { LiveConsoleSection } from './components/LiveConsoleSection';
+import { GoogleEnvsSection } from './components/GoogleEnvsSection';
 import { FileExplorerSection } from './components/FileExplorerSection';
 import { VerificationSection } from './components/VerificationSection';
 import { GithubTransferSection } from './components/GithubTransferSection';
 
-type TabId = 'overview' | 'files' | 'verification' | 'github';
+type TabId = 'live' | 'envs' | 'files' | 'verification' | 'github';
 
 const NAV_ITEMS: { id: TabId; label: string }[] = [
-  { id: 'overview', label: 'Visão geral' },
+  { id: 'live', label: 'Execução' },
+  { id: 'envs', label: 'Ambientes' },
   { id: 'files', label: 'Arquivos' },
   { id: 'verification', label: 'Verificação' },
   { id: 'github', label: 'GitHub' },
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabId>('overview');
+  const [activeTab, setActiveTab] = useState<TabId>('live');
   const [selectedPath, setSelectedPath] = useState<string>('kaggle_worker/README.md');
-
-  const handleOpenFiles = (path?: string) => {
-    if (path) {
-      setSelectedPath(path);
-    }
-    setActiveTab('files');
-  };
 
   const handleDownloadZip = () => {
     const blob = buildPackageZipBlob(PACKAGE_FILES);
@@ -40,11 +35,11 @@ export default function App() {
             href="#top"
             onClick={(e) => {
               e.preventDefault();
-              setActiveTab('overview');
+              setActiveTab('live');
             }}
             className="text-base font-semibold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
-            Kaggle Worker
+            Empresa Digital Autônoma
           </a>
 
           <nav aria-label="Navegação principal" className="hidden md:flex items-center gap-6">
@@ -70,7 +65,7 @@ export default function App() {
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#0f4c5c] rounded-md hover:bg-[#0a3642] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            Baixar pacote ZIP
+            Baixar ZIP
           </button>
         </div>
 
@@ -96,14 +91,8 @@ export default function App() {
       </header>
 
       <main className="flex-1 max-w-[1360px] w-full mx-auto px-6 py-8">
-        {activeTab === 'overview' && (
-          <OverviewSection
-            files={PACKAGE_FILES}
-            onOpenFiles={handleOpenFiles}
-            onOpenVerification={() => setActiveTab('verification')}
-            onOpenGithub={() => setActiveTab('github')}
-          />
-        )}
+        {activeTab === 'live' && <LiveConsoleSection />}
+        {activeTab === 'envs' && <GoogleEnvsSection />}
         {activeTab === 'files' && (
           <FileExplorerSection
             files={PACKAGE_FILES}
@@ -119,9 +108,9 @@ export default function App() {
 
       <footer className="border-t border-slate-200 bg-white">
         <div className="max-w-[1360px] mx-auto px-6 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-slate-500">
-          <span>Empresa Digital Autônoma · Pacote de preparação Kaggle Worker</span>
+          <span>Empresa Digital Autônoma · Runtime gratuito Google AI Studio + Kaggle</span>
           <span className="tabular-nums">
-            {PACKAGE_FILES.length} arquivos · Nenhuma execução externa realizada
+            {PACKAGE_FILES.length} arquivos no pacote · Escopo demonstrativo demo_noop
           </span>
         </div>
       </footer>

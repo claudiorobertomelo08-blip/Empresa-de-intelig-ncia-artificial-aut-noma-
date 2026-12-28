@@ -27,7 +27,9 @@ DEMO_ALLOWED_DOMAINS: frozenset[str] = frozenset({"example.com"})
 OPENCODE_ROUTES: dict[str, str] = {
     "health": "/v1/opencode/health",
     "submit_task": "/v1/opencode/tasks",
+    "list_tasks": "/v1/opencode/tasks",
     "task_status_prefix": "/v1/opencode/tasks/",
+    "audit": "/v1/opencode/audit",
 }
 
 MAX_BODY_BYTES = 65_536

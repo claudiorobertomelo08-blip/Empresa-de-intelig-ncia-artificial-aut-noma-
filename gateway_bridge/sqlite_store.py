@@ -412,6 +412,15 @@ class SQLiteTaskStore:
                 raise TaskNotFoundError(task_id)
             return _row_to_task_record(row, self._checkpoint_count(task_id))
 
+    def list_tasks(self, *, limit: int = 50) -> list[TaskRecord]:
+        safe_limit = max(1, min(int(limit), 200))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tasks ORDER BY seq DESC LIMIT ?;",
+                (safe_limit,),
+            ).fetchall()
+            return [_row_to_task_record(r, self._checkpoint_count(r["task_id"])) for r in rows]
+
     def claim_task(
         self,
         *,

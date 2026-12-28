@@ -124,3 +124,16 @@ class OpenCodeGatewayClient:
         safe_id = quote(str(task_id), safe="")
         _, data = self._request_json("GET", OPENCODE_ROUTES["task_status_prefix"] + safe_id)
         return data
+
+    def list_tasks(self) -> dict[str, Any]:
+        _, data = self._request_json("GET", OPENCODE_ROUTES["list_tasks"])
+        return data
+
+    def get_task_checkpoints(self, task_id: str) -> dict[str, Any]:
+        safe_id = quote(str(task_id), safe="")
+        _, data = self._request_json("GET", OPENCODE_ROUTES["task_status_prefix"] + safe_id + "/checkpoints")
+        return data
+
+    def get_audit_events(self) -> dict[str, Any]:
+        _, data = self._request_json("GET", OPENCODE_ROUTES["audit"])
+        return data

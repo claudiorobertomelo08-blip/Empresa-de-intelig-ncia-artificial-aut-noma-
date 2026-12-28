@@ -170,6 +170,28 @@ class InMemoryTaskStore:
                 raise TaskNotFoundError(task_id)
             return rec
 
+    def list_tasks(self, *, limit: int = 50) -> list[TaskRecord]:
+        safe_limit = max(1, min(int(limit), 200))
+        with self._lock:
+            return list(reversed(list(self._tasks.values())))[:safe_limit]
+
+    def get_checkpoints(self, task_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if rec is None:
+                return []
+            return [
+                {
+                    "attempt": rec.attempt,
+                    "lease_id": rec.lease_id,
+                    "lease_generation": rec.lease_generation,
+                    "payload": dict(cp),
+                    "payload_sha256": "",
+                    "created_at_epoch": rec.updated_at_epoch,
+                }
+                for cp in rec.checkpoints
+            ]
+
     def _is_expired(self, rec: TaskRecord, now: float) -> bool:
         return rec.lease_expires_at_epoch is not None and now >= rec.lease_expires_at_epoch
 

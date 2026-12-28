@@ -235,10 +235,69 @@ def _make_handler(
                 self._send_json(200, {"status": "ok", "role": "opencode"})
                 return
 
+            if path == OPENCODE_ROUTES["list_tasks"]:
+                if not self._authenticate("opencode", path):
+                    return
+                records = store.list_tasks(limit=50)
+                self._send_json(
+                    200,
+                    {
+                        "accepted": True,
+                        "tasks": [r.to_public_dict() for r in records],
+                        "storage_backend": type(store).__name__,
+                    },
+                )
+                return
+
+            if path == OPENCODE_ROUTES["audit"]:
+                if not self._authenticate("opencode", path):
+                    return
+                events = store.get_audit_events()
+                self._send_json(
+                    200,
+                    {
+                        "accepted": True,
+                        "events": events[-200:],
+                        "total_count": len(events),
+                    },
+                )
+                return
+
             if path.startswith(OPENCODE_ROUTES["task_status_prefix"]):
                 if not self._authenticate("opencode", path):
                     return
-                task_id = path[len(OPENCODE_ROUTES["task_status_prefix"]) :]
+                rest = path[len(OPENCODE_ROUTES["task_status_prefix"]) :]
+                if rest.endswith("/checkpoints"):
+                    task_id = rest[: -len("/checkpoints")]
+                    if not task_id or "/" in task_id:
+                        self._send_json(400, {"accepted": False, "error_code": "invalid_task_id"})
+                        return
+                    try:
+                        rec = store.get_task(task_id)
+                        checkpoints = store.get_checkpoints(task_id)
+                    except TaskNotFoundError:
+                        self._send_json(404, {"accepted": False, "error_code": "task_not_found"})
+                        return
+                    except RuntimeError as exc:
+                        self._send_json(
+                            500,
+                            {
+                                "accepted": False,
+                                "error_code": "checkpoint_integrity_error",
+                                "reason": redact_text(str(exc)),
+                            },
+                        )
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "accepted": True,
+                            "task_id": rec.task_id,
+                            "checkpoints": checkpoints,
+                        },
+                    )
+                    return
+                task_id = rest
                 if not task_id or "/" in task_id:
                     self._send_json(400, {"accepted": False, "error_code": "invalid_task_id"})
                     return
