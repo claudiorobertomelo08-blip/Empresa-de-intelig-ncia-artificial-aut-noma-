@@ -1,5 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Play, RefreshCw, RotateCcw, Send, ShieldCheck, CheckSquare } from 'lucide-react';
+import {
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  ShieldCheck,
+  CheckSquare,
+  Lock,
+  LogOut,
+  Globe,
+  Square,
+  Copy,
+  Check,
+} from 'lucide-react';
 
 interface TaskItem {
   task_id: string;
@@ -28,6 +41,20 @@ interface AuditEvent {
   reason: string;
 }
 
+interface TunnelStatus {
+  binaryAvailable: boolean;
+  running: boolean;
+  pid: number | null;
+  publicUrl: string | null;
+  registered: boolean;
+  tlsVerifiedOrigin: boolean;
+  protocol: string;
+  startedAt: string | null;
+  restartCount: number;
+  targetPort: number | null;
+  lastError: string | null;
+}
+
 interface OverviewResponse {
   gateway: {
     running: boolean;
@@ -37,8 +64,9 @@ interface OverviewResponse {
     restartCount: number;
     lastError: string | null;
     tlsMode: string;
-    tokenSource: { opencode: string; worker: string };
+    tokenSource: { admin: string; opencode: string; worker: string };
   };
+  tunnel: TunnelStatus;
   storage: {
     backend: string;
     exists: boolean;
@@ -67,6 +95,13 @@ interface ActionResult {
   data: unknown;
 }
 
+interface AuthStatus {
+  configured: boolean;
+  mode: 'env' | 'claimed' | 'unclaimed';
+  authenticated: boolean;
+  role: 'admin' | null;
+}
+
 const STATUS_LABEL: Record<string, { label: string; color: string }> = {
   queued: { label: 'Na fila', color: 'text-amber-700' },
   leased: { label: 'Em execução', color: 'text-[#0f4c5c]' },
@@ -90,6 +125,14 @@ function formatBytes(bytes: number): string {
 }
 
 export function LiveConsoleSection() {
+  // Admin session token held strictly in JS/React memory (never localStorage or sessionStorage).
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [passwordConfirm, setPasswordConfirm] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -101,29 +144,139 @@ export function LiveConsoleSection() {
   const [actionResult, setActionResult] = useState<ActionResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [panelTab, setPanelTab] = useState<'tasks' | 'audit'>('tasks');
+  const [copiedTunnel, setCopiedTunnel] = useState(false);
+
+  const authHeaders = useCallback(
+    (includeJson = false): Record<string, string> => {
+      const h: Record<string, string> = { 'X-Requested-With': 'eda-console' };
+      if (adminToken) h.Authorization = `Bearer ${adminToken}`;
+      if (includeJson) h['Content-Type'] = 'application/json';
+      return h;
+    },
+    [adminToken],
+  );
+
+  const checkAuthStatus = useCallback(async () => {
+    try {
+      const headers: Record<string, string> = {};
+      if (adminToken) headers.Authorization = `Bearer ${adminToken}`;
+      const res = await fetch('/api/auth/status', { headers });
+      if (res.ok) {
+        const data = (await res.json()) as AuthStatus;
+        setAuthStatus(data);
+        if (!data.authenticated && adminToken) {
+          setAdminToken(null);
+        }
+      }
+    } catch {
+      // Keep current state cleanly.
+    } finally {
+      setLoading(false);
+    }
+  }, [adminToken]);
+
+  useEffect(() => {
+    void checkAuthStatus();
+  }, [checkAuthStatus]);
 
   const fetchOverview = useCallback(async () => {
+    if (!adminToken) return;
     try {
       setErrorMsg(null);
-      const res = await fetch('/api/gateway/overview');
+      const res = await fetch('/api/gateway/overview', { headers: authHeaders() });
+      if (res.status === 401 || res.status === 403) {
+        setAdminToken(null);
+        setOverview(null);
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = (await res.json()) as OverviewResponse;
       setOverview(json);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Falha ao consultar o Gateway.');
-    } finally {
-      setLoading(false);
     }
-  }, []);
+  }, [adminToken, authHeaders]);
 
   useEffect(() => {
-    void fetchOverview();
-  }, [fetchOverview]);
+    if (adminToken) {
+      void fetchOverview();
+    }
+  }, [adminToken, fetchOverview]);
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    const isSetup = authStatus?.mode === 'unclaimed';
+    if (passwordInput.length < (isSetup ? 12 : 1)) {
+      setAuthError(
+        isSetup
+          ? 'A senha administrativa inicial deve ter ao menos 12 caracteres.'
+          : 'Informe a senha administrativa.',
+      );
+      return;
+    }
+    if (isSetup && passwordInput !== passwordConfirm) {
+      setAuthError('As senhas não coincidem.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const endpoint = isSetup ? '/api/auth/setup' : '/api/auth/login';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'eda-console',
+        },
+        body: JSON.stringify({ password: passwordInput }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.token) {
+        setAuthError(json.reason || 'Falha na autenticação.');
+        return;
+      }
+      setPasswordInput('');
+      setPasswordConfirm('');
+      setAdminToken(String(json.token));
+      setAuthStatus({
+        configured: true,
+        mode: json.mode || (isSetup ? 'claimed' : 'env'),
+        authenticated: true,
+        role: 'admin',
+      });
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Erro ao autenticar.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', headers: authHeaders() });
+    } catch {
+      // Clear local memory regardless.
+    }
+    setAdminToken(null);
+    setOverview(null);
+    setSelectedTaskId(null);
+    setCheckpoints([]);
+    setActionResult(null);
+    void checkAuthStatus();
+  };
 
   const loadCheckpoints = async (taskId: string) => {
+    if (!adminToken) return;
     setSelectedTaskId(taskId);
     try {
-      const res = await fetch(`/api/gateway/tasks/${encodeURIComponent(taskId)}/checkpoints`);
+      const res = await fetch(`/api/gateway/tasks/${encodeURIComponent(taskId)}/checkpoints`, {
+        headers: authHeaders(),
+      });
+      if (res.status === 401 || res.status === 403) {
+        setAdminToken(null);
+        return;
+      }
       const json = await res.json();
       setCheckpoints(Array.isArray(json.checkpoints) ? json.checkpoints : []);
     } catch {
@@ -142,9 +295,14 @@ export function LiveConsoleSection() {
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: body ? JSON.stringify(body) : '{}',
       });
+      if (res.status === 401 || res.status === 403) {
+        setAdminToken(null);
+        setErrorMsg('Sessão administrativa expirada ou recusada.');
+        return;
+      }
       const json = await res.json();
       const ok = res.ok && json.ok !== false && json.allPassed !== false && json.accepted !== false;
       setActionResult({ title, ok, data: json });
@@ -169,15 +327,19 @@ export function LiveConsoleSection() {
     try {
       const submitRes = await fetch('/api/gateway/tasks', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify({ instruction }),
       });
+      if (submitRes.status === 401 || submitRes.status === 403) {
+        setAdminToken(null);
+        return;
+      }
       const submitJson = await submitRes.json();
       if (!submitRes.ok) throw new Error(submitJson.reason || 'Falha ao enviar tarefa.');
 
       const workerRes = await fetch('/api/gateway/worker/run-once', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify({ worker_id: 'ai-studio-demo-worker' }),
       });
       const workerJson = await workerRes.json();
@@ -199,7 +361,100 @@ export function LiveConsoleSection() {
     }
   };
 
+  const copyTunnelUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedTunnel(true);
+      setTimeout(() => setCopiedTunnel(false), 1800);
+    } catch {
+      // Ignore clipboard failure.
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="bg-white border border-slate-200 rounded-md p-8 text-sm text-slate-600">
+        Verificando sessão administrativa...
+      </div>
+    );
+  }
+
+  if (!adminToken) {
+    const isSetup = authStatus?.mode === 'unclaimed';
+    return (
+      <div className="max-w-lg mx-auto py-8">
+        <div className="bg-white border border-slate-200 rounded-md p-8 space-y-6">
+          <div className="space-y-2">
+            <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
+              <Lock className="w-3.5 h-3.5" />
+              <span>Acesso administrativo protegido · Papel separado do Worker</span>
+            </div>
+            <h1 className="text-xl font-semibold tracking-tight text-slate-900">
+              {isSetup ? 'Definir senha administrativa inicial' : 'Entrar no console do Gateway'}
+            </h1>
+            <p className="text-xs leading-relaxed text-slate-600">
+              {isSetup
+                ? 'A variável CONSOLE_ADMIN_PASSWORD não está definida. Crie uma senha local (mínimo 12 caracteres) para proteger as rotas /api/gateway/*. Ela é armazenada apenas como hash scrypt no servidor e é distinta dos tokens de Worker e OpenCode.'
+                : 'As rotas administrativas (/api/gateway/overview, /api/gateway/restart, /api/gateway/worker/run-once e túnel HTTPS) exigem autenticação separada das credenciais do Worker.'}
+            </p>
+          </div>
+
+          <form onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-4">
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-slate-700">
+                {isSetup ? 'Nova senha administrativa (mín. 12 caracteres)' : 'Senha administrativa'}
+              </span>
+              <input
+                type="password"
+                autoComplete={isSetup ? 'new-password' : 'current-password'}
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-md bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0f4c5c]/30 focus:border-[#0f4c5c]"
+                required
+              />
+            </label>
+
+            {isSetup && (
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-slate-700">Confirmar senha</span>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={passwordConfirm}
+                  onChange={(e) => setPasswordConfirm(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-md bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0f4c5c]/30 focus:border-[#0f4c5c]"
+                  required
+                />
+              </label>
+            )}
+
+            {authError && (
+              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-md p-3">
+                {authError}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={authBusy}
+              className="w-full px-4 py-2 text-xs font-medium text-white bg-[#0f4c5c] rounded-md hover:bg-[#0a3642] disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {authBusy ? 'Validando...' : isSetup ? 'Salvar e abrir console' : 'Entrar'}
+            </button>
+          </form>
+
+          <p className="text-xs text-slate-500 pt-2 border-t border-slate-100 leading-relaxed">
+            O token de sessão fica apenas na memória desta aba (nunca em localStorage). Ao publicar,
+            defina CONSOLE_ADMIN_PASSWORD, OPENCODE_GATEWAY_TOKEN e KW_GATEWAY_WORKER_TOKEN em
+            Settings → Secrets.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   const gw = overview?.gateway;
+  const tun = overview?.tunnel;
   const st = overview?.storage;
   const tasks = overview?.tasks ?? [];
   const auditEvents = overview?.auditEvents ?? [];
@@ -211,15 +466,15 @@ export function LiveConsoleSection() {
       <section className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6 pb-6 border-b border-slate-200">
         <div className="space-y-2 max-w-2xl">
           <p className="text-xs font-medium text-slate-500">
-            Execução ao vivo · Google AI Studio · Escopo demonstrativo demo_noop
+            Console autenticado · Escopo demonstrativo demo_noop · SQLiteTaskStore
           </p>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">
             Console do Gateway HTTPS e Worker
           </h1>
           <p className="text-sm leading-relaxed text-slate-600">
-            Envia tarefas controladas como OpenCode, executa o ciclo real do Worker sobre HTTPS com
-            SQLiteTaskStore, reinicia o processo do Gateway e testa a recuperação de leases
-            interrompidas sem custos ou ações externas.
+            Gerencie tarefas controladas como OpenCode, abra o túnel temporário gratuito
+            Cloudflare (TLS verificado com --origin-ca-pool), reinicie o Gateway e teste a
+            recuperação de leases interrompidas.
           </p>
         </div>
 
@@ -242,6 +497,14 @@ export function LiveConsoleSection() {
             <RefreshCw className="w-3.5 h-3.5" />
             Atualizar
           </button>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sair
+          </button>
         </div>
       </section>
 
@@ -251,12 +514,12 @@ export function LiveConsoleSection() {
         </div>
       )}
 
-      {/* Key Metrics Grid — single elevation, hairline borders, tabular numerals */}
+      {/* Key Metrics Grid */}
       <section className="grid grid-cols-2 lg:grid-cols-4 border border-slate-200 rounded-md bg-white divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
         <div className="p-5 space-y-1">
           <p className="text-xs text-slate-500">Gateway HTTPS Python</p>
           <p className="text-lg font-semibold text-slate-900 tabular-nums">
-            {loading ? '...' : gw?.running ? `Ativo · PID ${gw.pid}` : 'Parado'}
+            {gw?.running ? `Ativo · PID ${gw.pid}` : 'Parado'}
           </p>
           <p className="text-xs text-slate-500 tabular-nums">
             {gw?.restartCount ?? 0} reinício(s) · TLS 1.2+
@@ -284,8 +547,78 @@ export function LiveConsoleSection() {
             {overview?.auditTotalCount ?? 0}
           </p>
           <p className="text-xs text-slate-500">
-            Tokens: {gw?.tokenSource.opencode === 'env' ? 'Secrets' : 'efêmeros em memória'}
+            Admin: {gw?.tokenSource.admin === 'env' ? 'Secret' : 'hash local'}
           </p>
+        </div>
+      </section>
+
+      {/* Cloudflare Quick Tunnel Control (TLS verified end-to-end) */}
+      <section className="bg-white border border-slate-200 rounded-md p-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+        <div className="space-y-1 max-w-2xl">
+          <div className="flex items-center gap-2 text-xs font-medium text-slate-900">
+            <Globe className="w-3.5 h-3.5 text-[#0f4c5c]" />
+            <span>Túnel HTTPS temporário Cloudflare (cloudflared)</span>
+          </div>
+          <p className="text-xs text-slate-600 leading-relaxed">
+            Expõe apenas o Gateway HTTPS Python (nunca este console administrativo) usando
+            <span className="font-mono"> --origin-ca-pool</span> e
+            <span className="font-mono"> --protocol http2</span>. Certificado verificado ponta a
+            ponta, sem <span className="font-mono">--no-tls-verify</span> e sem custos.
+          </p>
+          {tun?.publicUrl && (
+            <div className="flex items-center gap-2 pt-2">
+              <code className="px-2.5 py-1 text-xs bg-slate-50 border border-slate-200 rounded text-slate-900 truncate max-w-md">
+                {tun.publicUrl}
+              </code>
+              <button
+                type="button"
+                onClick={() => void copyTunnelUrl(tun.publicUrl!)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {copiedTunnel ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                {copiedTunnel ? 'Copiado' : 'Copiar'}
+              </button>
+              <span className="text-xs text-slate-500">
+                {tun.registered ? 'Registrado' : 'Conectando'}
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {!tun?.running ? (
+            <button
+              type="button"
+              disabled={busyAction !== null || !tun?.binaryAvailable}
+              onClick={() =>
+                void runAction(
+                  'tunnel-start',
+                  'Iniciar túnel Cloudflare HTTPS (TLS verificado)',
+                  '/api/gateway/tunnel/start',
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-[#0f4c5c] rounded-md hover:bg-[#0a3642] disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              {busyAction === 'tunnel-start' ? 'Abrindo...' : 'Iniciar túnel HTTPS'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() =>
+                void runAction(
+                  'tunnel-stop',
+                  'Encerrar túnel Cloudflare HTTPS',
+                  '/api/gateway/tunnel/stop',
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-md hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Square className="w-3.5 h-3.5" />
+              {busyAction === 'tunnel-stop' ? 'Parando...' : 'Encerrar túnel'}
+            </button>
+          )}
         </div>
       </section>
 
@@ -407,7 +740,9 @@ export function LiveConsoleSection() {
           <div className="pt-4 border-t border-slate-200 space-y-2">
             <div className="flex items-center justify-between gap-4 text-xs">
               <span className="font-medium text-slate-900">{actionResult.title}</span>
-              <span className={actionResult.ok ? 'text-emerald-700 font-medium' : 'text-red-700 font-medium'}>
+              <span
+                className={actionResult.ok ? 'text-emerald-700 font-medium' : 'text-red-700 font-medium'}
+              >
                 {actionResult.ok ? 'Sucesso' : 'Atenção'}
               </span>
             </div>

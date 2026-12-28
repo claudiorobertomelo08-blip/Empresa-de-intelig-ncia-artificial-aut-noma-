@@ -113,8 +113,12 @@ export function GoogleEnvsSection() {
 
           <div className="space-y-2 text-xs text-slate-700 pt-2 border-t border-slate-100">
             <p>
+              <span className="font-mono font-medium text-slate-900">CONSOLE_ADMIN_PASSWORD</span> —
+              Protege /api/gateway/* no AI Studio (distinta dos tokens de Worker e OpenCode).
+            </p>
+            <p>
               <span className="font-mono font-medium text-slate-900">OPENCODE_GATEWAY_TOKEN</span> —
-              Configure em Settings → Secrets no AI Studio (exclusivo do servidor).
+              Configure em Settings → Secrets no AI Studio (exclusivo do papel OpenCode).
             </p>
             <p>
               <span className="font-mono font-medium text-slate-900">KW_GATEWAY_WORKER_TOKEN</span>{' '}
@@ -122,7 +126,7 @@ export function GoogleEnvsSection() {
             </p>
             <p>
               <span className="font-mono font-medium text-slate-900">KW_GATEWAY_BASE_URL</span> —
-              URL HTTPS pública do túnel temporário (Colab cloudflared) ou do app publicado.
+              URL HTTPS pública do túnel Cloudflare (<span className="font-mono">--origin-ca-pool</span>, sem <span className="font-mono">--no-tls-verify</span>).
             </p>
           </div>
         </div>

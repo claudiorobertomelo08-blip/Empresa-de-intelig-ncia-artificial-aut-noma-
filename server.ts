@@ -1,4 +1,4 @@
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -18,10 +18,18 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const MAX_BODY_BYTES = 65_536;
+const MIN_ADMIN_PASSWORD_LEN = 12;
+const SESSION_TTL_MS = 4 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 60 * 1000;
+const LOGIN_MAX_FAILURES = 5;
+
 const RUNTIME_DIR = path.resolve(__dirname, '.runtime');
 const TLS_DIR = path.join(RUNTIME_DIR, 'tls');
+const BIN_DIR = path.join(RUNTIME_DIR, 'bin');
+const CLOUDFLARED_BIN = path.join(BIN_DIR, 'cloudflared');
 const CERT_PATH = path.join(TLS_DIR, 'cert.pem');
 const KEY_PATH = path.join(TLS_DIR, 'key.pem');
+const ADMIN_AUTH_PATH = path.join(RUNTIME_DIR, 'console_auth.json');
 const DB_PATH = path.resolve(
   process.env.GATEWAY_DB_PATH
     ? process.env.GATEWAY_DB_PATH
@@ -59,13 +67,215 @@ const ALLOWED_NOTEBOOKS: Record<string, string> = {
 };
 const NOTEBOOKS_BASE_DIR = path.resolve(__dirname, 'kaggle_worker', 'notebooks');
 
-// Secrets stay strictly in server memory (never exposed to browser or CLI argv).
+// Separate role secrets — strictly server-side, never returned to browser or passed on CLI argv.
+const adminEnvPassword = process.env.CONSOLE_ADMIN_PASSWORD?.trim() || '';
 const opencodeEnvSet = Boolean(process.env.OPENCODE_GATEWAY_TOKEN?.trim());
 const workerEnvSet = Boolean(process.env.KW_GATEWAY_WORKER_TOKEN?.trim());
 const OPENCODE_TOKEN =
   process.env.OPENCODE_GATEWAY_TOKEN?.trim() || crypto.randomBytes(32).toString('base64url');
 const WORKER_TOKEN =
   process.env.KW_GATEWAY_WORKER_TOKEN?.trim() || crypto.randomBytes(32).toString('base64url');
+
+interface StoredAdminHash {
+  saltHex: string;
+  hashHex: string;
+  claimedAt: string;
+}
+
+interface AdminSession {
+  role: 'admin';
+  createdAt: number;
+  expiresAt: number;
+}
+
+const adminSessions = new Map<string, AdminSession>();
+const loginFailures = new Map<string, { count: number; resetAt: number }>();
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) {
+    // Perform equal-length dummy comparison to minimize timing differences.
+    crypto.timingSafeEqual(bufA, bufA);
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function hashPasswordScrypt(password: string, saltHex?: string): { saltHex: string; hashHex: string } {
+  const salt = saltHex ? Buffer.from(saltHex, 'hex') : crypto.randomBytes(16);
+  const derived = crypto.scryptSync(password, salt, 32);
+  return { saltHex: salt.toString('hex'), hashHex: derived.toString('hex') };
+}
+
+function readClaimedAdminHash(): StoredAdminHash | null {
+  try {
+    if (!fs.existsSync(ADMIN_AUTH_PATH)) return null;
+    const raw = JSON.parse(fs.readFileSync(ADMIN_AUTH_PATH, 'utf8')) as Partial<StoredAdminHash>;
+    if (
+      typeof raw.saltHex === 'string' &&
+      raw.saltHex.length >= 32 &&
+      typeof raw.hashHex === 'string' &&
+      raw.hashHex.length >= 64
+    ) {
+      return {
+        saltHex: raw.saltHex,
+        hashHex: raw.hashHex,
+        claimedAt: typeof raw.claimedAt === 'string' ? raw.claimedAt : '',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeClaimedAdminHash(record: StoredAdminHash): void {
+  ensureSafeDirs();
+  const tmpPath = `${ADMIN_AUTH_PATH}.tmp.${crypto.randomBytes(6).toString('hex')}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2), { mode: 0o600, encoding: 'utf8' });
+  fs.renameSync(tmpPath, ADMIN_AUTH_PATH);
+  fs.chmodSync(ADMIN_AUTH_PATH, 0o600);
+}
+
+function getAuthMode(): 'env' | 'claimed' | 'unclaimed' {
+  if (adminEnvPassword.length > 0) return 'env';
+  if (readClaimedAdminHash() !== null) return 'claimed';
+  return 'unclaimed';
+}
+
+function verifyAdminPassword(candidate: string): boolean {
+  if (!candidate) return false;
+  if (adminEnvPassword.length > 0) {
+    return safeEqualStrings(candidate, adminEnvPassword);
+  }
+  const stored = readClaimedAdminHash();
+  if (!stored) return false;
+  const computed = hashPasswordScrypt(candidate, stored.saltHex);
+  return safeEqualStrings(computed.hashHex, stored.hashHex);
+}
+
+function extractBearer(header: string | undefined): string | undefined {
+  if (!header) return undefined;
+  const parts = header.trim().split(' ');
+  if (parts.length !== 2 || parts[0].toLowerCase() !== 'bearer' || !parts[1]) return undefined;
+  return parts[1];
+}
+
+function issueAdminSession(): { token: string; expiresAt: string } {
+  const now = Date.now();
+  // Prune expired sessions lazily.
+  for (const [tok, s] of adminSessions.entries()) {
+    if (s.expiresAt <= now) adminSessions.delete(tok);
+  }
+  const token = crypto.randomBytes(32).toString('base64url');
+  const expiresAtMs = now + SESSION_TTL_MS;
+  adminSessions.set(token, { role: 'admin', createdAt: now, expiresAt: expiresAtMs });
+  return { token, expiresAt: new Date(expiresAtMs).toISOString() };
+}
+
+function getValidAdminSession(token: string | undefined): AdminSession | null {
+  if (!token) return null;
+  const sess = adminSessions.get(token);
+  if (!sess) return null;
+  if (sess.expiresAt <= Date.now()) {
+    adminSessions.delete(token);
+    return null;
+  }
+  return sess;
+}
+
+function isLoginRateLimited(ipKey: string): boolean {
+  const now = Date.now();
+  const entry = loginFailures.get(ipKey);
+  if (!entry || entry.resetAt <= now) return false;
+  return entry.count >= LOGIN_MAX_FAILURES;
+}
+
+function recordLoginFailure(ipKey: string): void {
+  const now = Date.now();
+  const entry = loginFailures.get(ipKey);
+  if (!entry || entry.resetAt <= now) {
+    loginFailures.set(ipKey, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearLoginFailures(ipKey: string): void {
+  loginFailures.delete(ipKey);
+}
+
+function checkCsrfProtection(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+  const origin = req.headers.origin;
+  const customHeader = req.headers['x-requested-with'];
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+
+  if (typeof origin === 'string' && origin.length > 0) {
+    try {
+      const originHost = new URL(origin).host;
+      if (hostHeader && originHost === hostHeader) {
+        return true;
+      }
+      // Mismatched Origin is rejected even if a custom header is missing.
+      return false;
+    } catch {
+      return false;
+    }
+  }
+  // Non-browser/same-origin API calls must present the explicit custom header.
+  return typeof customHeader === 'string' && customHeader.toLowerCase() === 'eda-console';
+}
+
+function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  if (!checkCsrfProtection(req)) {
+    res.status(403).json({
+      accepted: false,
+      error_code: 'csrf_rejected',
+      reason: 'Requisição mutável recusada pela verificação de origem/CSRF.',
+    });
+    return;
+  }
+
+  const token = extractBearer(req.headers.authorization);
+  if (!token) {
+    res.status(401).json({
+      accepted: false,
+      error_code: 'unauthorized',
+      reason: 'Autenticação administrativa obrigatória.',
+    });
+    return;
+  }
+
+  // Strictly block Worker or OpenCode tokens from escalating to admin routes.
+  if (safeEqualStrings(token, WORKER_TOKEN) || safeEqualStrings(token, OPENCODE_TOKEN)) {
+    res.status(403).json({
+      accepted: false,
+      error_code: 'forbidden_role',
+      reason: 'Credenciais de Worker ou OpenCode não têm acesso administrativo.',
+    });
+    return;
+  }
+
+  const session = getValidAdminSession(token);
+  if (!session) {
+    res.status(401).json({
+      accepted: false,
+      error_code: 'unauthorized',
+      reason: 'Sessão administrativa inválida ou expirada.',
+    });
+    return;
+  }
+
+  next();
+}
 
 interface GatewayRuntimeState {
   process: ChildProcess | null;
@@ -85,6 +295,28 @@ const gwState: GatewayRuntimeState = {
   restartCount: 0,
   lastError: null,
   certPem: null,
+};
+
+interface TunnelRuntimeState {
+  process: ChildProcess | null;
+  pid: number | null;
+  publicUrl: string | null;
+  registered: boolean;
+  startedAt: string | null;
+  restartCount: number;
+  lastError: string | null;
+  targetPort: number | null;
+}
+
+const tunnelState: TunnelRuntimeState = {
+  process: null,
+  pid: null,
+  publicUrl: null,
+  registered: false,
+  startedAt: null,
+  restartCount: 0,
+  lastError: null,
+  targetPort: null,
 };
 
 function ensureSafeDirs(): void {
@@ -221,9 +453,7 @@ async function waitForGatewayReady(timeoutMs = 8_000): Promise<void> {
   while (Date.now() < deadline) {
     try {
       const resp = await requestGatewayHttps({ method: 'GET', path: '/healthz', timeoutMs: 1_500 });
-      if (resp.status === 200) {
-        return;
-      }
+      if (resp.status === 200) return;
     } catch {
       // Wait for startup.
     }
@@ -232,20 +462,14 @@ async function waitForGatewayReady(timeoutMs = 8_000): Promise<void> {
   throw new Error('Gateway HTTPS Python não respondeu /healthz dentro do prazo.');
 }
 
-async function stopPythonGateway(): Promise<void> {
-  const proc = gwState.process;
-  gwState.process = null;
-  gwState.port = null;
-  gwState.pid = null;
-  if (!proc || proc.exitCode !== null) {
-    return;
-  }
+async function stopChildGracefully(proc: ChildProcess | null): Promise<void> {
+  if (!proc || proc.exitCode !== null) return;
   await new Promise<void>((resolve) => {
     const timer = setTimeout(() => {
       try {
         proc.kill('SIGKILL');
       } catch {
-        // Ignore already-dead process.
+        // Already exited.
       }
       resolve();
     }, 3_000);
@@ -260,6 +484,14 @@ async function stopPythonGateway(): Promise<void> {
       resolve();
     }
   });
+}
+
+async function stopPythonGateway(): Promise<void> {
+  const proc = gwState.process;
+  gwState.process = null;
+  gwState.port = null;
+  gwState.pid = null;
+  await stopChildGracefully(proc);
 }
 
 async function startPythonGateway(isRestart = false): Promise<void> {
@@ -322,6 +554,105 @@ async function startPythonGateway(isRestart = false): Promise<void> {
   await waitForGatewayReady();
 }
 
+async function stopCloudflareTunnel(): Promise<void> {
+  const proc = tunnelState.process;
+  tunnelState.process = null;
+  tunnelState.pid = null;
+  tunnelState.publicUrl = null;
+  tunnelState.registered = false;
+  tunnelState.targetPort = null;
+  await stopChildGracefully(proc);
+}
+
+async function startCloudflareTunnel(isRestart = false): Promise<Record<string, unknown>> {
+  if (!gwState.port) {
+    throw new Error('Gateway HTTPS Python não está ativo para abrir túnel.');
+  }
+  if (!fs.existsSync(CLOUDFLARED_BIN)) {
+    throw new Error('Binário cloudflared ausente em .runtime/bin/cloudflared.');
+  }
+  await stopCloudflareTunnel();
+  const targetPort = gwState.port;
+
+  // Verified TLS end-to-end: origin-ca-pool pins our exact local cert.
+  const child = spawn(
+    CLOUDFLARED_BIN,
+    [
+      'tunnel',
+      '--url',
+      `https://127.0.0.1:${targetPort}`,
+      '--origin-ca-pool',
+      CERT_PATH,
+      '--protocol',
+      'http2',
+      '--no-autoupdate',
+    ],
+    {
+      cwd: __dirname,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+
+  tunnelState.process = child;
+  tunnelState.pid = child.pid ?? null;
+  tunnelState.startedAt = new Date().toISOString();
+  tunnelState.lastError = null;
+  tunnelState.targetPort = targetPort;
+  if (isRestart) {
+    tunnelState.restartCount += 1;
+  }
+
+  let logBuf = '';
+  const parseChunk = (chunk: Buffer) => {
+    const text = chunk.toString('utf8');
+    logBuf = (logBuf + text).slice(-8000);
+    if (!tunnelState.publicUrl) {
+      const m = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
+      if (m) tunnelState.publicUrl = m[0];
+    }
+    if (text.includes('Registered tunnel connection')) {
+      tunnelState.registered = true;
+    }
+  };
+  child.stdout?.on('data', parseChunk);
+  child.stderr?.on('data', parseChunk);
+  child.on('exit', (code) => {
+    if (tunnelState.process === child) {
+      tunnelState.process = null;
+      tunnelState.pid = null;
+      tunnelState.registered = false;
+      if (code !== 0 && code !== null) {
+        tunnelState.lastError = `cloudflared encerrou com código ${code}.`;
+      }
+    }
+  });
+
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    if (tunnelState.publicUrl && tunnelState.registered) break;
+    if (!tunnelState.process) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  return getTunnelStatus();
+}
+
+function getTunnelStatus(): Record<string, unknown> {
+  return {
+    binaryAvailable: fs.existsSync(CLOUDFLARED_BIN),
+    running: Boolean(tunnelState.pid && tunnelState.process),
+    pid: tunnelState.pid,
+    publicUrl: tunnelState.publicUrl,
+    registered: tunnelState.registered,
+    tlsVerifiedOrigin: true,
+    protocol: 'http2',
+    startedAt: tunnelState.startedAt,
+    restartCount: tunnelState.restartCount,
+    targetPort: tunnelState.targetPort,
+    lastError: tunnelState.lastError,
+  };
+}
+
 function getDbStats(): {
   exists: boolean;
   sizeBytes: number;
@@ -345,13 +676,6 @@ function getDbStats(): {
   };
 }
 
-function extractWorkerBearer(header: string | undefined): string | undefined {
-  if (!header) return undefined;
-  const parts = header.trim().split(' ');
-  if (parts.length !== 2 || parts[0].toLowerCase() !== 'bearer' || !parts[1]) return undefined;
-  return parts[1];
-}
-
 function safeIdOrFallback(value: unknown, fallback: string): string {
   if (typeof value !== 'string') return fallback;
   const trimmed = value.trim();
@@ -359,7 +683,11 @@ function safeIdOrFallback(value: unknown, fallback: string): string {
   return fallback;
 }
 
-async function runPythonCliJson(args: string[], extraEnv: Record<string, string> = {}, timeoutMs = 45_000) {
+async function runPythonCliJson(
+  args: string[],
+  extraEnv: Record<string, string> = {},
+  timeoutMs = 45_000,
+) {
   const res = await execFileAsync('python3', ['-m', 'gateway_bridge.cli', ...args], {
     cwd: __dirname,
     timeout: timeoutMs,
@@ -379,7 +707,6 @@ async function bootstrap() {
   app.set('trust proxy', true);
   app.use(express.json({ limit: `${MAX_BODY_BYTES}b` }));
 
-  // Start the real Python HTTPS Gateway backed by SQLiteTaskStore.
   try {
     await startPythonGateway(false);
   } catch (err) {
@@ -387,13 +714,13 @@ async function bootstrap() {
     console.error('[gateway-supervisor] Falha inicial:', gwState.lastError);
   }
 
-  // Public minimal health endpoint
+  // Minimal public health endpoint (zero secrets or internal state).
   app.get('/healthz', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       const gw = await requestGatewayHttps({ method: 'GET', path: '/healthz', timeoutMs: 2_000 });
       res.status(gw.status).json({
         ...gw.data,
-        gateway_pid: gwState.pid,
         storage_backend: 'SQLiteTaskStore',
       });
     } catch {
@@ -402,10 +729,12 @@ async function bootstrap() {
   });
 
   // Official 6 Worker routes proxied verbatim over verified HTTPS to Python Gateway.
-  // Caller MUST authenticate with Authorization: Bearer <KW_GATEWAY_WORKER_TOKEN>.
+  // Caller MUST present a valid KW_GATEWAY_WORKER_TOKEN (never admin or OpenCode tokens).
   for (const route of OFFICIAL_WORKER_ROUTES) {
     app.post(route, async (req: Request, res: Response) => {
-      const bearer = extractWorkerBearer(req.headers.authorization);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      const bearer = extractBearer(req.headers.authorization);
       const workerIdHeader = req.headers['x-worker-id'];
       const workerId = typeof workerIdHeader === 'string' ? workerIdHeader : undefined;
       try {
@@ -417,8 +746,6 @@ async function bootstrap() {
           body: req.body ?? {},
           timeoutMs: 15_000,
         });
-        res.setHeader('Cache-Control', 'no-store');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
         res.status(upstream.status).json(upstream.data);
       } catch (err) {
         res.status(502).json({
@@ -430,7 +757,151 @@ async function bootstrap() {
     });
   }
 
-  // Control Console API — OpenCode & Worker tokens remain strictly on the server.
+  // Admin Console Auth Endpoints (role-separated from Worker and OpenCode).
+  app.get('/api/auth/status', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const mode = getAuthMode();
+    const token = extractBearer(req.headers.authorization);
+    const valid =
+      token &&
+      !safeEqualStrings(token, WORKER_TOKEN) &&
+      !safeEqualStrings(token, OPENCODE_TOKEN) &&
+      getValidAdminSession(token) !== null;
+    res.json({
+      configured: mode !== 'unclaimed',
+      mode,
+      authenticated: Boolean(valid),
+      role: valid ? 'admin' : null,
+      tokenSource: {
+        admin: adminEnvPassword ? 'env' : mode === 'claimed' ? 'claimed_hash' : 'unclaimed',
+        opencode: opencodeEnvSet ? 'env' : 'ephemeral_memory',
+        worker: workerEnvSet ? 'env' : 'ephemeral_memory',
+      },
+    });
+  });
+
+  app.post('/api/auth/setup', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (!checkCsrfProtection(req)) {
+      res.status(403).json({ accepted: false, error_code: 'csrf_rejected' });
+      return;
+    }
+    if (getAuthMode() !== 'unclaimed') {
+      res.status(409).json({
+        accepted: false,
+        error_code: 'already_configured',
+        reason: 'Administrador já configurado.',
+      });
+      return;
+    }
+    const rawPassword =
+      req.body && typeof req.body === 'object' ? String((req.body as Record<string, unknown>).password ?? '') : '';
+    if (rawPassword.length < MIN_ADMIN_PASSWORD_LEN) {
+      res.status(400).json({
+        accepted: false,
+        error_code: 'weak_password',
+        reason: `A senha administrativa deve ter ao menos ${MIN_ADMIN_PASSWORD_LEN} caracteres.`,
+      });
+      return;
+    }
+    if (safeEqualStrings(rawPassword, WORKER_TOKEN) || safeEqualStrings(rawPassword, OPENCODE_TOKEN)) {
+      res.status(400).json({
+        accepted: false,
+        error_code: 'role_token_reuse',
+        reason: 'A senha administrativa deve ser distinta dos tokens de Worker e OpenCode.',
+      });
+      return;
+    }
+    const hashed = hashPasswordScrypt(rawPassword);
+    writeClaimedAdminHash({
+      saltHex: hashed.saltHex,
+      hashHex: hashed.hashHex,
+      claimedAt: new Date().toISOString(),
+    });
+    const session = issueAdminSession();
+    res.status(201).json({
+      accepted: true,
+      role: 'admin',
+      token: session.token,
+      expiresAt: session.expiresAt,
+      mode: 'claimed',
+    });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (!checkCsrfProtection(req)) {
+      res.status(403).json({ accepted: false, error_code: 'csrf_rejected' });
+      return;
+    }
+    const ipKey = req.ip || 'unknown';
+    if (isLoginRateLimited(ipKey)) {
+      res.status(429).json({
+        accepted: false,
+        error_code: 'rate_limited',
+        reason: 'Muitas tentativas. Aguarde 1 minuto.',
+      });
+      return;
+    }
+    if (getAuthMode() === 'unclaimed') {
+      res.status(409).json({
+        accepted: false,
+        error_code: 'setup_required',
+        reason: 'Defina a senha administrativa inicial primeiro.',
+      });
+      return;
+    }
+    const rawPassword =
+      req.body && typeof req.body === 'object' ? String((req.body as Record<string, unknown>).password ?? '') : '';
+
+    if (safeEqualStrings(rawPassword, WORKER_TOKEN) || safeEqualStrings(rawPassword, OPENCODE_TOKEN)) {
+      recordLoginFailure(ipKey);
+      res.status(403).json({
+        accepted: false,
+        error_code: 'forbidden_role',
+        reason: 'Tokens de Worker ou OpenCode não podem ser usados como senha administrativa.',
+      });
+      return;
+    }
+
+    if (!verifyAdminPassword(rawPassword)) {
+      recordLoginFailure(ipKey);
+      res.status(401).json({
+        accepted: false,
+        error_code: 'invalid_credentials',
+        reason: 'Credencial administrativa inválida.',
+      });
+      return;
+    }
+
+    clearLoginFailures(ipKey);
+    const session = issueAdminSession();
+    res.json({
+      accepted: true,
+      role: 'admin',
+      token: session.token,
+      expiresAt: session.expiresAt,
+      mode: getAuthMode(),
+    });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!checkCsrfProtection(req)) {
+      res.status(403).json({ accepted: false, error_code: 'csrf_rejected' });
+      return;
+    }
+    const token = extractBearer(req.headers.authorization);
+    if (token) adminSessions.delete(token);
+    res.json({ accepted: true });
+  });
+
+  // Protect EVERY /api/gateway/* route with strict Admin auth + CSRF + anti-escalation.
+  app.use('/api/gateway', requireAdmin);
+
   app.get('/api/gateway/overview', async (_req: Request, res: Response) => {
     const db = getDbStats();
     const baseInfo = {
@@ -441,13 +912,15 @@ async function bootstrap() {
         startedAt: gwState.startedAt,
         restartCount: gwState.restartCount,
         lastError: gwState.lastError,
-        tlsMode: 'TLS 1.2+ (certificado efêmero local verificado)',
+        tlsMode: 'TLS 1.2+ (certificado local verificado)',
         tokenSource: {
+          admin: adminEnvPassword ? 'env' : getAuthMode() === 'claimed' ? 'claimed_hash' : 'unclaimed',
           opencode: opencodeEnvSet ? 'env' : 'ephemeral_memory',
           worker: workerEnvSet ? 'env' : 'ephemeral_memory',
         },
         officialWorkerRoutes: Array.from(OFFICIAL_WORKER_ROUTES),
       },
+      tunnel: getTunnelStatus(),
       storage: {
         backend: 'SQLiteTaskStore',
         ...db,
@@ -491,6 +964,28 @@ async function bootstrap() {
         auditTotalCount: 0,
       });
     }
+  });
+
+  app.get('/api/gateway/tunnel/status', (_req: Request, res: Response) => {
+    res.json(getTunnelStatus());
+  });
+
+  app.post('/api/gateway/tunnel/start', async (_req: Request, res: Response) => {
+    try {
+      const status = await startCloudflareTunnel(Boolean(tunnelState.startedAt));
+      res.json({ ok: Boolean(status.publicUrl && status.registered), tunnel: status });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        reason: err instanceof Error ? err.message : 'Falha ao iniciar túnel cloudflared.',
+        tunnel: getTunnelStatus(),
+      });
+    }
+  });
+
+  app.post('/api/gateway/tunnel/stop', async (_req: Request, res: Response) => {
+    await stopCloudflareTunnel();
+    res.json({ ok: true, tunnel: getTunnelStatus() });
   });
 
   app.post('/api/gateway/tasks', async (req: Request, res: Response) => {
@@ -571,9 +1066,7 @@ async function bootstrap() {
           '--claim-idempotency-key',
           claimKey,
         ],
-        {
-          KW_GATEWAY_WORKER_TOKEN: WORKER_TOKEN,
-        },
+        { KW_GATEWAY_WORKER_TOKEN: WORKER_TOKEN },
         30_000,
       );
       res.json(result);
@@ -588,6 +1081,7 @@ async function bootstrap() {
 
   app.post('/api/gateway/restart', async (_req: Request, res: Response) => {
     const beforePid = gwState.pid;
+    const hadTunnel = Boolean(tunnelState.process && tunnelState.pid);
     let beforeTasks = 0;
     let beforeAudit = 0;
     try {
@@ -603,6 +1097,10 @@ async function bootstrap() {
 
     try {
       await startPythonGateway(true);
+      let tunnelInfo = getTunnelStatus();
+      if (hadTunnel) {
+        tunnelInfo = await startCloudflareTunnel(true);
+      }
       const [tRes, aRes] = await Promise.all([
         requestGatewayHttps({ method: 'GET', path: '/v1/opencode/tasks', bearerToken: OPENCODE_TOKEN }),
         requestGatewayHttps({ method: 'GET', path: '/v1/opencode/audit', bearerToken: OPENCODE_TOKEN }),
@@ -619,6 +1117,7 @@ async function bootstrap() {
         afterAudit,
         preserved: afterTasks >= beforeTasks && afterAudit >= beforeAudit,
         restartCount: gwState.restartCount,
+        tunnel: tunnelInfo,
         db: getDbStats(),
       });
     } catch (err) {
@@ -679,7 +1178,7 @@ async function bootstrap() {
       try {
         const out = await execFileAsync('python3', suite.args, {
           cwd: __dirname,
-          timeout: 60_000,
+          timeout: 90_000,
           maxBuffer: 2 * 1024 * 1024,
           env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
         });
@@ -715,6 +1214,7 @@ async function bootstrap() {
     });
   });
 
+  // Allowlisted read-only notebook downloads (zero secrets inside notebooks).
   app.get('/api/artifacts/notebook/:name', (req: Request, res: Response) => {
     const name = String(req.params.name || '');
     const resolved = ALLOWED_NOTEBOOKS[name];
@@ -728,7 +1228,6 @@ async function bootstrap() {
     res.sendFile(resolved);
   });
 
-  // Mount Vite middleware in dev or serve built assets in production.
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.join(__dirname, 'dist'));
   if (isProd) {
     app.use(express.static(path.join(__dirname, 'dist')));
@@ -745,12 +1244,14 @@ async function bootstrap() {
   }
 
   const server = app.listen(PORT, HOST, () => {
-    console.log(`[eda-runtime] Console & Gateway Proxy ativos em http://127.0.0.1:${PORT}`);
+    console.log(`[eda-runtime] Console protegido & Gateway Proxy em http://127.0.0.1:${PORT}`);
     console.log(`[eda-runtime] Gateway HTTPS Python PID=${gwState.pid ?? 'erro'} SQLite=${DB_PATH}`);
+    console.log(`[eda-runtime] Auth admin mode=${getAuthMode()}`);
   });
 
   const shutdown = async () => {
     server.close();
+    await stopCloudflareTunnel();
     await stopPythonGateway();
     process.exit(0);
   };
