@@ -268,6 +268,253 @@ class TestKaggleAuthProbe(unittest.TestCase):
         handler = probe._NoRedirectHandler()
         self.assertIsNone(handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/"))
 
+    def test_http_200_error_envelopes_fail_without_leaking_values(self) -> None:
+        cases = [
+            ({"code": 401, "message": "secret_msg_401"}, True),
+            ({"code": 500, "message": "internal_secret_500"}, True),
+            ({"error": "secret_err_text"}, False),
+            ({"error": {"detail": "nested_secret_err"}}, False),
+            ({"errors": ["list_secret_err"]}, False),
+            ({"kernels": [], "error": "Unauthorized_secret"}, False),
+            ({"kernels": [{"ref": "owner/secret-nb", "title": "SecretTitle"}], "code": 403}, True),
+        ]
+        secrets_to_hide = [
+            "secret_msg_401",
+            "internal_secret_500",
+            "secret_err_text",
+            "nested_secret_err",
+            "list_secret_err",
+            "Unauthorized_secret",
+            "secret-nb",
+            "SecretTitle",
+        ]
+        for payload_obj, has_code in cases:
+            with self.subTest(keys=sorted(payload_obj.keys())):
+                body = json.dumps(payload_obj).encode("utf-8")
+                opener = _FakeOpener(_FakeHTTPResponse(body, status=200, content_type="application/json"))
+                rc, stdout, stderr = self._run_probe(FAKE_VALID_TOKEN, opener)
+                self.assertEqual(rc, 1)
+                self.assertIn("structure_valid=False", stdout)
+                self.assertIn("has_error_envelope=True", stdout)
+                self.assertIn("status=api_error_in_http_200", stdout)
+                self.assertNotIn("authenticated_read_only_ok", stdout)
+                if has_code:
+                    self.assertIn("response_code_type=int", stdout)
+                    self.assertIn("response_code_is_http_error=True", stdout)
+                for leaked in secrets_to_hide:
+                    self.assertNotIn(leaked, stdout)
+                    self.assertNotIn(leaked, stderr)
+
+    def test_http_200_boolean_and_non_error_code_handling(self) -> None:
+        cases = [
+            ({"code": True, "message": "secret_bool_true"}, "bool"),
+            ({"code": False, "message": "secret_bool_false"}, "bool"),
+            ({"code": 200, "message": "secret_int_200"}, "int"),
+            ({"code": "401", "message": "secret_str_401"}, "str"),
+            ({"code": 400.0, "message": "secret_float_400"}, "float"),
+        ]
+        for payload_obj, expected_type in cases:
+            with self.subTest(code=payload_obj["code"], code_type=expected_type):
+                body = json.dumps(payload_obj).encode("utf-8")
+                opener = _FakeOpener(_FakeHTTPResponse(body, status=200, content_type="application/json"))
+                rc, stdout, stderr = self._run_probe(FAKE_VALID_TOKEN, opener)
+                self.assertEqual(rc, 1)
+                self.assertIn("has_error_envelope=False", stdout)
+                self.assertIn(f"response_code_type={expected_type}", stdout)
+                self.assertIn("response_code_is_http_error=False", stdout)
+                self.assertIn("status=unexpected_response_structure", stdout)
+                self.assertNotIn(payload_obj["message"], stdout)
+                self.assertNotIn(payload_obj["message"], stderr)
+
+    def test_error_envelope_empty_values_not_classified_as_api_error(self) -> None:
+        cases = [
+            {"error": ""},
+            {"error": None},
+            {"error": False},
+            {"errors": []},
+            {"error": {}},
+        ]
+        for payload_obj in cases:
+            with self.subTest(payload=payload_obj):
+                body = json.dumps(payload_obj).encode("utf-8")
+                opener = _FakeOpener(_FakeHTTPResponse(body, status=200, content_type="application/json"))
+                rc, stdout, _ = self._run_probe(FAKE_VALID_TOKEN, opener)
+                self.assertEqual(rc, 1)
+                self.assertIn("has_error_envelope=False", stdout)
+                self.assertIn("status=unexpected_response_structure", stdout)
+
+    def test_http_200_empty_dict_and_next_page_token_diagnostics(self) -> None:
+        opener = _FakeOpener(_FakeHTTPResponse(b"{}", status=200, content_type="application/json"))
+        rc, stdout, _ = self._run_probe(FAKE_VALID_TOKEN, opener)
+        self.assertEqual(rc, 1)
+        self.assertIn("status=unexpected_response_structure", stdout)
+        self.assertIn("json_root_type=dict", stdout)
+        self.assertIn("root_key_count=0", stdout)
+        self.assertIn("root_keys=[]", stdout)
+        self.assertIn("root_key_types={}", stdout)
+        self.assertIn("root_keys_truncated=False", stdout)
+
+        body = json.dumps({"nextPageToken": "opaque_secret_page_tok"}).encode("utf-8")
+        opener = _FakeOpener(_FakeHTTPResponse(body, status=200, content_type="application/json"))
+        rc, stdout, stderr = self._run_probe(FAKE_VALID_TOKEN, opener)
+        self.assertEqual(rc, 1)
+        self.assertIn("status=unexpected_response_structure", stdout)
+        self.assertIn("root_key_count=1", stdout)
+        self.assertIn('root_keys=["nextPageToken"]', stdout)
+        self.assertIn('root_key_types={"nextPageToken": "str"}', stdout)
+        self.assertNotIn("opaque_secret_page_tok", stdout)
+        self.assertNotIn("opaque_secret_page_tok", stderr)
+
+    def test_http_200_root_list_diagnostics_without_leaking_values(self) -> None:
+        body = json.dumps([{"ref": "owner/secret-nb", "title": "Secret Title"}]).encode("utf-8")
+        opener = _FakeOpener(_FakeHTTPResponse(body, status=200, content_type="application/json"))
+        rc, stdout, stderr = self._run_probe(FAKE_VALID_TOKEN, opener)
+        self.assertEqual(rc, 1)
+        self.assertIn("status=unexpected_response_structure", stdout)
+        self.assertIn("json_root_type=list", stdout)
+        self.assertIn("list_length=1", stdout)
+        self.assertIn("first_item_type=dict", stdout)
+        self.assertIn("first_item_key_count=2", stdout)
+        self.assertIn('first_item_keys=["ref", "title"]', stdout)
+        self.assertIn('first_item_key_types={"ref": "str", "title": "str"}', stdout)
+        self.assertNotIn("secret-nb", stdout)
+        self.assertNotIn("Secret Title", stdout)
+        self.assertNotIn("secret-nb", stderr)
+        self.assertNotIn("Secret Title", stderr)
+
+    def test_http_200_malformed_kernels_items_emit_safe_diagnostics(self) -> None:
+        cases = [
+            ({"kernels": [{"ref": "owner/private-slug"}]}, 'first_item_keys=["ref"]', 'first_item_key_types={"ref": "str"}'),
+            (
+                {"kernels": [{"ref": "owner/private-slug", "title": None}]},
+                'first_item_keys=["ref", "title"]',
+                'first_item_key_types={"ref": "str", "title": "null"}',
+            ),
+            (
+                {"kernels": [{"ref": 12345, "title": "TopSecret"}]},
+                'first_item_keys=["ref", "title"]',
+                'first_item_key_types={"ref": "int", "title": "str"}',
+            ),
+        ]
+        for payload_obj, expected_keys, expected_types in cases:
+            with self.subTest(payload=payload_obj):
+                body = json.dumps(payload_obj).encode("utf-8")
+                opener = _FakeOpener(_FakeHTTPResponse(body, status=200, content_type="application/json"))
+                rc, stdout, stderr = self._run_probe(FAKE_VALID_TOKEN, opener)
+                self.assertEqual(rc, 1)
+                self.assertIn("status=unexpected_response_structure", stdout)
+                self.assertIn("kernels_field_type=list", stdout)
+                self.assertIn("list_length=1", stdout)
+                self.assertIn("first_item_type=dict", stdout)
+                self.assertIn(expected_keys, stdout)
+                self.assertIn(expected_types, stdout)
+                for secret_val in ("private-slug", "12345", "TopSecret"):
+                    self.assertNotIn(secret_val, stdout)
+                    self.assertNotIn(secret_val, stderr)
+
+    def test_http_200_key_sanitization_truncation_and_injection_protection(self) -> None:
+        payload_obj: dict[str, object] = {
+            "bad\n::error::inj": "val_inj",
+            "KGAT_secret_in_key": "val_kgat",
+            "Bearer tok_in_key": "val_bearer",
+            "Cookie=sess_secret": "val_cookie",
+            "X-XSRF-Token=xsrf_secret": "val_xsrf",
+            "ansi\x1b[31mred": "val_ansi",
+            "\u0430dmin_key": "val_unicode",
+            "a:b": 1,
+            "a;b": "two",
+            "k" * 90: "val_long",
+        }
+        for i in range(15):
+            payload_obj[f"extra_{i}"] = i
+        body = json.dumps(payload_obj).encode("utf-8")
+        opener = _FakeOpener(_FakeHTTPResponse(body, status=200, content_type="application/json"))
+        rc, stdout, stderr = self._run_probe(FAKE_VALID_TOKEN, opener)
+        self.assertEqual(rc, 1)
+        self.assertIn("status=unexpected_response_structure", stdout)
+        self.assertIn("root_key_count=25", stdout)
+        self.assertIn("root_keys_truncated=True", stdout)
+
+        keys_line = next(line for line in stdout.splitlines() if line.startswith("root_keys="))
+        types_line = next(line for line in stdout.splitlines() if line.startswith("root_key_types="))
+        logged_keys = json.loads(keys_line.split("=", 1)[1])
+        logged_types = json.loads(types_line.split("=", 1)[1])
+        self.assertEqual(len(logged_keys), 20)
+        self.assertEqual(len(logged_types), 20)
+        for key in logged_keys:
+            self.assertLessEqual(len(key), 64)
+            self.assertRegex(key, r"^[A-Za-z0-9_.-]*$")
+
+        for forbidden in (
+            "::error::",
+            "secret_in_key",
+            "tok_in_key",
+            "sess_secret",
+            "xsrf_secret",
+            "\x1b",
+            "\u0430",
+            "val_inj",
+            "val_kgat",
+            "val_long",
+        ):
+            self.assertNotIn(forbidden, stdout)
+            self.assertNotIn(forbidden, stderr)
+
+    def test_http_200_primitive_json_roots_emit_safe_type_only(self) -> None:
+        cases = [
+            (b"true", "bool", []),
+            (b"false", "bool", []),
+            (b"null", "null", []),
+            (b'"secret_root_string"', "str", ["secret_root_string"]),
+            (b"123456", "int", ["123456"]),
+            (b"3.14159", "float", ["3.14159"]),
+        ]
+        for body, expected_type, forbidden_vals in cases:
+            with self.subTest(body=body):
+                opener = _FakeOpener(_FakeHTTPResponse(body, status=200, content_type="application/json"))
+                rc, stdout, stderr = self._run_probe(FAKE_VALID_TOKEN, opener)
+                self.assertEqual(rc, 1)
+                self.assertIn(f"json_root_type={expected_type}", stdout)
+                self.assertIn("has_error_envelope=False", stdout)
+                self.assertIn("status=unexpected_response_structure", stdout)
+                for forbidden in forbidden_vals:
+                    self.assertNotIn(forbidden, stdout)
+                    self.assertNotIn(forbidden, stderr)
+
+    def test_http_error_redacts_cookies_headers_and_kgat(self) -> None:
+        body = (
+            "Cookie: sid=abc_secret; theme=dark_secret\n"
+            "Set-Cookie: auth=def_secret; HttpOnly\n"
+            "Authorization: Basic dXNlcjpwYXNz_secret\n"
+            "X-XSRF-Token: xsrf_secret_val\n"
+            "token KGAT_another_leaked_token_123\n"
+            "::error::workflow_injection"
+        ).encode("utf-8")
+        err = urllib.error.HTTPError(
+            probe.READ_ONLY_ENDPOINT,
+            403,
+            "Forbidden Cookie: hdr=hdr_secret",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(body),
+        )
+        opener = _FakeOpener(err)
+        rc, stdout, stderr = self._run_probe(FAKE_VALID_TOKEN, opener)
+        self.assertEqual(rc, 1)
+        self.assertIn("status=authentication_failed", stdout)
+        self.assertIn("[REDACTED]", stdout)
+        for forbidden in (
+            "abc_secret",
+            "dark_secret",
+            "def_secret",
+            "dXNlcjpwYXNz_secret",
+            "xsrf_secret_val",
+            "another_leaked_token_123",
+            "hdr_secret",
+            "\n::error::",
+        ):
+            self.assertNotIn(forbidden, stdout)
+            self.assertNotIn(forbidden, stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

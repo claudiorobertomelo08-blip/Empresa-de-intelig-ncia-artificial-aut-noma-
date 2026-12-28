@@ -11,6 +11,9 @@ Regras de segurança:
 - Nunca imprime, grava em arquivo, registra em log ou devolve o valor do token.
 - Não segue redirecionamentos HTTP (evita encaminhar `Authorization`).
 - Exige HTTP 200 com JSON válido no formato oficial `ApiListKernelsResponse` (`{"kernels": [...]}`).
+- Detecta explicitamente envelopes de erro dentro de HTTP 200 antes da validação estrutural.
+- Emite apenas diagnóstico estrutural sanitizado (tipos, contagens e nomes de chaves sanitizados),
+  nunca valores, referências, títulos, mensagens de erro, cookies, cabeçalhos ou tokens.
 - Realiza exclusivamente uma requisição HTTP GET somente leitura.
 - Não cria, envia ou inicia notebooks/kernels no Kaggle.
 """
@@ -30,7 +33,16 @@ READ_ONLY_PATH = "/api/v1/kernels/list"
 READ_ONLY_QUERY = "group=PROFILE&page=1&pageSize=1"
 READ_ONLY_ENDPOINT = f"https://{READ_ONLY_HOST}{READ_ONLY_PATH}?{READ_ONLY_QUERY}"
 TIMEOUT_SECONDS = 15
+_MAX_DIAG_KEYS = 20
+_MAX_DIAG_KEY_LEN = 64
 _BEARER_RE = re.compile(r"(?i)bearer\s+\S+")
+_KGAT_RE = re.compile(r"(?i)kgat_[a-z0-9_-]*")
+_COOKIE_HEADER_RE = re.compile(r"(?i)\b(set-cookie|cookie)\s*:\s*[^\r\n]*")
+_SENSITIVE_KV_RE = re.compile(
+    r"(?i)\b(cookie|authorization|set-cookie|x-xsrf-token)[\"']?\s*[:=]\s*"
+    r"(?:[\"'][^\"'\r\n]*[\"']|(?:bearer|basic|digest|token)\s+[^\s,;}\]]+|[^\s,;}\]]+)"
+)
+_SAFE_KEY_CHAR_RE = re.compile(r"[^A-Za-z0-9_.-]")
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -44,9 +56,116 @@ def _redact(text: str, *secrets: str) -> str:
         if secret:
             safe = safe.replace(secret, "[REDACTED]")
     safe = _BEARER_RE.sub("Bearer [REDACTED]", safe)
+    safe = _KGAT_RE.sub("KGAT_[REDACTED]", safe)
+    safe = _COOKIE_HEADER_RE.sub(lambda m: f"{m.group(1)}: [REDACTED]", safe)
+    safe = _SENSITIVE_KV_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", safe)
     # Remove quebras de linha e controles para evitar injeção de comandos de log no GitHub Actions.
     safe = "".join(ch if 32 <= ord(ch) <= 126 else " " for ch in safe)
     return safe[:300]
+
+
+def _json_type_name(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, list):
+        return "list"
+    if isinstance(value, dict):
+        return "dict"
+    return "other"
+
+
+def _is_http_error_code(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 400
+
+
+def _is_error_envelope(parsed: Any) -> bool:
+    """Identifica envelopes de erro em respostas HTTP 200 sem depender de valores textuais."""
+    if not isinstance(parsed, dict):
+        return False
+    if "code" in parsed and _is_http_error_code(parsed["code"]):
+        return True
+    for key in ("error", "errors"):
+        if key in parsed and parsed[key] not in (None, False, "", [], {}):
+            return True
+    return False
+
+
+def _sanitize_key(key: Any, *secrets: str) -> str:
+    text = str(key)
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "REDACTED")
+    text = _BEARER_RE.sub("Bearer_REDACTED", text)
+    text = _KGAT_RE.sub("KGAT_REDACTED", text)
+    text = _COOKIE_HEADER_RE.sub(lambda m: f"{m.group(1)}_REDACTED", text)
+    text = _SENSITIVE_KV_RE.sub(lambda m: f"{m.group(1)}_REDACTED", text)
+    text = _SAFE_KEY_CHAR_RE.sub("_", text)
+    return text[:_MAX_DIAG_KEY_LEN]
+
+
+def _summarize_object_keys(
+    obj: dict[Any, Any], *secrets: str
+) -> tuple[int, list[str], dict[str, str], bool]:
+    total = len(obj)
+    truncated = total > _MAX_DIAG_KEYS
+    keys_out: list[str] = []
+    types_out: dict[str, str] = {}
+    for raw_key in list(obj.keys())[:_MAX_DIAG_KEYS]:
+        clean = _sanitize_key(raw_key, *secrets)
+        if clean in types_out:
+            suffix = 2
+            while f"{clean}_{suffix}" in types_out:
+                suffix += 1
+            tail = f"_{suffix}"
+            clean = f"{clean[: _MAX_DIAG_KEY_LEN - len(tail)]}{tail}"
+        keys_out.append(clean)
+        types_out[clean] = _json_type_name(obj[raw_key])
+    return total, keys_out, types_out, truncated
+
+
+def _emit_list_diagnostics(items: list[Any], *secrets: str) -> None:
+    print(f"list_length={len(items)}")
+    if not items:
+        return
+    first = items[0]
+    print(f"first_item_type={_json_type_name(first)}")
+    if isinstance(first, dict):
+        count, keys, key_types, truncated = _summarize_object_keys(first, *secrets)
+        print(f"first_item_key_count={count}")
+        print(f"first_item_keys={json.dumps(keys, ensure_ascii=True)}")
+        print(f"first_item_key_types={json.dumps(key_types, ensure_ascii=True)}")
+        print(f"first_item_keys_truncated={truncated}")
+
+
+def _emit_structural_diagnostics(parsed: Any, *secrets: str) -> None:
+    """Emite metadados estruturais seguros do JSON recebido (sem valores, mensagens ou tokens)."""
+    print(f"json_root_type={_json_type_name(parsed)}")
+    print(f"has_error_envelope={_is_error_envelope(parsed)}")
+    if isinstance(parsed, dict):
+        count, keys, key_types, truncated = _summarize_object_keys(parsed, *secrets)
+        print(f"root_key_count={count}")
+        print(f"root_keys={json.dumps(keys, ensure_ascii=True)}")
+        print(f"root_key_types={json.dumps(key_types, ensure_ascii=True)}")
+        print(f"root_keys_truncated={truncated}")
+        if "code" in parsed:
+            code_val = parsed["code"]
+            print(f"response_code_type={_json_type_name(code_val)}")
+            print(f"response_code_is_http_error={_is_http_error_code(code_val)}")
+        if "kernels" in parsed:
+            kernels_val = parsed["kernels"]
+            print(f"kernels_field_type={_json_type_name(kernels_val)}")
+            if isinstance(kernels_val, list):
+                _emit_list_diagnostics(kernels_val, *secrets)
+    elif isinstance(parsed, list):
+        _emit_list_diagnostics(parsed, *secrets)
 
 
 def _is_valid_kernels_list_payload(parsed: Any) -> bool:
@@ -155,9 +274,20 @@ def main() -> int:
                 print("detail=Resposta HTTP 200 não contém JSON válido.")
                 return 1
 
+            if _is_error_envelope(parsed):
+                print("structure_valid=False")
+                _emit_structural_diagnostics(parsed, token)
+                print("status=api_error_in_http_200")
+                print(
+                    "detail=Resposta HTTP 200 contém envelope de erro JSON; "
+                    "autenticação não foi confirmada (valores omitidos por segurança)."
+                )
+                return 1
+
             structure_valid = _is_valid_kernels_list_payload(parsed)
             print(f"structure_valid={structure_valid}")
             if not structure_valid:
+                _emit_structural_diagnostics(parsed, token)
                 print("status=unexpected_response_structure")
                 print(
                     "detail=JSON recebido não corresponde a ApiListKernelsResponse "
