@@ -31,6 +31,7 @@ from .protocol import (
     validate_opencode_submission,
     validate_worker_claim_payload,
 )
+from .sqlite_store import SQLiteTaskStore
 from .store import InMemoryTaskStore, LeaseConflictError, TaskNotFoundError
 
 _MIN_TOKEN_LEN = 12
@@ -45,6 +46,7 @@ class GatewayServerConfig:
     worker_token: str = ""
     certfile: str = ""
     keyfile: str = ""
+    db_path: str | None = None
     lease_ttl_seconds: float = 120.0
     request_timeout_seconds: float = 15.0
 
@@ -70,7 +72,7 @@ def _extract_bearer(header_value: str | None) -> str | None:
 
 def _make_handler(
     config: GatewayServerConfig,
-    store: InMemoryTaskStore,
+    store: SQLiteTaskStore | InMemoryTaskStore,
 ) -> type[BaseHTTPRequestHandler]:
     class _GatewayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -497,11 +499,19 @@ def _make_handler(
 
 def create_gateway_server(
     config: GatewayServerConfig,
-    store: InMemoryTaskStore | None = None,
-) -> tuple[ThreadingHTTPServer, InMemoryTaskStore]:
-    """Cria o servidor HTTPS do Gateway pronto para `serve_forever()`."""
+    store: SQLiteTaskStore | InMemoryTaskStore | None = None,
+) -> tuple[ThreadingHTTPServer, SQLiteTaskStore | InMemoryTaskStore]:
+    """Cria o servidor HTTPS do Gateway com persistência durável (SQLiteTaskStore quando db_path definido)."""
     config.validate()
-    task_store = store if store is not None else InMemoryTaskStore(lease_ttl_seconds=config.lease_ttl_seconds)
+    if store is not None:
+        task_store: SQLiteTaskStore | InMemoryTaskStore = store
+    elif config.db_path:
+        task_store = SQLiteTaskStore(
+            config.db_path,
+            lease_ttl_seconds=config.lease_ttl_seconds,
+        )
+    else:
+        task_store = InMemoryTaskStore(lease_ttl_seconds=config.lease_ttl_seconds)
     handler = _make_handler(config, task_store)
     httpd = ThreadingHTTPServer((config.host, config.port), handler)
     httpd.daemon_threads = True

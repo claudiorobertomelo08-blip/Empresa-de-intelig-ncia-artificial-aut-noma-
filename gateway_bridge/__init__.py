@@ -25,6 +25,7 @@ from .protocol import (
     GatewayValidationError,
 )
 from .server import GatewayServerConfig, create_gateway_server
+from .sqlite_store import SQLiteTaskStore
 from .store import InMemoryTaskStore, LeaseConflictError, TaskNotFoundError
 
 __all__ = [
@@ -37,6 +38,7 @@ __all__ = [
     "LeaseConflictError",
     "OpenCodeGatewayClient",
     "OpenCodeGatewayError",
+    "SQLiteTaskStore",
     "TaskNotFoundError",
     "create_gateway_server",
 ]

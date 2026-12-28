@@ -147,6 +147,9 @@ jobs:
           fi
           PROBE_DIR="$(dirname "${KAGGLE_AUTH_PROBE_SCRIPT}")"
           python3 -m unittest discover -s "${PROBE_DIR}" -p 'test_*.py' -v 2>&1 | tee "${KW_EVIDENCE_DIR}/probe_unit_tests.log"
+          if [[ -d gateway_bridge/tests ]]; then
+            python3 -m unittest discover -s gateway_bridge/tests -v 2>&1 | tee "${KW_EVIDENCE_DIR}/gateway_bridge_tests.log"
+          fi
           python3 - <<'PY'
           import json, pathlib
           root = pathlib.Path("kaggle_worker")

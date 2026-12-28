@@ -10,7 +10,9 @@ from __future__ import annotations
 import ast
 import io
 import json
+import os
 import secrets
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -20,6 +22,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -32,7 +35,7 @@ from gateway_bridge.demo_worker import run_single_demo_cycle  # noqa: E402
 from gateway_bridge.opencode_client import OpenCodeGatewayClient, OpenCodeGatewayError  # noqa: E402
 from gateway_bridge.protocol import OFFICIAL_GATEWAY_ENDPOINTS  # noqa: E402
 from gateway_bridge.server import GatewayServerConfig, create_gateway_server  # noqa: E402
-from gateway_bridge.store import InMemoryTaskStore, TaskRecord  # noqa: E402
+from gateway_bridge.sqlite_store import SQLiteTaskStore  # noqa: E402
 from kaggle_worker.gateway_client import (  # noqa: E402
     GatewayClient,
     GatewayConfig,
@@ -110,16 +113,25 @@ class TestGatewayEndToEnd(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._tmpdir_obj.cleanup()
 
-    def _start_server(self, *, lease_ttl_seconds: float = 120.0):
-        opencode_token = secrets.token_urlsafe(24)
-        worker_token = secrets.token_urlsafe(24)
+    def _start_server(
+        self,
+        *,
+        lease_ttl_seconds: float = 120.0,
+        db_path: str | None = None,
+        opencode_token: str | None = None,
+        worker_token: str | None = None,
+    ):
+        oc_tok = opencode_token or secrets.token_urlsafe(24)
+        wk_tok = worker_token or secrets.token_urlsafe(24)
+        resolved_db = db_path or str(self.tmpdir / f"gw_{uuid.uuid4().hex[:10]}.sqlite3")
         cfg = GatewayServerConfig(
             host="127.0.0.1",
             port=0,
-            opencode_token=opencode_token,
-            worker_token=worker_token,
+            opencode_token=oc_tok,
+            worker_token=wk_tok,
             certfile=self.certfile,
             keyfile=self.keyfile,
+            db_path=resolved_db,
             lease_ttl_seconds=lease_ttl_seconds,
             request_timeout_seconds=5.0,
         )
@@ -127,15 +139,21 @@ class TestGatewayEndToEnd(unittest.TestCase):
         _, port = server.server_address[:2]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        state = {"closed": False}
 
         def _stop() -> None:
+            if state["closed"]:
+                return
+            state["closed"] = True
             server.shutdown()
             server.server_close()
             thread.join(timeout=2.0)
+            if hasattr(store, "close"):
+                store.close()
 
         self.addCleanup(_stop)
         base_url = f"https://127.0.0.1:{port}"
-        return base_url, store, opencode_token, worker_token
+        return base_url, store, oc_tok, wk_tok, resolved_db, _stop
 
     def _raw_request(
         self,
@@ -180,7 +198,7 @@ class TestGatewayEndToEnd(unittest.TestCase):
         }
 
     def test_full_e2e_opencode_gateway_worker_flow(self) -> None:
-        base_url, store, oc_tok, wk_tok = self._start_server()
+        base_url, store, oc_tok, wk_tok, _, _ = self._start_server()
         opencode = OpenCodeGatewayClient(
             base_url=base_url,
             token_handle=SecretHandle(name="OPENCODE_GATEWAY_TOKEN", _resolver=lambda: oc_tok),
@@ -235,7 +253,7 @@ class TestGatewayEndToEnd(unittest.TestCase):
         self.assertIsNone(empty)
 
     def test_idempotency_deduplication_and_conflict(self) -> None:
-        base_url, _, oc_tok, _ = self._start_server()
+        base_url, _, oc_tok, _, _, _ = self._start_server()
         opencode = OpenCodeGatewayClient(
             base_url=base_url,
             token_handle=SecretHandle(name="OPENCODE_GATEWAY_TOKEN", _resolver=lambda: oc_tok),
@@ -255,7 +273,7 @@ class TestGatewayEndToEnd(unittest.TestCase):
         self.assertIn("HTTP 409", str(ctx.exception))
 
     def test_auth_failures_and_role_separation(self) -> None:
-        base_url, _, oc_tok, wk_tok = self._start_server()
+        base_url, _, oc_tok, wk_tok, _, _ = self._start_server()
         raw_body = json.dumps(self._valid_submission("idem-auth-1")).encode("utf-8")
 
         # 401: sem header, malformado, token inválido.
@@ -289,7 +307,7 @@ class TestGatewayEndToEnd(unittest.TestCase):
         self.assertEqual(data["error_code"], "forbidden_role")
 
     def test_rejects_unauthorized_or_unsafe_payloads(self) -> None:
-        base_url, _, oc_tok, _ = self._start_server()
+        base_url, _, oc_tok, _, _, _ = self._start_server()
         auth = {"Content-Type": "application/json", "Authorization": f"Bearer {oc_tok}"}
 
         bad_payloads: list[dict[str, object]] = [
@@ -346,7 +364,7 @@ class TestGatewayEndToEnd(unittest.TestCase):
         self.assertEqual(code, 400)
 
     def test_stale_lease_and_all_six_worker_routes(self) -> None:
-        base_url, store, oc_tok, wk_tok = self._start_server()
+        base_url, store, oc_tok, wk_tok, _, _ = self._start_server()
         opencode = OpenCodeGatewayClient(
             base_url=base_url,
             token_handle=SecretHandle(name="OPENCODE_GATEWAY_TOKEN", _resolver=lambda: oc_tok),
@@ -402,12 +420,14 @@ class TestGatewayEndToEnd(unittest.TestCase):
         r_res = worker.release(l_rel, reason="paused_demo", classification="paused")
         self.assertEqual(r_res["status"], "released")
 
-        # Verifica redação do query param sensível no checkpoint salvo.
-        saved_task = store.get_task(sub["task"]["task_id"])
-        self.assertNotIn("secret", json.dumps(saved_task.checkpoints))
+        # Verifica redação do query param sensível no checkpoint salvo e integridade SHA-256.
+        assert isinstance(store, SQLiteTaskStore)
+        saved_ckpts = store.get_checkpoints(sub["task"]["task_id"])
+        self.assertEqual(len(saved_ckpts), 1)
+        self.assertNotIn("secret", json.dumps(saved_ckpts))
 
     def test_expired_lease_requeued_safely(self) -> None:
-        base_url, _, oc_tok, wk_tok = self._start_server(lease_ttl_seconds=1.0)
+        base_url, _, oc_tok, wk_tok, _, _ = self._start_server(lease_ttl_seconds=1.0)
         opencode = OpenCodeGatewayClient(
             base_url=base_url,
             token_handle=SecretHandle(name="OPENCODE_GATEWAY_TOKEN", _resolver=lambda: oc_tok),
@@ -426,22 +446,37 @@ class TestGatewayEndToEnd(unittest.TestCase):
         self.assertEqual(c2["lease"]["lease_generation"], 2)
 
     def test_worker_defense_in_depth_rejects_non_demo_task(self) -> None:
-        base_url, store, _, wk_tok = self._start_server()
-        # Injeta diretamente uma tarefa fora do escopo demo no store para provar defesa no Worker.
-        rec = TaskRecord(
-            task_id="task-injected",
-            workflow_id="wf-bad",
-            idempotency_key="idem-bad",
-            task_kind="external_publish",
-            instruction="Nao deveria executar.",
-            allowed_domains=["example.com"],
-            max_steps=1,
-            max_duration_seconds=10,
-            requested_by="opencode",
-        )
-        store._tasks[rec.task_id] = rec
-        store._by_idempotency[rec.idempotency_key] = rec.task_id
-        store._queue.append(rec.task_id)
+        base_url, store, _, wk_tok, db_path, _ = self._start_server()
+        now = time.time()
+        # Injeta diretamente no SQLite uma linha fora do escopo demo para provar defesa no Worker.
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    task_id, workflow_id, idempotency_key, task_kind, instruction,
+                    allowed_domains_json, max_steps, max_duration_seconds, requested_by,
+                    status, created_at_epoch, updated_at_epoch, attempt, lease_generation,
+                    last_step_index
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 0, 0, 0);
+                """,
+                (
+                    "task-injected",
+                    "wf-bad",
+                    "idem-bad",
+                    "external_publish",
+                    "Nao deveria executar.",
+                    json.dumps(["example.com"]),
+                    1,
+                    10,
+                    "opencode",
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
         with self.assertRaises(ValueError):
             run_single_demo_cycle(
@@ -454,6 +489,150 @@ class TestGatewayEndToEnd(unittest.TestCase):
             )
         self.assertEqual(store.get_task("task-injected").status, "failed")
         self.assertEqual(store.get_task("task-injected").classification, "unauthorized_task_kind")
+
+    def test_restart_preserves_tasks_checkpoints_audit_and_active_lease(self) -> None:
+        oc_tok = secrets.token_urlsafe(24)
+        wk_tok = secrets.token_urlsafe(24)
+        db_path = str(self.tmpdir / f"gw_restart_{uuid.uuid4().hex[:8]}.sqlite3")
+
+        # Instância #1: submete, reivindica, envia heartbeat e checkpoint.
+        url1, store1, _, _, _, stop1 = self._start_server(
+            db_path=db_path, opencode_token=oc_tok, worker_token=wk_tok
+        )
+        oc1 = OpenCodeGatewayClient(
+            base_url=url1,
+            token_handle=SecretHandle(name="OPENCODE_GATEWAY_TOKEN", _resolver=lambda: oc_tok),
+            ssl_context=self.client_ssl,
+        )
+        wk1 = self._make_worker_client(url1, wk_tok, worker_id="worker-persist")
+        _, submitted = oc1.submit_demo_task(self._valid_submission("idem-restart-1"))
+        task_id = submitted["task"]["task_id"]
+        claim = wk1.claim(capabilities={"mode": "demo_noop"}, idempotency_key="claim-restart-1")
+        lease = LeaseIdentity(**claim["lease"])
+        wk1.heartbeat(lease, step_index=1)
+        wk1.checkpoint(lease, checkpoint_payload={"step_index": 1, "url": "https://example.com/?token=secret_restart"})
+        audit_count_before = len(store1.get_audit_events())
+        stop1()
+
+        # Permissão restrita no arquivo do banco.
+        mode = os.stat(db_path).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+        # Instância #2: reinicia no mesmo arquivo SQLite.
+        url2, store2, _, _, _, stop2 = self._start_server(
+            db_path=db_path, opencode_token=oc_tok, worker_token=wk_tok
+        )
+        oc2 = OpenCodeGatewayClient(
+            base_url=url2,
+            token_handle=SecretHandle(name="OPENCODE_GATEWAY_TOKEN", _resolver=lambda: oc_tok),
+            ssl_context=self.client_ssl,
+        )
+        wk2 = self._make_worker_client(url2, wk_tok, worker_id="worker-persist")
+        mid_status = oc2.get_task_status(task_id)["task"]
+        self.assertEqual(mid_status["status"], "leased")
+        self.assertEqual(mid_status["checkpoint_count"], 1)
+        self.assertEqual(mid_status["last_step_index"], 1)
+        self.assertEqual(mid_status["attempt"], 1)
+
+        # Worker conclui usando a lease ativa preservada após reinicialização.
+        done = wk2.complete(lease, summary={"steps_executed": 2, "reason": "completed_after_restart"})
+        self.assertTrue(done["accepted"])
+        assert isinstance(store2, SQLiteTaskStore)
+        ckpts = store2.get_checkpoints(task_id)
+        self.assertEqual(len(ckpts), 1)
+        self.assertNotIn("secret_restart", json.dumps(ckpts))
+        self.assertGreater(len(store2.get_audit_events()), audit_count_before)
+        audit_dump = json.dumps(store2.get_audit_events())
+        self.assertNotIn(oc_tok, audit_dump)
+        self.assertNotIn(wk_tok, audit_dump)
+        stop2()
+
+        # Instância #3: estado final completed permanece imutável após novo restart.
+        url3, _, _, _, _, stop3 = self._start_server(
+            db_path=db_path, opencode_token=oc_tok, worker_token=wk_tok
+        )
+        oc3 = OpenCodeGatewayClient(
+            base_url=url3,
+            token_handle=SecretHandle(name="OPENCODE_GATEWAY_TOKEN", _resolver=lambda: oc_tok),
+            ssl_context=self.client_ssl,
+        )
+        wk3 = self._make_worker_client(url3, wk_tok, worker_id="worker-persist")
+        final_task = oc3.get_task_status(task_id)["task"]
+        self.assertEqual(final_task["status"], "completed")
+        with self.assertRaises(StaleLeaseError):
+            wk3.complete(lease, summary={"steps_executed": 2, "reason": "replay_after_restart"})
+        stop3()
+
+    def test_restart_recovers_expired_lease_and_rejects_stale_worker(self) -> None:
+        oc_tok = secrets.token_urlsafe(24)
+        wk_tok = secrets.token_urlsafe(24)
+        db_path = str(self.tmpdir / f"gw_rec_{uuid.uuid4().hex[:8]}.sqlite3")
+
+        url1, _, _, _, _, stop1 = self._start_server(
+            lease_ttl_seconds=1.0, db_path=db_path, opencode_token=oc_tok, worker_token=wk_tok
+        )
+        oc1 = OpenCodeGatewayClient(
+            base_url=url1,
+            token_handle=SecretHandle(name="OPENCODE_GATEWAY_TOKEN", _resolver=lambda: oc_tok),
+            ssl_context=self.client_ssl,
+        )
+        wk1 = self._make_worker_client(url1, wk_tok, worker_id="worker-old")
+        oc1.submit_demo_task(self._valid_submission("idem-rec-1"))
+        c1 = wk1.claim(capabilities={}, idempotency_key="claim-rec-1")
+        old_lease = LeaseIdentity(**c1["lease"])
+        stop1()
+
+        time.sleep(1.1)
+
+        # Reinício após expiração reenfileira automaticamente a tarefa.
+        url2, _, _, _, _, stop2 = self._start_server(
+            lease_ttl_seconds=30.0, db_path=db_path, opencode_token=oc_tok, worker_token=wk_tok
+        )
+        wk_old = self._make_worker_client(url2, wk_tok, worker_id="worker-old")
+        wk_new = self._make_worker_client(url2, wk_tok, worker_id="worker-new")
+        with self.assertRaises(StaleLeaseError):
+            wk_old.heartbeat(old_lease, step_index=1)
+        c2 = wk_new.claim(capabilities={}, idempotency_key="claim-rec-2")
+        self.assertTrue(c2["accepted"])
+        self.assertEqual(c2["lease"]["attempt"], 2)
+        self.assertEqual(c2["lease"]["lease_generation"], 2)
+        new_lease = LeaseIdentity(**c2["lease"])
+        done = wk_new.complete(new_lease, summary={"steps_executed": 1, "reason": "recovered_ok"})
+        self.assertTrue(done["accepted"])
+        stop2()
+
+    def test_checkpoint_sha256_tamper_detection_and_sql_injection_safety(self) -> None:
+        base_url, store, oc_tok, wk_tok, db_path, _ = self._start_server()
+        oc = OpenCodeGatewayClient(
+            base_url=base_url,
+            token_handle=SecretHandle(name="OPENCODE_GATEWAY_TOKEN", _resolver=lambda: oc_tok),
+            ssl_context=self.client_ssl,
+        )
+        wk = self._make_worker_client(base_url, wk_tok, worker_id="w-sqli")
+        payload = self._valid_submission("idem-sqli-1")
+        payload["instruction"] = "Demo segura '; DROP TABLE tasks; --"
+        _, sub = oc.submit_demo_task(payload)
+        task_id = sub["task"]["task_id"]
+        c = wk.claim(capabilities={}, idempotency_key="claim-sqli-1")
+        lease = LeaseIdentity(**c["lease"])
+        wk.checkpoint(lease, checkpoint_payload={"step_index": 0, "note": "ok"})
+
+        # Adultera payload_json no SQLite e confirma detecção por SHA-256.
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "UPDATE task_checkpoints SET payload_json = ? WHERE task_id = ?;",
+                (json.dumps({"step_index": 0, "note": "tampered"}), task_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        assert isinstance(store, SQLiteTaskStore)
+        with self.assertRaises(RuntimeError):
+            store.get_checkpoints(task_id)
+        # Tabela tasks permanece intacta e com a instrução original.
+        self.assertIn("DROP TABLE", store.get_task(task_id).instruction)
 
     def test_gateway_client_selective_retry_and_content_type_check(self) -> None:
         gw = GatewayClient(
@@ -525,7 +704,7 @@ class TestGatewayEndToEnd(unittest.TestCase):
             t.join(timeout=2.0)
 
     def test_healthz_and_config_validation(self) -> None:
-        base_url, _, _, _ = self._start_server()
+        base_url, _, _, _, _, _ = self._start_server()
         code, data = self._raw_request(f"{base_url}/healthz")
         self.assertEqual(code, 200)
         self.assertEqual(data, {"status": "ok", "service": "eda-gateway-minimal"})
