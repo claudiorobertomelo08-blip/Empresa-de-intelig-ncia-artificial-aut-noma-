@@ -21,6 +21,7 @@ on:
         default: ""
 
 permissions:
+  actions: read
   contents: write
   pull-requests: write
 
@@ -45,6 +46,12 @@ jobs:
           fetch-depth: 1
           persist-credentials: true
 
+      - name: Setup Python 3.11 (for verify_lock.sh and pip dry-run)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+          architecture: x64
+
       - name: Resolve approved runtime run and download exact requirements.lock artifact
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,7 +67,13 @@ jobs:
             echo "[erro] Nenhum Run oficial com status=success encontrado (ou source_run_id inválido)." >&2
             exit 1
           fi
-          echo "source_run_id=${RUN_ID}" >> "${GITHUB_OUTPUT}"
+          RUN_CHECK="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" --jq '[.status, .conclusion, .head_branch, .path] | @tsv')"
+          echo "source_run_meta=${RUN_CHECK}"
+          IFS=$'\t' read -r RUN_STATUS RUN_CONCLUSION RUN_BRANCH RUN_PATH <<< "${RUN_CHECK}"
+          if [[ "${RUN_STATUS}" != "completed" || "${RUN_CONCLUSION}" != "success" || "${RUN_BRANCH}" != "main" || "${RUN_PATH}" != ".github/workflows/homologate_kaggle_worker_runtime.yml" ]]; then
+            echo "[erro] Run ${RUN_ID} não é uma execução concluída com sucesso de homologate_kaggle_worker_runtime.yml na branch main." >&2
+            exit 1
+          fi
           ARTIFACT_NAME="kaggle-worker-runtime-h2-h3-h4-${RUN_ID}"
           mkdir -p /tmp/lock_art
           gh run download "${RUN_ID}" --repo "${REPO}" --name "${ARTIFACT_NAME}" --dir /tmp/lock_art
@@ -69,19 +82,44 @@ jobs:
             exit 1
           fi
           cp /tmp/lock_art/requirements.lock kaggle_worker/requirements.lock
-          bash kaggle_worker/scripts/verify_lock.sh
+          RUN_PIP_DRY_RUN=1 bash kaggle_worker/scripts/verify_lock.sh
+          LOCK_STATS="$(python3 - <<'PY'
+          import hashlib, pathlib
+          raw = pathlib.Path("kaggle_worker/requirements.lock").read_bytes()
+          lines = raw.decode("utf-8").splitlines()
+          pins = [ln.strip().rstrip("\\").strip() for ln in lines if ln.strip() and not ln.strip().startswith(("#", "--"))]
+          hashes = [ln.strip() for ln in lines if ln.strip().startswith("--hash=sha256:")]
+          print(f"{hashlib.sha256(raw).hexdigest()}\t{len(raw)}\t{len(pins)}\t{len(hashes)}")
+          PY
+          )"
+          IFS=$'\t' read -r LOCK_SHA256 LOCK_BYTES LOCK_PKGS LOCK_HASHES <<< "${LOCK_STATS}"
           {
             echo "source_run_id=${RUN_ID}"
             echo "artifact_name=${ARTIFACT_NAME}"
-            echo "lock_sha256=$(sha256sum kaggle_worker/requirements.lock | awk '{print $1}')"
-            echo "lock_bytes=$(stat -c '%s' kaggle_worker/requirements.lock)"
-          } | tee /tmp/lock_meta.txt
+            echo "lock_sha256=${LOCK_SHA256}"
+            echo "lock_bytes=${LOCK_BYTES}"
+            echo "lock_packages=${LOCK_PKGS}"
+            echo "lock_hash_entries=${LOCK_HASHES}"
+          } | tee -a "${GITHUB_OUTPUT}" | tee /tmp/lock_meta.txt
+          {
+            echo "### Promoção de \`requirements.lock\` (PR Revisável)"
+            echo "- Run oficial: \`${RUN_ID}\` (\`${RUN_BRANCH}\`, \`${RUN_CONCLUSION}\`)"
+            echo "- Artefato: \`${ARTIFACT_NAME}\`"
+            echo "- SHA-256: \`${LOCK_SHA256}\`"
+            echo "- Tamanho: \`${LOCK_BYTES}\` bytes | Pacotes fixados: \`${LOCK_PKGS}\` | Hashes SHA-256: \`${LOCK_HASHES}\`"
+            echo "- Validação: \`RUN_PIP_DRY_RUN=1 bash kaggle_worker/scripts/verify_lock.sh\` aprovado"
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
         id: fetch
 
       - name: Create reviewable Pull Request with exact requirements.lock
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ steps.fetch.outputs.source_run_id }}
+          LOCK_SHA256: ${{ steps.fetch.outputs.lock_sha256 }}
+          LOCK_BYTES: ${{ steps.fetch.outputs.lock_bytes }}
+          LOCK_PKGS: ${{ steps.fetch.outputs.lock_packages }}
+          LOCK_HASHES: ${{ steps.fetch.outputs.lock_hash_entries }}
+          ARTIFACT_NAME: ${{ steps.fetch.outputs.artifact_name }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -90,14 +128,13 @@ jobs:
             exit 0
           fi
           BRANCH="chore/promote-requirements-lock-${RUN_ID}"
-          LOCK_SHA256="$(sha256sum kaggle_worker/requirements.lock | awk '{print $1}')"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "${BRANCH}"
           git add kaggle_worker/requirements.lock
           git commit -m "chore(kaggle-worker): promote verified requirements.lock from Run ${RUN_ID}"
           git push --force-with-lease origin "${BRANCH}"
-          PR_BODY="$(printf 'Promoção exata (byte-a-byte, sem regenerar nem alterar hashes) de `kaggle_worker/requirements.lock` a partir do Run oficial `%s`.\n\n- **Run oficial:** https://github.com/%s/actions/runs/%s\n- **SHA-256:** `%s`\n- **Validação:** `bash kaggle_worker/scripts/verify_lock.sh` aprovado.\n' "${RUN_ID}" "${REPO}" "${RUN_ID}" "${LOCK_SHA256}")"
+          PR_BODY="$(printf 'Promoção exata (byte-a-byte, sem regenerar nem alterar hashes) de `kaggle_worker/requirements.lock` a partir do Run oficial `%s`.\n\n- **Run oficial:** https://github.com/%s/actions/runs/%s\n- **Artefato:** `%s`\n- **SHA-256:** `%s`\n- **Tamanho:** `%s` bytes\n- **Pacotes fixados:** `%s`\n- **Entradas `--hash=sha256:`:** `%s`\n- **Validação:** `RUN_PIP_DRY_RUN=1 bash kaggle_worker/scripts/verify_lock.sh` aprovado.\n' "${RUN_ID}" "${REPO}" "${RUN_ID}" "${ARTIFACT_NAME}" "${LOCK_SHA256}" "${LOCK_BYTES}" "${LOCK_PKGS}" "${LOCK_HASHES}")"
           if gh pr list --repo "${REPO}" --head "${BRANCH}" --state open --json number --jq '.[0].number' | grep -qE '^[0-9]+$'; then
             echo "[ok] Pull Request já aberta para ${BRANCH}."
           else

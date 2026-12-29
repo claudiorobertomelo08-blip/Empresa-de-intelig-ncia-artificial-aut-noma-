@@ -56,13 +56,16 @@
 | `test_agent_s3_controlled_https.py` (isolado) | **Aprovado** | `4 tests in 2.458s — OK (skipped=1)`; os 3 testes offline passaram e o teste do SDK real foi ignorado localmente por exigir `KW_RUN_CONTROLLED_SDK_TEST=1` em runner com `gui-agents==0.3.2`. |
 | Varredura de segredos nos 3 arquivos tocados | **Aprovado** | Nenhuma credencial encontrada (única ocorrência da regex foi a asserção `self.assertNotIn("KGAT_", serialized)` em `test_homologation_suite.py:50`). |
 
-### 4.2. Execução remota oficial (status honesto)
+### 4.2. Execução remota oficial (atualizada após auditoria de `b874f6e9`)
 
-- **H4 com isolamento TLS corrigido:** **PENDENTE** — o teste real com `gui-agents==0.3.2` e TLS padrão do `ubuntu-22.04` só poderá ser considerado aprovado após sincronização deste commit na `main` e conclusão `success` do workflow `Homologate Kaggle Worker Runtime (H2 Lock, H3 GUI, H4 Controlled S3)`.
-- **Inclusão permanente de `kaggle_worker/requirements.lock`:** **PENDENTE** — pronta para ocorrer via Pull Request ao disparar `.github/workflows/promote_requirements_lock.yml` sobre o Run aprovado (sem alterar nenhum hash e sem download manual pelo fundador).
+- **Estado inicial (antes do push de `b874f6e9`):** H4 e regressão aguardavam execução no `ubuntu-22.04`.
+- **Aprovação oficial confirmada em `b874f6e9bc79c6127426a1e9cb4d8746b4ddf2ed`:**
+  - **Runtime H2/H3/H4:** Run [`52542285653`](https://github.com/claudiorobertomelo08-blip/Empresa-de-intelig-ncia-artificial-aut-noma-/actions/runs/52542285653) — **`success`** (`2026-12-29T14:33:04Z`–`14:36:29Z`): Steps 1–11 **`success`** (**H2** geração/verificação e instalação `--require-hashes --no-deps`, **H3** Xvfb/xauth/Chromium real e limpeza, **H4** `gui-agents==0.3.2` HTTPS controlado com isolamento TLS, 8 verificações e `kaggle_worker/tests`). Artefato: `kaggle-worker-runtime-h2-h3-h4-52542285653` (ID `18153926102`, `253131` bytes, `sha256:81f9e9e8ad7d47986dac0e0aee6ef2e8446df2df0fc59ec8d45b8be719347bae`, expira em `2027-01-12T14:36:26Z`).
+  - **Regressão offline geral:** Run [`52542285632`](https://github.com/claudiorobertomelo08-blip/Empresa-de-intelig-ncia-artificial-aut-noma-/actions/runs/52542285632) — **`success`** (`2026-12-29T14:33:05Z`–`14:33:49Z`): Steps 1–13 **`success`** (`bash -n`, 8 verificações independentes, `scripts/ci`, `gateway_bridge`, `kaggle_worker`). Artefato: `kaggle-worker-homologation-52542285632` (ID `18154075736`, `10461` bytes, `sha256:abc60b33a8a8d65a42a6b0de1839f777a883255842fd0b336ed0a96fbc288ccc`, expira em `2027-01-12T14:33:45Z`).
+- **Inclusão permanente de `kaggle_worker/requirements.lock`:** **PENDENTE** — arquivo ainda ausente na `main` (`HTTP 404`), 0 PRs abertas. Na revisão 7 foi identificada e corrigida a permissão ausente `actions: read` em `.github/workflows/promote_requirements_lock.yml`.
 
 ## 5. Limitações concretas preservadas e próximo passo objetivo
 
 1. **Bloqueio de rede no Kaggle mantido:** O Kaggle oferece apenas controle binário global de Internet (`On`/`Off`), sem firewall ou allowlist de domínios de saída. Portanto, `claudiorobertomelo/notebook47bff6217d` permanece com `enable_internet: false`, `enable_gpu: false` e modo `--no-run`, **sem execução remota**.
 2. **Limitações do ambiente local:** Sem `.git`, `GITHUB_TOKEN`, `GH_TOKEN`, `KAGGLE_*`, `pip3`/`ensurepip`, `Xvfb`, `xauth`, Chromium ou `gui-agents==0.3.2` instalados localmente.
-3. **Próximo passo objetivo:** Sincronizar estas alterações na `main` para disparar automaticamente o workflow de runtime H2/H3/H4 (e o workflow offline) e confirmar H4 verde; em seguida, disparar `.github/workflows/promote_requirements_lock.yml` (manualmente) para abrir a Pull Request com o `kaggle_worker/requirements.lock` exato do Run aprovado.
+3. **Continuidade:** A aprovação oficial de H2/H3/H4 está concluída e o fechamento documental + correção de `promote_requirements_lock.yml` foram registrados em [`2026-12-29-kaggle-worker-homologacao-rev7.md`](./2026-12-29-kaggle-worker-homologacao-rev7.md).
