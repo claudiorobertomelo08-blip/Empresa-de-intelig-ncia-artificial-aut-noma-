@@ -1,0 +1,209 @@
+name: Homologate Kaggle Worker Runtime (H2 Lock, H3 GUI, H4 Controlled S3)
+
+# Executa em runner descartável `ubuntu-22.04` (Python 3.11) as validações técnicas
+# que dependem de PyPI, APT/Xvfb/Chromium e `gui-agents==0.3.2`:
+#   - H2: gera e valida `requirements.lock` real com hashes SHA-256 via `pip-compile`
+#         e testa instalação real com `pip install --require-hashes --no-deps`.
+#   - H3: instala Xvfb, xauth e Chromium reais, executa captura real de tela PNG e
+#         comprova encerramento/limpeza dos processos e arquivos Xauthority.
+#   - H4: valida `gui-agents==0.3.2` real (`AgentS3` + `OSWorldACI(env=None)`) contra
+#         servidor HTTPS loopback local com certificado X.509 válido efêmero.
+#   - Regressão completa: `bash -n`, 8 verificações independentes e `kaggle_worker/tests`.
+#
+# Garantias obrigatórias:
+# - NÃO executa notebook no Kaggle e NÃO habilita Internet no Kaggle.
+# - NÃO usa Secrets, tokens, credenciais ou provedores de modelos externos.
+# - NÃO inicia missões externas, não publica conteúdo e não gera custos.
+# - Zero loops: `permissions: contents: read`, `persist-credentials: false`,
+#   nunca cria commits nem dispara outros workflows.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "kaggle_worker/requirements.in"
+      - "kaggle_worker/scripts/**"
+      - "kaggle_worker/tests/test_environment_integration.py"
+      - "kaggle_worker/tests/test_agent_s3_controlled_https.py"
+      - ".github/workflows/homologate_kaggle_worker_runtime.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homologate-kaggle-worker-runtime-main
+  cancel-in-progress: false
+
+jobs:
+  runtime_homologation:
+    name: H2 lockfile, H3 real Xvfb/Chromium & H4 controlled Agent S3 (no Kaggle)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PYTHONPATH: "kaggle_worker/src"
+      EVIDENCE_DIR: "evidence_runtime"
+
+    steps:
+      - name: Checkout official main (read-only, no persisted token)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+          architecture: x64
+
+      - name: Prepare evidence directory and bash syntax check
+        run: |
+          set -euo pipefail
+          mkdir -p "${EVIDENCE_DIR}"
+          bash -n kaggle_worker/scripts/*.sh
+          echo "source_commit=$(git rev-parse HEAD)" | tee "${EVIDENCE_DIR}/source_commit.txt"
+
+      - name: H2 — Generate and verify requirements.lock with real SHA-256 hashes (PyPI)
+        id: h2_lock
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv-lock
+          .venv-lock/bin/pip install --upgrade pip pip-tools
+          PATH="${PWD}/.venv-lock/bin:${PATH}" bash kaggle_worker/scripts/generate_lock.sh 2>&1 | tee "${EVIDENCE_DIR}/h2_lockfile_generation.log"
+          RUN_PIP_DRY_RUN=1 bash kaggle_worker/scripts/verify_lock.sh 2>&1 | tee -a "${EVIDENCE_DIR}/h2_lockfile_generation.log"
+          python3 - <<'PY' | tee "${EVIDENCE_DIR}/h2_lockfile_report.txt"
+          import hashlib, pathlib
+          lock = pathlib.Path("kaggle_worker/requirements.lock")
+          raw = lock.read_bytes()
+          lines = raw.decode("utf-8").splitlines()
+          pins = [ln.strip().rstrip("\\").strip() for ln in lines if ln.strip() and not ln.strip().startswith(("#", "--"))]
+          hashes = [ln.strip() for ln in lines if ln.strip().startswith("--hash=sha256:")]
+          assert all("==" in p for p in pins), f"Versão não fixada encontrada: {[p for p in pins if '==' not in p]}"
+          print(f"lock_sha256={hashlib.sha256(raw).hexdigest()}")
+          print(f"lock_bytes={len(raw)}")
+          print(f"pinned_packages={len(pins)}")
+          print(f"sha256_hash_entries={len(hashes)}")
+          PY
+          cp kaggle_worker/requirements.lock "${EVIDENCE_DIR}/requirements.lock"
+          rm -rf .venv-lock
+
+      - name: H2 — Install runtime venv strictly from verified requirements.lock (--require-hashes --no-deps)
+        id: h2_install
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv-runtime
+          .venv-runtime/bin/pip install --require-hashes --no-deps -r kaggle_worker/requirements.lock 2>&1 | tee "${EVIDENCE_DIR}/h2_pip_install_locked.log"
+          .venv-runtime/bin/python - <<'PY' | tee "${EVIDENCE_DIR}/h2_runtime_versions.txt"
+          import importlib.metadata as md, sys
+          print(f"python={sys.version.split()[0]}")
+          for pkg in ("gui-agents", "playwright", "PyVirtualDisplay", "PyAutoGUI", "greenlet", "openai", "Pillow"):
+              try:
+                  print(f"{pkg}=={md.version(pkg)}")
+              except md.PackageNotFoundError:
+                  print(f"{pkg}=MISSING")
+          PY
+
+      - name: H3 — Install real Xvfb, xauth and Chromium and validate display, screenshot & cleanup
+        id: h3_gui
+        env:
+          KW_RUN_INTEGRATION_TESTS: "1"
+          KW_RUN_REAL_SDK_TEST: "0"
+        run: |
+          set -euo pipefail
+          sudo env DEBIAN_FRONTEND=noninteractive DRY_RUN=0 bash kaggle_worker/scripts/install_system_deps.sh 2>&1 | tee "${EVIDENCE_DIR}/h3_apt_install.log"
+          .venv-runtime/bin/python -m playwright install chromium 2>&1 | tee "${EVIDENCE_DIR}/h3_playwright_install.log"
+          {
+            echo "xvfb=$(command -v Xvfb)"
+            echo "xauth=$(command -v xauth)"
+            echo "scrot=$(command -v scrot || echo missing)"
+            echo "xvfb_pkg=$(dpkg-query -W -f='${Version}' xvfb)"
+            echo "xauth_pkg=$(dpkg-query -W -f='${Version}' xauth)"
+          } | tee "${EVIDENCE_DIR}/h3_versions.txt"
+          .venv-runtime/bin/python -m unittest discover -s kaggle_worker/tests -p test_environment_integration.py -v 2>&1 | tee "${EVIDENCE_DIR}/h3_integration_tests.log"
+          PYTHONPATH=kaggle_worker/src .venv-runtime/bin/python - <<'PY' | tee -a "${EVIDENCE_DIR}/h3_versions.txt"
+          import hashlib, pathlib, stat
+          from kaggle_worker.browser import BrowserRuntimeConfig, HeadedChromiumSession
+          from kaggle_worker.display import VirtualDisplaySession
+          with VirtualDisplaySession(width=1920, height=1080, color_depth=24) as disp:
+              xauth = pathlib.Path(disp.xauthority_path or "")
+              assert xauth.is_file() and stat.S_IMODE(xauth.stat().st_mode) == 0o600
+              cfg = BrowserRuntimeConfig(width=1920, height=1080, headless=False)
+              with HeadedChromiumSession(cfg, expected_display=disp.display_env or "", expected_xauthority=disp.xauthority_path) as browser:
+                  png = browser.capture_screenshot_png_bytes()
+                  assert png.startswith(b"\x89PNG\r\n\x1a\n") and png[-8:-4] == b"IEND"
+                  out = pathlib.Path("evidence_runtime/h3_real_xvfb_chromium.png")
+                  out.write_bytes(png)
+                  print(f"screenshot_bytes={len(png)}")
+                  print(f"screenshot_sha256={hashlib.sha256(png).hexdigest()}")
+                  print(f"xauth_mode=0600")
+                  print(f"display_used={disp.display_env}")
+          assert not xauth.exists(), "Arquivo Xauthority não foi removido após encerramento!"
+          print("xauth_cleaned=true")
+          PY
+          {
+            echo "remaining_xvfb=$(pgrep -a Xvfb || true)"
+            echo "remaining_xauth_files=$(find /tmp -maxdepth 1 -name 'PyVirtualDisplay.*.Xauthority' 2>/dev/null || true)"
+          } | tee "${EVIDENCE_DIR}/h3_cleanup_check.txt"
+          if pgrep -x Xvfb >/dev/null 2>&1; then
+            echo "[erro] Processo Xvfb residual detectado após encerramento." >&2
+            exit 1
+          fi
+
+      - name: H4 — Validate real gui-agents==0.3.2 over controlled local HTTPS (zero external providers)
+        id: h4_s3
+        env:
+          KW_RUN_CONTROLLED_SDK_TEST: "1"
+        run: |
+          set -euo pipefail
+          PYTHONPATH=kaggle_worker/src .venv-runtime/bin/python -m unittest discover -s kaggle_worker/tests -p test_agent_s3_controlled_https.py -v 2>&1 | tee "${EVIDENCE_DIR}/h4_controlled_sdk.log"
+
+      - name: Run 8 independent homologation checks and worker unit suite (no Kaggle run)
+        id: regression
+        run: |
+          set -euo pipefail
+          python3 -m kaggle_worker.homologation \
+            --worker-root kaggle_worker \
+            --json-out "${EVIDENCE_DIR}/homologation_report.json" \
+            --md-out "${EVIDENCE_DIR}/homologation_report.md" \
+            > /dev/null
+          python3 -m unittest discover -s kaggle_worker/tests -v 2>&1 | tee "${EVIDENCE_DIR}/kaggle_worker_unit_tests.log"
+          rm -rf .venv-runtime
+
+      - name: Publish H2/H3/H4 summary table (no secrets)
+        if: always()
+        env:
+          OUT_H2_LOCK: ${{ steps.h2_lock.outcome }}
+          OUT_H2_INST: ${{ steps.h2_install.outcome }}
+          OUT_H3: ${{ steps.h3_gui.outcome }}
+          OUT_H4: ${{ steps.h4_s3.outcome }}
+          OUT_REG: ${{ steps.regression.outcome }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Resumo da Homologação de Runtime (H2 / H3 / H4)"
+            echo "| Etapa | Resultado |"
+            echo "|---|---|"
+            echo "| H2 — Gerar/validar \`requirements.lock\` (SHA-256 reais) | \`${OUT_H2_LOCK}\` |"
+            echo "| H2 — Instalar venv com \`--require-hashes --no-deps\` | \`${OUT_H2_INST}\` |"
+            echo "| H3 — Xvfb, xauth \`0600\`, Chromium real e limpeza | \`${OUT_H3}\` |"
+            echo "| H4 — Agent S3 \`gui-agents==0.3.2\` (HTTPS local controlado) | \`${OUT_H4}\` |"
+            echo "| 8 verificações + regressão \`kaggle_worker/tests\` | \`${OUT_REG}\` |"
+            echo ""
+            echo "- Execução remota Kaggle: \`false\` | Internet Kaggle: \`false\` | Provedores externos: \`none\` | Secrets: \`none\`"
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload H2/H3/H4 evidence artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kaggle-worker-runtime-h2-h3-h4-${{ github.run_id }}
+          path: evidence_runtime/
+          retention-days: 14
+          if-no-files-found: warn
+          include-hidden-files: false

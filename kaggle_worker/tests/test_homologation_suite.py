@@ -161,6 +161,28 @@ class TestHomologationSuite(unittest.TestCase):
         self.assertNotIn("KAGGLE_API_TOKEN", wf)
         self.assertNotIn("KAGGLE_KEY", wf)
 
+    def test_runtime_homologation_workflow_invariants_are_safe_and_loop_free(self) -> None:
+        wf_path = REPO_ROOT / ".github" / "workflows" / "homologate_kaggle_worker_runtime.yml"
+        wf = wf_path.read_text(encoding="utf-8")
+        self.assertIn("permissions:\n  contents: read", wf)
+        self.assertIn("persist-credentials: false", wf)
+        self.assertIn("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", wf)
+        self.assertIn("actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065", wf)
+        self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", wf)
+        self.assertIn("generate_lock.sh", wf)
+        self.assertIn("verify_lock.sh", wf)
+        self.assertIn("--require-hashes --no-deps", wf)
+        self.assertIn("install_system_deps.sh", wf)
+        self.assertIn("test_agent_s3_controlled_https.py", wf)
+        self.assertIn("KW_RUN_CONTROLLED_SDK_TEST", wf)
+        self.assertIn('KW_RUN_REAL_SDK_TEST: "0"', wf)
+        self.assertNotIn("kaggle kernels push", wf)
+        self.assertNotIn("enable_internet: true", wf)
+        self.assertNotIn("git commit", wf)
+        self.assertNotIn("git push", wf)
+        self.assertNotIn("KAGGLE_API_TOKEN", wf)
+        self.assertNotIn("KAGGLE_KEY", wf)
+
 
 if __name__ == "__main__":
     unittest.main()

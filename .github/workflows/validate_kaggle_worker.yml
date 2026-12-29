@@ -209,6 +209,7 @@ jobs:
           .venv-runtime/bin/pip install --require-hashes --no-deps -r kaggle_worker/requirements.lock 2>&1 | tee "${KW_EVIDENCE_DIR}/pip_install_locked.log"
           .venv-runtime/bin/python -m playwright install chromium 2>&1 | tee "${KW_EVIDENCE_DIR}/playwright_install.log"
           .venv-runtime/bin/python -m unittest discover -s kaggle_worker/tests -p test_environment_integration.py -v 2>&1 | tee "${KW_EVIDENCE_DIR}/linux_integration_tests.log"
+          KW_RUN_CONTROLLED_SDK_TEST=1 .venv-runtime/bin/python -m unittest discover -s kaggle_worker/tests -p test_agent_s3_controlled_https.py -v 2>&1 | tee "${KW_EVIDENCE_DIR}/agent_s3_controlled_https.log"
           .venv-runtime/bin/python - <<'PY' | tee "${KW_EVIDENCE_DIR}/runtime_versions.txt"
           import importlib.metadata as md, sys
           print(f"python={sys.version.split()[0]}")
