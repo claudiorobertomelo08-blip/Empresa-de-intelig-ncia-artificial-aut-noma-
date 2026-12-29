@@ -126,6 +126,8 @@ class TestKaggleNotebookSync(unittest.TestCase):
             runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=csv_match, stderr=""),
         )
         self.assertTrue(ok["verified"])
+        self.assertTrue(ok["read_only"])
+        self.assertFalse(ok["write_attempted"])
         self.assertEqual(ok["status"], "kernel_identity_confirmed")
         self.assertEqual(ok["matched_id"], "example-owner/notebook47bff6217d")
 
@@ -136,6 +138,8 @@ class TestKaggleNotebookSync(unittest.TestCase):
             runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=csv_other_owner, stderr=""),
         )
         self.assertFalse(wrong_owner["verified"])
+        self.assertTrue(wrong_owner["read_only"])
+        self.assertFalse(wrong_owner["write_attempted"])
         self.assertEqual(wrong_owner["status"], "blocked_owner_mismatch")
 
         csv_other_slug = "ref,title,author\nexample-owner/other-notebook,Other,example-owner\n"
@@ -145,6 +149,8 @@ class TestKaggleNotebookSync(unittest.TestCase):
             runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=csv_other_slug, stderr=""),
         )
         self.assertFalse(missing["verified"])
+        self.assertTrue(missing["read_only"])
+        self.assertFalse(missing["write_attempted"])
         self.assertEqual(missing["status"], "blocked_kernel_not_found")
 
         csv_header_only = "ref,title,author\n"
@@ -154,6 +160,8 @@ class TestKaggleNotebookSync(unittest.TestCase):
             runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=csv_header_only, stderr=""),
         )
         self.assertFalse(empty_list["verified"])
+        self.assertTrue(empty_list["read_only"])
+        self.assertFalse(empty_list["write_attempted"])
         self.assertEqual(empty_list["status"], "blocked_kernel_not_found")
 
         lookup_err = sync.verify_existing_kernel(
@@ -162,6 +170,8 @@ class TestKaggleNotebookSync(unittest.TestCase):
             runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="KGAT_secret"),
         )
         self.assertFalse(lookup_err["verified"])
+        self.assertTrue(lookup_err["read_only"])
+        self.assertFalse(lookup_err["write_attempted"])
         self.assertEqual(lookup_err["status"], "kernel_lookup_failed")
         self.assertNotIn("KGAT_secret", json.dumps(lookup_err))
 
@@ -171,6 +181,8 @@ class TestKaggleNotebookSync(unittest.TestCase):
             runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="unexpected,output\n1,2\n", stderr=""),
         )
         self.assertFalse(bad_csv["verified"])
+        self.assertTrue(bad_csv["read_only"])
+        self.assertFalse(bad_csv["write_attempted"])
         self.assertEqual(bad_csv["status"], "kernel_identity_unconfirmed")
 
     def test_prepare_bundle_creates_metadata_and_sha256_manifest_dry_run(self) -> None:
@@ -343,9 +355,37 @@ class TestKaggleNotebookSync(unittest.TestCase):
         self.assertNotIn("pip install --quiet kaggle\n", wf)
         self.assertIn("authorize_internet:", wf)
         self.assertIn("enable_internet:", wf)
+        self.assertIn("verify_kernel_only:", wf)
+        self.assertIn("mutuamente exclusivos", wf)
+        self.assertIn("inputs.verify_kernel_only == true && inputs.push_to_kaggle == false", wf)
+        self.assertIn("inputs.push_to_kaggle == true && inputs.verify_kernel_only == false", wf)
+        self.assertIn("verify-kernel", wf)
         self.assertIn("--expected-owner", wf)
         self.assertIn("--expected-slug", wf)
-        self.assertEqual(wf.count("default: false"), 3)
+        self.assertEqual(wf.count("default: false"), 4)
+
+    def test_verify_kernel_cli_fails_closed_without_credentials(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(CI_DIR / "kaggle_notebook_sync.py"),
+                "verify-kernel",
+                "--owner",
+                "claudiorobertomelo",
+                "--slug",
+                "notebook47bff6217d",
+            ],
+            env={"PATH": "/usr/bin:/bin", "HOME": "/tmp/nonexistent_home_for_test"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["verified"])
+        self.assertTrue(payload["read_only"])
+        self.assertFalse(payload["write_attempted"])
+        self.assertEqual(payload["status"], "blocked_missing_credentials")
 
 
 if __name__ == "__main__":

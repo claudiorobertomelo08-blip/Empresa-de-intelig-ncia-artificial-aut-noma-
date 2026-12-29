@@ -311,6 +311,8 @@ def verify_existing_kernel(
     except Exception as exc:
         return {
             "verified": False,
+            "read_only": True,
+            "write_attempted": False,
             "status": "kernel_identity_unconfirmed",
             "expected_id": expected_id,
             "error_type": type(exc).__name__,
@@ -320,6 +322,8 @@ def verify_existing_kernel(
     if proc.returncode != 0:
         return {
             "verified": False,
+            "read_only": True,
+            "write_attempted": False,
             "status": "kernel_lookup_failed",
             "expected_id": expected_id,
             "returncode": proc.returncode,
@@ -330,6 +334,8 @@ def verify_existing_kernel(
     if not raw_csv:
         return {
             "verified": False,
+            "read_only": True,
+            "write_attempted": False,
             "status": "kernel_identity_unconfirmed",
             "expected_id": expected_id,
             "reason": "Resposta vazia ao consultar notebooks da conta Kaggle.",
@@ -339,6 +345,8 @@ def verify_existing_kernel(
     if not reader.fieldnames or "ref" not in reader.fieldnames:
         return {
             "verified": False,
+            "read_only": True,
+            "write_attempted": False,
             "status": "kernel_identity_unconfirmed",
             "expected_id": expected_id,
             "reason": "Formato inesperado na listagem da CLI (coluna 'ref' ausente).",
@@ -354,6 +362,8 @@ def verify_existing_kernel(
     if len(exact_matches) == 1:
         return {
             "verified": True,
+            "read_only": True,
+            "write_attempted": False,
             "status": "kernel_identity_confirmed",
             "expected_id": expected_id,
             "matched_id": expected_id,
@@ -363,6 +373,8 @@ def verify_existing_kernel(
     if len(exact_matches) > 1:
         return {
             "verified": False,
+            "read_only": True,
+            "write_attempted": False,
             "status": "kernel_identity_unconfirmed",
             "expected_id": expected_id,
             "reason": "Listagem retornou múltiplas entradas idênticas ambíguas.",
@@ -374,6 +386,8 @@ def verify_existing_kernel(
     if same_slug_other_owner:
         return {
             "verified": False,
+            "read_only": True,
+            "write_attempted": False,
             "status": "blocked_owner_mismatch",
             "expected_id": expected_id,
             "reason": "Slug encontrado sob proprietário diferente do esperado; operação interrompida.",
@@ -381,6 +395,8 @@ def verify_existing_kernel(
 
     return {
         "verified": False,
+        "read_only": True,
+        "write_attempted": False,
         "status": "blocked_kernel_not_found",
         "expected_id": expected_id,
         "listed_candidates": len(refs),
@@ -586,7 +602,39 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "verify-kernel":
+        creds_ok, creds_source = has_kaggle_cli_credentials()
+        if not creds_ok:
+            print(
+                json.dumps(
+                    {
+                        "verified": False,
+                        "read_only": True,
+                        "write_attempted": False,
+                        "status": "blocked_missing_credentials",
+                        "credentials_source": creds_source,
+                        "reason": "Nenhuma credencial Kaggle configurada (KAGGLE_USERNAME+KAGGLE_KEY, KAGGLE_API_TOKEN ou kaggle.json).",
+                    },
+                    indent=2,
+                )
+            )
+            return 1
+        if not shutil.which("kaggle"):
+            print(
+                json.dumps(
+                    {
+                        "verified": False,
+                        "read_only": True,
+                        "write_attempted": False,
+                        "status": "blocked_missing_cli",
+                        "credentials_source": creds_source,
+                        "reason": "CLI oficial 'kaggle' não está instalado no ambiente.",
+                    },
+                    indent=2,
+                )
+            )
+            return 1
         res = verify_existing_kernel(expected_owner=args.owner, expected_slug=args.slug)
+        res["credentials_source"] = creds_source
         print(json.dumps(res, indent=2))
         return 0 if res["verified"] else 1
 
