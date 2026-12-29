@@ -41,6 +41,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from kaggle_worker.agent_s3_adapter import (  # noqa: E402
+    AgentS3AdapterError,
     AgentS3InvalidResponseError,
     AgentS3ModelUnavailableError,
     AgentS3Observation,
@@ -102,19 +103,29 @@ def _generate_loopback_cert(target_dir: Path) -> tuple[Path, Path]:
 class _ControlledModelState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.next_reply_text = "DONE"
+        self.main_reply_text = "Task complete.\n```python\nagent.done()\n```"
+        self.grounding_reply_text = "120, 240"
         self.force_status = 200
-        self.requests_seen: list[tuple[str, str]] = []
+        self.requests_seen: list[tuple[str, str, str]] = []
 
-    def configure(self, *, status: int = 200, reply_text: str = "DONE") -> None:
+    def configure(
+        self,
+        *,
+        status: int = 200,
+        reply_text: str = "Task complete.\n```python\nagent.done()\n```",
+        grounding_reply_text: str = "120, 240",
+    ) -> None:
         with self.lock:
             self.force_status = status
-            self.next_reply_text = reply_text
+            self.main_reply_text = reply_text
+            self.grounding_reply_text = grounding_reply_text
 
-    def record(self, method: str, path: str) -> tuple[int, str]:
+    def record(self, method: str, path: str, model: str = "") -> tuple[int, str]:
         with self.lock:
-            self.requests_seen.append((method, path))
-            return self.force_status, self.next_reply_text
+            self.requests_seen.append((method, path, model))
+            if model == "local-controlled-grounding":
+                return self.force_status, self.grounding_reply_text
+            return self.force_status, self.main_reply_text
 
 
 def _start_controlled_https_server(
@@ -171,9 +182,16 @@ def _start_controlled_https_server(
 
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0") or "0")
-            if length > 0:
-                _ = self.rfile.read(min(length, 4_194_304))
-            status, reply_text = state.record("POST", self.path)
+            raw_body = self.rfile.read(min(length, 4_194_304)) if length > 0 else b""
+            req_model = ""
+            if raw_body:
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8", errors="ignore"))
+                    if isinstance(parsed, dict):
+                        req_model = str(parsed.get("model", ""))
+                except json.JSONDecodeError:
+                    req_model = ""
+            status, reply_text = state.record("POST", self.path, req_model)
             if status != 200:
                 self._send_json(status, {"error": {"message": f"controlled_http_{status}"}})
                 return
@@ -183,7 +201,7 @@ def _start_controlled_https_server(
                     "id": "chatcmpl-local-controlled",
                     "object": "chat.completion",
                     "created": 1700000000,
-                    "model": "local-controlled-model",
+                    "model": req_model or "local-controlled-model",
                     "choices": [
                         {
                             "index": 0,
@@ -446,32 +464,100 @@ class TestRealAgentS3ControlledHttps(unittest.TestCase):
                         0, "h4.png", "https://example.com", "Controlled", "", screenshot_bytes=png
                     )
 
-                    # 3) DONE sobre HTTPS local verificado.
-                    state.configure(status=200, reply_text="DONE")
-                    dec_done = adapter.request_next_decision(instruction="Retorne DONE.", observation=obs)
-                    self.assertEqual(dec_done.kind, "done")
-                    self.assertGreaterEqual(len(state.requests_seen), 1)
-
-                    # 4) Ação permitida traduzida via AST segura + allowlist.
-                    state.configure(status=200, reply_text="import pyautogui\npyautogui.click(120, 240)")
-                    adapter.initialize()
-                    dec_click = adapter.request_next_decision(instruction="Clique.", observation=obs)
+                    # 3) Ação segura no formato oficial gui-agents==0.3.2 (main + grounding).
+                    # Protocolo real verificado em simular-ai/Agent-S v0.3.2 (worker.py + formatters.py + grounding.py):
+                    # bloco ```python com chamada única `agent.click(...)`, grounding retornando "x, y".
+                    state.configure(
+                        status=200,
+                        reply_text='Clicking the primary safe button.\n```python\nagent.click("the primary safe button on screen", 1, "left")\n```',
+                        grounding_reply_text="120, 240",
+                    )
+                    dec_click = adapter.request_next_decision(
+                        instruction="Clique no botão seguro.", observation=obs
+                    )
                     self.assertEqual(dec_click.kind, "action")
-                    self.assertEqual(executor.validate(dec_click.action_payload or {}).action, "click")
+                    self.assertEqual(dec_click.source_format, "pyautogui_ast")
+                    self.assertEqual(
+                        dec_click.action_payload,
+                        {"action": "click", "params": {"x": 120, "y": 240}},
+                    )
+                    cmd = executor.validate(dec_click.action_payload or {})
+                    self.assertEqual(cmd.action, "click")
+                    seen_models = {m for _meth, _p, m in state.requests_seen if _meth == "POST"}
+                    self.assertIn("local-controlled-model", seen_models)
+                    self.assertIn("local-controlled-grounding", seen_models)
 
-                    # 5) Payload malicioso rejeitado e NUNCA executado.
-                    state.configure(status=200, reply_text=f"import os\nos.system('touch {sentinel}')")
+                    # 4) Conclusão válida no protocolo real (`agent.done()` -> "DONE").
+                    state.configure(
+                        status=200,
+                        reply_text="Task completed.\n```python\nagent.done()\n```",
+                    )
+                    adapter.initialize()
+                    dec_done = adapter.request_next_decision(
+                        instruction="Conclua a tarefa.", observation=obs
+                    )
+                    self.assertEqual(dec_done.kind, "done")
+                    self.assertEqual(dec_done.source_format, "sentinel")
+
+                    # 5) Clique proibido (button='right') gerado pelo SDK real é rejeitado pelo adaptador.
+                    state.configure(
+                        status=200,
+                        reply_text='Opening menu.\n```python\nagent.click("context menu target", 1, "right")\n```',
+                        grounding_reply_text="120, 240",
+                    )
                     adapter.initialize()
                     with self.assertRaises(AgentS3InvalidResponseError):
-                        adapter.request_next_decision(instruction="Teste bloqueio.", observation=obs)
-                    self.assertFalse(sentinel.exists(), "Código arbitrário foi executado!")
+                        adapter.request_next_decision(
+                            instruction="Teste botão proibido.", observation=obs
+                        )
 
-                    # 6) Erro HTTP 500 controlado tratado de forma limpa.
-                    state.configure(status=500, reply_text="")
+                    # 6) Payload malicioso de import/execução no bloco de código:
+                    # rejeitado pelo SINGLE_ACTION_FORMATTER / SyntaxError no eval upstream;
+                    # sentinela estritamente ausente (zero execução arbitrária).
+                    state.configure(
+                        status=200,
+                        reply_text=f"```python\nimport os\nos.system('touch {sentinel}')\n```",
+                    )
                     adapter.initialize()
-                    with self.assertRaises(Exception):
-                        adapter.request_next_decision(instruction="Teste erro 500.", observation=obs)
+                    dec_blocked = adapter.request_next_decision(
+                        instruction="Teste bloqueio de código.", observation=obs
+                    )
+                    self.assertFalse(sentinel.exists(), "Código arbitrário foi executado!")
+                    # Upstream worker.py retorna wait(1.333) ao rejeitar plan_code inválido.
+                    self.assertEqual(dec_blocked.kind, "action")
+                    self.assertEqual((dec_blocked.action_payload or {}).get("action"), "wait")
+
+                    # 7) Erro HTTP 500, 401, redirecionamento 302 e certificado não confiável (rápido, sem hang de backoff).
+                    trusted_ctx = ssl.create_default_context(cafile=str(cert_path))
+                    trusted_ctx.check_hostname = True
+                    trusted_ctx.verify_mode = ssl.CERT_REQUIRED
+                    res_500 = probe_model_endpoint(
+                        ModelEndpointSpec("main_model", "local-m", f"{base_url}/server-error", "KW_LOCAL", True),
+                        allow_network=True,
+                        ssl_context=trusted_ctx,
+                    )
+                    self.assertFalse(res_500.reachable)
+                    self.assertEqual(res_500.status_code, 500)
+                    res_401 = probe_model_endpoint(
+                        ModelEndpointSpec("main_model", "local-m", f"{base_url}/unauthorized", "KW_LOCAL", True),
+                        allow_network=True,
+                        ssl_context=trusted_ctx,
+                    )
+                    self.assertTrue(res_401.reachable)
+                    self.assertEqual(res_401.status_code, 401)
+                    res_untrusted = probe_model_endpoint(
+                        ModelEndpointSpec("main_model", "local-m", f"{base_url}/v1/models", "KW_LOCAL", True),
+                        allow_network=True,
+                    )
+                    self.assertFalse(res_untrusted.reachable)
+
+                    # 8) Encerramento limpo e bloqueio de reuso após close(), sem vazamento de chave dummy.
                     adapter.close()
+                    self.assertTrue(adapter.closed)
+                    with self.assertRaises(AgentS3AdapterError) as close_ctx:
+                        adapter.request_next_decision(instruction="Após close.", observation=obs)
+                    self.assertNotIn("local-test-only-dummy-key", str(close_ctx.exception))
+                    self.assertNotIn("local-test-only-dummy-key", json.dumps(state.requests_seen))
             finally:
                 server.shutdown()
                 server.server_close()
