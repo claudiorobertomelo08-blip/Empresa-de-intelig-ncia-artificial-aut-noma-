@@ -183,6 +183,19 @@ class TestHomologationSuite(unittest.TestCase):
         self.assertNotIn("KAGGLE_API_TOKEN", wf)
         self.assertNotIn("KAGGLE_KEY", wf)
 
+    def test_promote_lock_workflow_invariants_are_manual_and_pr_only(self) -> None:
+        wf_path = REPO_ROOT / ".github" / "workflows" / "promote_requirements_lock.yml"
+        wf = wf_path.read_text(encoding="utf-8")
+        self.assertIn("workflow_dispatch:", wf)
+        self.assertNotIn("\n  push:", wf)
+        self.assertIn("verify_lock.sh", wf)
+        self.assertIn("gh pr create", wf)
+        self.assertIn("kaggle_worker/requirements.lock", wf)
+        self.assertNotIn("kaggle kernels push", wf)
+        self.assertNotIn("enable_internet: true", wf)
+        self.assertNotIn("KAGGLE_API_TOKEN", wf)
+        self.assertNotIn("KAGGLE_KEY", wf)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -253,8 +253,14 @@ class TestControlledHttpsAndCodeSafety(unittest.TestCase):
         self.assertTrue(res_ok.reachable)
         self.assertEqual(res_ok.status_code, 200)
 
-        # Sem a CA efêmera, a validação TLS padrão deve rejeitar o certificado (zero bypass).
-        res_untrusted = probe_model_endpoint(ok_spec, allow_network=True)
+        # Sem a CA efêmera (e sem variáveis de ambiente CA herdadas), a validação TLS padrão deve rejeitar o certificado.
+        clean_tls_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_DIR")
+        }
+        with mock.patch.dict(os.environ, clean_tls_env, clear=True):
+            res_untrusted = probe_model_endpoint(ok_spec, allow_network=True)
         self.assertFalse(res_untrusted.reachable)
 
         redir_spec = ModelEndpointSpec("main_model", "local-m", f"{self.base_url}/redirect", "KW_LOCAL", True)
@@ -527,37 +533,66 @@ class TestRealAgentS3ControlledHttps(unittest.TestCase):
                     self.assertEqual(dec_blocked.kind, "action")
                     self.assertEqual((dec_blocked.action_payload or {}).get("action"), "wait")
 
-                    # 7) Erro HTTP 500, 401, redirecionamento 302 e certificado não confiável (rápido, sem hang de backoff).
-                    trusted_ctx = ssl.create_default_context(cafile=str(cert_path))
-                    trusted_ctx.check_hostname = True
-                    trusted_ctx.verify_mode = ssl.CERT_REQUIRED
-                    res_500 = probe_model_endpoint(
-                        ModelEndpointSpec("main_model", "local-m", f"{base_url}/server-error", "KW_LOCAL", True),
-                        allow_network=True,
-                        ssl_context=trusted_ctx,
-                    )
-                    self.assertFalse(res_500.reachable)
-                    self.assertEqual(res_500.status_code, 500)
-                    res_401 = probe_model_endpoint(
-                        ModelEndpointSpec("main_model", "local-m", f"{base_url}/unauthorized", "KW_LOCAL", True),
-                        allow_network=True,
-                        ssl_context=trusted_ctx,
-                    )
-                    self.assertTrue(res_401.reachable)
-                    self.assertEqual(res_401.status_code, 401)
-                    res_untrusted = probe_model_endpoint(
-                        ModelEndpointSpec("main_model", "local-m", f"{base_url}/v1/models", "KW_LOCAL", True),
-                        allow_network=True,
-                    )
-                    self.assertFalse(res_untrusted.reachable)
-
-                    # 8) Encerramento limpo e bloqueio de reuso após close(), sem vazamento de chave dummy.
+                    # 7) Encerramento limpo dentro do escopo do SDK antes de restaurar o ambiente TLS.
                     adapter.close()
                     self.assertTrue(adapter.closed)
                     with self.assertRaises(AgentS3AdapterError) as close_ctx:
                         adapter.request_next_decision(instruction="Após close.", observation=obs)
                     self.assertNotIn("local-test-only-dummy-key", str(close_ctx.exception))
                     self.assertNotIn("local-test-only-dummy-key", json.dumps(state.requests_seen))
+
+                # 8) FORA do patch.dict(SSL_CERT_FILE/REQUESTS_CA_BUNDLE):
+                # valida certificado confiável, não confiável (cadeia padrão limpa), redirecionamento 302 e HTTP 401/500.
+                trusted_ctx = ssl.create_default_context(cafile=str(cert_path))
+                trusted_ctx.check_hostname = True
+                trusted_ctx.verify_mode = ssl.CERT_REQUIRED
+
+                res_trusted = probe_model_endpoint(
+                    ModelEndpointSpec("main_model", "local-m", f"{base_url}/v1/models", "KW_LOCAL", True),
+                    allow_network=True,
+                    ssl_context=trusted_ctx,
+                )
+                self.assertTrue(res_trusted.reachable)
+                self.assertEqual(res_trusted.status_code, 200)
+
+                res_redir = probe_model_endpoint(
+                    ModelEndpointSpec("main_model", "local-m", f"{base_url}/redirect", "KW_LOCAL", True),
+                    allow_network=True,
+                    ssl_context=trusted_ctx,
+                )
+                self.assertFalse(res_redir.reachable)
+                self.assertEqual(res_redir.status_code, 302)
+
+                res_500 = probe_model_endpoint(
+                    ModelEndpointSpec("main_model", "local-m", f"{base_url}/server-error", "KW_LOCAL", True),
+                    allow_network=True,
+                    ssl_context=trusted_ctx,
+                )
+                self.assertFalse(res_500.reachable)
+                self.assertEqual(res_500.status_code, 500)
+
+                res_401 = probe_model_endpoint(
+                    ModelEndpointSpec("main_model", "local-m", f"{base_url}/unauthorized", "KW_LOCAL", True),
+                    allow_network=True,
+                    ssl_context=trusted_ctx,
+                )
+                self.assertTrue(res_401.reachable)
+                self.assertEqual(res_401.status_code, 401)
+
+                # Isolamento explícito: remove qualquer CA temporária do ambiente para provar rejeição real via cadeia padrão.
+                clean_tls_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k not in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_DIR")
+                }
+                with mock.patch.dict(os.environ, clean_tls_env, clear=True):
+                    self.assertNotIn("SSL_CERT_FILE", os.environ)
+                    self.assertNotIn("REQUESTS_CA_BUNDLE", os.environ)
+                    res_untrusted = probe_model_endpoint(
+                        ModelEndpointSpec("main_model", "local-m", f"{base_url}/v1/models", "KW_LOCAL", True),
+                        allow_network=True,
+                    )
+                self.assertFalse(res_untrusted.reachable)
             finally:
                 server.shutdown()
                 server.server_close()

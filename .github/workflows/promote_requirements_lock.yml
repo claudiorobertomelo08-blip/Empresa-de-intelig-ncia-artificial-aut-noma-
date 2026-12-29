@@ -1,0 +1,107 @@
+name: Promote Verified requirements.lock (Manual PR Only)
+
+# Copia byte-a-byte o `requirements.lock` oficial gerado e validado pelo workflow
+# `Homologate Kaggle Worker Runtime (H2 Lock, H3 GUI, H4 Controlled S3)` e abre
+# uma Pull Request revisável para incluí-lo em `kaggle_worker/requirements.lock`.
+#
+# Garantias obrigatórias:
+# - Disparo exclusivamente manual (`workflow_dispatch`); zero loops automáticos.
+# - Nunca faz push direto em `main`; sempre abre uma Pull Request para revisão.
+# - Não inventa, não regenera e não altera nenhum hash SHA-256.
+# - Não usa Secrets externos (usa apenas o GITHUB_TOKEN temporário da própria execução).
+# - Não executa notebook no Kaggle e não habilita Internet no Kaggle.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Run ID aprovado de Homologate Kaggle Worker Runtime (vazio = último Run com success)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: promote-requirements-lock
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Open PR with exact verified requirements.lock
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout official main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Resolve approved runtime run and download exact requirements.lock artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ inputs.source_run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          RUN_ID="${INPUT_RUN_ID//[[:space:]]/}"
+          if [[ -z "${RUN_ID}" ]]; then
+            RUN_ID="$(gh api "repos/${REPO}/actions/workflows/homologate_kaggle_worker_runtime.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id // empty')"
+          fi
+          if [[ ! "${RUN_ID}" =~ ^[0-9]+$ ]]; then
+            echo "[erro] Nenhum Run oficial com status=success encontrado (ou source_run_id inválido)." >&2
+            exit 1
+          fi
+          echo "source_run_id=${RUN_ID}" >> "${GITHUB_OUTPUT}"
+          ARTIFACT_NAME="kaggle-worker-runtime-h2-h3-h4-${RUN_ID}"
+          mkdir -p /tmp/lock_art
+          gh run download "${RUN_ID}" --repo "${REPO}" --name "${ARTIFACT_NAME}" --dir /tmp/lock_art
+          if [[ ! -f /tmp/lock_art/requirements.lock ]]; then
+            echo "[erro] requirements.lock ausente no artefato ${ARTIFACT_NAME}." >&2
+            exit 1
+          fi
+          cp /tmp/lock_art/requirements.lock kaggle_worker/requirements.lock
+          bash kaggle_worker/scripts/verify_lock.sh
+          {
+            echo "source_run_id=${RUN_ID}"
+            echo "artifact_name=${ARTIFACT_NAME}"
+            echo "lock_sha256=$(sha256sum kaggle_worker/requirements.lock | awk '{print $1}')"
+            echo "lock_bytes=$(stat -c '%s' kaggle_worker/requirements.lock)"
+          } | tee /tmp/lock_meta.txt
+        id: fetch
+
+      - name: Create reviewable Pull Request with exact requirements.lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.fetch.outputs.source_run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- kaggle_worker/requirements.lock && git ls-files --error-unmatch kaggle_worker/requirements.lock >/dev/null 2>&1; then
+            echo "[ok] kaggle_worker/requirements.lock já está atualizado e idêntico ao artefato."
+            exit 0
+          fi
+          BRANCH="chore/promote-requirements-lock-${RUN_ID}"
+          LOCK_SHA256="$(sha256sum kaggle_worker/requirements.lock | awk '{print $1}')"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "${BRANCH}"
+          git add kaggle_worker/requirements.lock
+          git commit -m "chore(kaggle-worker): promote verified requirements.lock from Run ${RUN_ID}"
+          git push --force-with-lease origin "${BRANCH}"
+          PR_BODY="$(printf 'Promoção exata (byte-a-byte, sem regenerar nem alterar hashes) de `kaggle_worker/requirements.lock` a partir do Run oficial `%s`.\n\n- **Run oficial:** https://github.com/%s/actions/runs/%s\n- **SHA-256:** `%s`\n- **Validação:** `bash kaggle_worker/scripts/verify_lock.sh` aprovado.\n' "${RUN_ID}" "${REPO}" "${RUN_ID}" "${LOCK_SHA256}")"
+          if gh pr list --repo "${REPO}" --head "${BRANCH}" --state open --json number --jq '.[0].number' | grep -qE '^[0-9]+$'; then
+            echo "[ok] Pull Request já aberta para ${BRANCH}."
+          else
+            gh pr create --repo "${REPO}" --base main --head "${BRANCH}" \
+              --title "chore(kaggle-worker): include verified requirements.lock (Run ${RUN_ID})" \
+              --body "${PR_BODY}"
+          fi
