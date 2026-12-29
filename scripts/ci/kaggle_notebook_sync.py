@@ -4,22 +4,27 @@
 Regras de segurança:
 - Modo padrão é somente leitura/preparação local (`prepare` em dry-run).
 - Nunca executa o notebook no Kaggle: qualquer push usa obrigatoriamente `--no-run`.
+- Nunca cria um notebook novo como fallback: antes de qualquer push, consulta a conta
+  autenticada (`kaggle kernels list --mine --search <slug> --page-size 50 --csv`) e exige
+  correspondência EXATA de `owner/slug` (proprietário e identificador).
+- Protege `enable_internet`: mantém `false` por padrão e exige autorização independente
+  (`authorize_internet=True` / `--authorize-internet`) tanto na geração do bundle quanto no push.
+- Fixa a versão verificada da CLI oficial (`kaggle==2.2.6`, com hash SHA-256 da wheel).
 - Recusa enviar qualquer alteração à conta Kaggle sem:
   (1) `--execute-push`,
   (2) `--authorize-kaggle-write`,
-  (3) owner/slug válidos e
+  (3) owner/slug válidos e confirmados na conta Kaggle, e
   (4) credenciais válidas no ambiente (`KAGGLE_USERNAME` + `KAGGLE_KEY` ou `KAGGLE_API_TOKEN`).
 - Nunca exibe, copia, registra em log ou grava valores de tokens/senhas/Secrets.
-- Verifica padrões seguros do notebook (`RUN_GATEWAY_PROBE=False`, `RUN_LIVE_WORKER=False`,
-  `RUN_PYTHON_INSTALL=False`, `RUN_SYSTEM_INSTALL=False`, `ALLOW_LIVE_EXECUTION=False`),
-  commit SHA fixo de 40 caracteres hex e ausência de flags que desabilitam TLS.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -34,6 +39,11 @@ DEFAULT_NOTEBOOK = REPO_ROOT / "kaggle_worker" / "notebooks" / "kaggle_worker_li
 DEFAULT_SLUG = "notebook47bff6217d"
 DEFAULT_TITLE = "EDA Kaggle Worker Live Demo"
 DEFAULT_PINNED_SHA = "cfa75ee87f51c372f178d43b9b1b5d5933a3b9dc"
+
+# Versão estável oficial verificada em PyPI e GitHub Releases (Kaggle/kaggle-cli v2.2.6).
+PINNED_KAGGLE_CLI_VERSION = "2.2.6"
+PINNED_KAGGLE_CLI_WHEEL_SHA256 = "71dd551e44b85a7fb0e763dc094d262bdc1fcfb9a9df40c667f38e789eab2cbc"
+PINNED_KAGGLE_CLI_SDIST_SHA256 = "b791a0b238e7fb542695ac303d84f7a72919bb8a5d5c95c0232e4bbefa73649d"
 
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _KAGGLE_OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
@@ -75,6 +85,14 @@ def validate_kaggle_id(owner: str, slug: str) -> str:
             "Slug Kaggle inválido. Use apenas letras minúsculas, dígitos e hífens (ex.: notebook47bff6217d)."
         )
     return f"{owner}/{slug}"
+
+
+def parse_kaggle_id(kernel_id: str) -> tuple[str, str]:
+    if not isinstance(kernel_id, str) or kernel_id.count("/") != 1:
+        raise ValueError("Identificador Kaggle inválido (esperado 'owner/slug').")
+    owner, slug = kernel_id.split("/", 1)
+    validate_kaggle_id(owner, slug)
+    return owner, slug
 
 
 def _extract_top_level_assignments(tree: ast.Module) -> dict[str, Any]:
@@ -152,10 +170,16 @@ def build_kernel_metadata(
     is_private: bool = True,
     enable_gpu: bool = False,
     enable_internet: bool = False,
+    authorize_internet: bool = False,
 ) -> dict[str, Any]:
     kernel_id = validate_kaggle_id(owner, slug)
     if Path(code_file).name != code_file or not code_file.endswith(".ipynb"):
         raise ValueError("code_file deve ser apenas o nome do arquivo .ipynb.")
+    if enable_internet and not authorize_internet:
+        raise ValueError(
+            "Habilitação de Internet bloqueada: enable_internet=true exige autorização independente "
+            "(authorize_internet=True / --authorize-internet)."
+        )
     return {
         "id": kernel_id,
         "title": title.strip()[:50] or DEFAULT_TITLE,
@@ -183,6 +207,7 @@ def prepare_bundle(
     is_private: bool = True,
     enable_gpu: bool = False,
     enable_internet: bool = False,
+    authorize_internet: bool = False,
     expected_sha: str | None = None,
 ) -> dict[str, Any]:
     validation = validate_notebook(notebook_path, expected_sha=expected_sha)
@@ -197,6 +222,7 @@ def prepare_bundle(
         is_private=is_private,
         enable_gpu=enable_gpu,
         enable_internet=enable_internet,
+        authorize_internet=authorize_internet,
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -206,14 +232,18 @@ def prepare_bundle(
         shutil.copyfile(notebook_path, dst_nb)
     dst_meta.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
-    manifest = {
+    return {
         "mode": "dry_run_prepared",
         "executed_on_kaggle": False,
         "auto_run_enabled": False,
+        "allow_create_new_notebook": False,
         "kernel_id": metadata["id"],
         "enable_internet": metadata["enable_internet"],
+        "internet_authorization_required": True,
+        "internet_authorized": bool(authorize_internet),
         "is_private": metadata["is_private"],
         "pinned_commit_sha": validation["pinned_commit_sha"],
+        "pinned_kaggle_cli_version": PINNED_KAGGLE_CLI_VERSION,
         "bundle_dir": str(out_dir),
         "files": {
             notebook_path.name: sha256_file(dst_nb),
@@ -221,7 +251,6 @@ def prepare_bundle(
         },
         "command_preview": ["kaggle", "kernels", "push", "-p", str(out_dir), "--no-run"],
     }
-    return manifest
 
 
 def has_kaggle_cli_credentials(env: dict[str, str] | None = None) -> tuple[bool, str]:
@@ -245,11 +274,128 @@ def has_kaggle_cli_credentials(env: dict[str, str] | None = None) -> tuple[bool,
     return False, "missing"
 
 
+def verify_existing_kernel(
+    *,
+    expected_owner: str,
+    expected_slug: str,
+    env: dict[str, str] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Confirma via CLI oficial (--mine) se owner/slug já existe na conta autenticada.
+
+    Bloqueia fail-closed em qualquer divergência, ausência, falha de rede ou saída ambígua.
+    Nunca revela stdout/stderr bruto que possa conter dados sensíveis.
+    """
+    expected_id = validate_kaggle_id(expected_owner, expected_slug)
+    cmd = [
+        "kaggle",
+        "kernels",
+        "list",
+        "--mine",
+        "--search",
+        expected_slug,
+        "--page-size",
+        "50",
+        "--csv",
+    ]
+    exec_fn = runner or subprocess.run
+    try:
+        proc = exec_fn(
+            cmd,
+            env=dict(os.environ if env is None else env),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except Exception as exc:
+        return {
+            "verified": False,
+            "status": "kernel_identity_unconfirmed",
+            "expected_id": expected_id,
+            "error_type": type(exc).__name__,
+            "reason": "Falha ao consultar a conta Kaggle para confirmar existência do notebook.",
+        }
+
+    if proc.returncode != 0:
+        return {
+            "verified": False,
+            "status": "kernel_lookup_failed",
+            "expected_id": expected_id,
+            "returncode": proc.returncode,
+            "reason": "CLI oficial retornou erro ao listar notebooks da conta autenticada.",
+        }
+
+    raw_csv = (proc.stdout or "").strip()
+    if not raw_csv:
+        return {
+            "verified": False,
+            "status": "kernel_identity_unconfirmed",
+            "expected_id": expected_id,
+            "reason": "Resposta vazia ao consultar notebooks da conta Kaggle.",
+        }
+
+    reader = csv.DictReader(io.StringIO(raw_csv))
+    if not reader.fieldnames or "ref" not in reader.fieldnames:
+        return {
+            "verified": False,
+            "status": "kernel_identity_unconfirmed",
+            "expected_id": expected_id,
+            "reason": "Formato inesperado na listagem da CLI (coluna 'ref' ausente).",
+        }
+
+    refs: list[str] = []
+    for row in reader:
+        ref = (row.get("ref") or "").strip()
+        if ref:
+            refs.append(ref)
+
+    exact_matches = [r for r in refs if r == expected_id]
+    if len(exact_matches) == 1:
+        return {
+            "verified": True,
+            "status": "kernel_identity_confirmed",
+            "expected_id": expected_id,
+            "matched_id": expected_id,
+            "listed_candidates": len(refs),
+        }
+
+    if len(exact_matches) > 1:
+        return {
+            "verified": False,
+            "status": "kernel_identity_unconfirmed",
+            "expected_id": expected_id,
+            "reason": "Listagem retornou múltiplas entradas idênticas ambíguas.",
+        }
+
+    same_slug_other_owner = [
+        r for r in refs if "/" in r and r.split("/", 1)[1] == expected_slug and r.split("/", 1)[0] != expected_owner
+    ]
+    if same_slug_other_owner:
+        return {
+            "verified": False,
+            "status": "blocked_owner_mismatch",
+            "expected_id": expected_id,
+            "reason": "Slug encontrado sob proprietário diferente do esperado; operação interrompida.",
+        }
+
+    return {
+        "verified": False,
+        "status": "blocked_kernel_not_found",
+        "expected_id": expected_id,
+        "listed_candidates": len(refs),
+        "reason": "Notebook existente não encontrado na conta autenticada; criação automática proibida.",
+    }
+
+
 def push_bundle(
     *,
     bundle_dir: Path,
     execute_push: bool,
     authorize_kaggle_write: bool,
+    expected_owner: str | None = None,
+    expected_slug: str = DEFAULT_SLUG,
+    authorize_internet: bool = False,
     env: dict[str, str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     which_fn: Callable[[str], str | None] = shutil.which,
@@ -257,24 +403,64 @@ def push_bundle(
     if not (execute_push and authorize_kaggle_write):
         return {
             "pushed": False,
+            "push_attempted": False,
             "status": "blocked_authorization_required",
             "reason": "Envio à conta Kaggle requer --execute-push e --authorize-kaggle-write explícitos.",
             "auto_run_enabled": False,
+            "allow_create_new_notebook": False,
         }
 
     meta_path = bundle_dir / "kernel-metadata.json"
     if not meta_path.is_file():
         return {
             "pushed": False,
+            "push_attempted": False,
             "status": "missing_metadata",
             "reason": f"kernel-metadata.json ausente em {bundle_dir}.",
         }
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    try:
+        meta_owner, meta_slug = parse_kaggle_id(str(meta.get("id", "")))
+    except ValueError as exc:
+        return {
+            "pushed": False,
+            "push_attempted": False,
+            "status": "invalid_kernel_id",
+            "reason": str(exc),
+        }
+
+    if expected_slug and meta_slug != expected_slug:
+        return {
+            "pushed": False,
+            "push_attempted": False,
+            "status": "blocked_slug_mismatch",
+            "reason": "Slug em kernel-metadata.json difere do slug esperado; operação interrompida.",
+        }
+
+    if expected_owner is not None and meta_owner != expected_owner:
+        return {
+            "pushed": False,
+            "push_attempted": False,
+            "status": "blocked_owner_mismatch",
+            "reason": "Proprietário em kernel-metadata.json difere do proprietário esperado.",
+        }
+
+    if meta.get("enable_internet") is True and not authorize_internet:
+        return {
+            "pushed": False,
+            "push_attempted": False,
+            "status": "blocked_internet_not_authorized",
+            "reason": "enable_internet=true exige autorização independente (--authorize-internet).",
+            "auto_run_enabled": False,
+        }
+
     nb_path = bundle_dir / str(meta.get("code_file", ""))
     validation = validate_notebook(nb_path)
     if not validation["valid"]:
         return {
             "pushed": False,
+            "push_attempted": False,
             "status": "validation_failed",
             "errors": validation["errors"],
         }
@@ -283,6 +469,7 @@ def push_bundle(
     if not creds_ok:
         return {
             "pushed": False,
+            "push_attempted": False,
             "status": "blocked_missing_credentials",
             "reason": "Nenhuma credencial Kaggle configurada (KAGGLE_USERNAME+KAGGLE_KEY, KAGGLE_API_TOKEN ou kaggle.json).",
             "credentials_source": creds_source,
@@ -291,12 +478,31 @@ def push_bundle(
     if not which_fn("kaggle"):
         return {
             "pushed": False,
+            "push_attempted": False,
             "status": "blocked_missing_cli",
             "reason": "CLI oficial 'kaggle' não está instalado no ambiente.",
             "credentials_source": creds_source,
         }
 
-    # Sempre usa --no-run: atualiza o notebook salvo sem disparar execução remota.
+    # Trava obrigatória anti-criação: confirma existência e propriedade ANTES de qualquer push.
+    identity = verify_existing_kernel(
+        expected_owner=meta_owner,
+        expected_slug=meta_slug,
+        env=env,
+        runner=runner,
+    )
+    if not identity.get("verified"):
+        return {
+            "pushed": False,
+            "push_attempted": False,
+            "status": identity["status"],
+            "reason": identity.get("reason"),
+            "identity_check": identity,
+            "credentials_source": creds_source,
+            "allow_create_new_notebook": False,
+        }
+
+    # Sempre usa --no-run: atualiza o notebook existente sem disparar execução remota.
     cmd = ["kaggle", "kernels", "push", "-p", str(bundle_dir), "--no-run"]
     exec_fn = runner or subprocess.run
     proc = exec_fn(
@@ -309,10 +515,13 @@ def push_bundle(
     )
     return {
         "pushed": proc.returncode == 0,
+        "push_attempted": True,
         "status": "pushed_no_run_ok" if proc.returncode == 0 else "push_failed",
         "returncode": proc.returncode,
         "auto_run_enabled": False,
+        "allow_create_new_notebook": False,
         "credentials_source": creds_source,
+        "identity_check": identity,
         "command": cmd,
     }
 
@@ -332,12 +541,25 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--slug", default=DEFAULT_SLUG)
     p_prep.add_argument("--title", default=DEFAULT_TITLE)
     p_prep.add_argument("--enable-internet", action="store_true", default=False)
+    p_prep.add_argument(
+        "--authorize-internet",
+        action="store_true",
+        default=False,
+        help="Autorização independente obrigatória se --enable-internet for solicitado.",
+    )
     p_prep.add_argument("--expected-sha", default=DEFAULT_PINNED_SHA)
+
+    p_verify = sub.add_parser("verify-kernel", help="Consulta somente leitura confirmando existência de owner/slug.")
+    p_verify.add_argument("--owner", required=True)
+    p_verify.add_argument("--slug", default=DEFAULT_SLUG)
 
     p_push = sub.add_parser("push", help="Envia bundle já validado com --no-run (exige autorização explícita).")
     p_push.add_argument("--bundle-dir", type=Path, required=True)
+    p_push.add_argument("--expected-owner", default=None)
+    p_push.add_argument("--expected-slug", default=DEFAULT_SLUG)
     p_push.add_argument("--execute-push", action="store_true", default=False)
     p_push.add_argument("--authorize-kaggle-write", action="store_true", default=False)
+    p_push.add_argument("--authorize-internet", action="store_true", default=False)
 
     return parser
 
@@ -357,16 +579,25 @@ def main(argv: list[str] | None = None) -> int:
             slug=args.slug,
             title=args.title,
             enable_internet=args.enable_internet,
+            authorize_internet=args.authorize_internet,
             expected_sha=args.expected_sha or None,
         )
         print(json.dumps(manifest, indent=2))
         return 0
+
+    if args.command == "verify-kernel":
+        res = verify_existing_kernel(expected_owner=args.owner, expected_slug=args.slug)
+        print(json.dumps(res, indent=2))
+        return 0 if res["verified"] else 1
 
     if args.command == "push":
         res = push_bundle(
             bundle_dir=args.bundle_dir,
             execute_push=args.execute_push,
             authorize_kaggle_write=args.authorize_kaggle_write,
+            expected_owner=args.expected_owner,
+            expected_slug=args.expected_slug,
+            authorize_internet=args.authorize_internet,
         )
         print(json.dumps(res, indent=2))
         return 0 if res["pushed"] else 1

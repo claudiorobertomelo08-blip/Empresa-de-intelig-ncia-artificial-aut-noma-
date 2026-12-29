@@ -1,4 +1,4 @@
-"""Testes unitários para validação, bundle e sincronização segura do notebook Kaggle."""
+"""Testes unitários e simulados para validação e sincronização segura do notebook Kaggle."""
 
 from __future__ import annotations
 
@@ -62,6 +62,117 @@ class TestKaggleNotebookSync(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sync.validate_kaggle_id(bad_owner, bad_slug)
 
+    def test_internet_requires_independent_authorization(self) -> None:
+        with self.assertRaises(ValueError):
+            sync.build_kernel_metadata(
+                owner="example-owner",
+                slug="notebook47bff6217d",
+                enable_internet=True,
+                authorize_internet=False,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="eda_net_guard_") as tmp:
+            bundle = Path(tmp) / "bundle"
+            with self.assertRaises(ValueError):
+                sync.prepare_bundle(
+                    notebook_path=sync.DEFAULT_NOTEBOOK,
+                    out_dir=bundle,
+                    owner="example-owner",
+                    slug="notebook47bff6217d",
+                    enable_internet=True,
+                    authorize_internet=False,
+                )
+
+            # Even if metadata file is altered manually, push_bundle must block without --authorize-internet.
+            sync.prepare_bundle(
+                notebook_path=sync.DEFAULT_NOTEBOOK,
+                out_dir=bundle,
+                owner="example-owner",
+                slug="notebook47bff6217d",
+                enable_internet=False,
+            )
+            meta_path = bundle / "kernel-metadata.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["enable_internet"] = True
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+            calls: list[list[str]] = []
+
+            def fake_runner(cmd: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            blocked = sync.push_bundle(
+                bundle_dir=bundle,
+                execute_push=True,
+                authorize_kaggle_write=True,
+                expected_owner="example-owner",
+                expected_slug="notebook47bff6217d",
+                authorize_internet=False,
+                env={"KAGGLE_API_TOKEN": "KGAT_dummy_local_unit_test_only"},
+                runner=fake_runner,
+                which_fn=lambda _: "/usr/bin/kaggle",
+            )
+            self.assertFalse(blocked["pushed"])
+            self.assertFalse(blocked["push_attempted"])
+            self.assertEqual(blocked["status"], "blocked_internet_not_authorized")
+            self.assertEqual(calls, [])
+
+    def test_verify_existing_kernel_all_failure_and_success_scenarios(self) -> None:
+        csv_match = "ref,title,author\nexample-owner/notebook47bff6217d,EDA,example-owner\n"
+        ok = sync.verify_existing_kernel(
+            expected_owner="example-owner",
+            expected_slug="notebook47bff6217d",
+            runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=csv_match, stderr=""),
+        )
+        self.assertTrue(ok["verified"])
+        self.assertEqual(ok["status"], "kernel_identity_confirmed")
+        self.assertEqual(ok["matched_id"], "example-owner/notebook47bff6217d")
+
+        csv_other_owner = "ref,title,author\nother-user/notebook47bff6217d,EDA,other-user\n"
+        wrong_owner = sync.verify_existing_kernel(
+            expected_owner="example-owner",
+            expected_slug="notebook47bff6217d",
+            runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=csv_other_owner, stderr=""),
+        )
+        self.assertFalse(wrong_owner["verified"])
+        self.assertEqual(wrong_owner["status"], "blocked_owner_mismatch")
+
+        csv_other_slug = "ref,title,author\nexample-owner/other-notebook,Other,example-owner\n"
+        missing = sync.verify_existing_kernel(
+            expected_owner="example-owner",
+            expected_slug="notebook47bff6217d",
+            runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=csv_other_slug, stderr=""),
+        )
+        self.assertFalse(missing["verified"])
+        self.assertEqual(missing["status"], "blocked_kernel_not_found")
+
+        csv_header_only = "ref,title,author\n"
+        empty_list = sync.verify_existing_kernel(
+            expected_owner="example-owner",
+            expected_slug="notebook47bff6217d",
+            runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=csv_header_only, stderr=""),
+        )
+        self.assertFalse(empty_list["verified"])
+        self.assertEqual(empty_list["status"], "blocked_kernel_not_found")
+
+        lookup_err = sync.verify_existing_kernel(
+            expected_owner="example-owner",
+            expected_slug="notebook47bff6217d",
+            runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="KGAT_secret"),
+        )
+        self.assertFalse(lookup_err["verified"])
+        self.assertEqual(lookup_err["status"], "kernel_lookup_failed")
+        self.assertNotIn("KGAT_secret", json.dumps(lookup_err))
+
+        bad_csv = sync.verify_existing_kernel(
+            expected_owner="example-owner",
+            expected_slug="notebook47bff6217d",
+            runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="unexpected,output\n1,2\n", stderr=""),
+        )
+        self.assertFalse(bad_csv["verified"])
+        self.assertEqual(bad_csv["status"], "kernel_identity_unconfirmed")
+
     def test_prepare_bundle_creates_metadata_and_sha256_manifest_dry_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="eda_bundle_") as tmp:
             out_dir = Path(tmp) / "bundle"
@@ -75,16 +186,16 @@ class TestKaggleNotebookSync(unittest.TestCase):
             self.assertEqual(manifest["mode"], "dry_run_prepared")
             self.assertFalse(manifest["executed_on_kaggle"])
             self.assertFalse(manifest["auto_run_enabled"])
+            self.assertFalse(manifest["allow_create_new_notebook"])
+            self.assertEqual(manifest["pinned_kaggle_cli_version"], sync.PINNED_KAGGLE_CLI_VERSION)
             self.assertEqual(manifest["kernel_id"], "example-owner/notebook47bff6217d")
             self.assertIn("--no-run", manifest["command_preview"])
-            self.assertTrue((out_dir / "kaggle_worker_live_demo.ipynb").is_file())
-            self.assertTrue((out_dir / "kernel-metadata.json").is_file())
             self.assertEqual(
                 manifest["files"]["kaggle_worker_live_demo.ipynb"],
                 sync.sha256_file(sync.DEFAULT_NOTEBOOK),
             )
 
-    def test_push_bundle_blocks_without_authorization_or_creds_and_forces_no_run(self) -> None:
+    def test_push_bundle_blocks_creation_mismatch_auth_and_forces_no_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="eda_push_") as tmp:
             bundle = Path(tmp) / "bundle"
             sync.prepare_bundle(
@@ -93,7 +204,9 @@ class TestKaggleNotebookSync(unittest.TestCase):
                 owner="example-owner",
                 slug="notebook47bff6217d",
             )
+            dummy_env = {"KAGGLE_API_TOKEN": "KGAT_dummy_local_unit_test_only"}
 
+            # 1. Blocked without explicit authorization flags
             blocked = sync.push_bundle(
                 bundle_dir=bundle,
                 execute_push=False,
@@ -102,50 +215,117 @@ class TestKaggleNotebookSync(unittest.TestCase):
                 which_fn=lambda _: "/usr/bin/kaggle",
             )
             self.assertFalse(blocked["pushed"])
+            self.assertFalse(blocked["push_attempted"])
             self.assertEqual(blocked["status"], "blocked_authorization_required")
 
+            # 2. Blocked when expected owner differs from metadata
+            owner_diff = sync.push_bundle(
+                bundle_dir=bundle,
+                execute_push=True,
+                authorize_kaggle_write=True,
+                expected_owner="wrong-owner",
+                expected_slug="notebook47bff6217d",
+                env=dummy_env,
+                which_fn=lambda _: "/usr/bin/kaggle",
+            )
+            self.assertFalse(owner_diff["pushed"])
+            self.assertFalse(owner_diff["push_attempted"])
+            self.assertEqual(owner_diff["status"], "blocked_owner_mismatch")
+
+            # 3. Blocked when expected slug differs from metadata
+            slug_diff = sync.push_bundle(
+                bundle_dir=bundle,
+                execute_push=True,
+                authorize_kaggle_write=True,
+                expected_owner="example-owner",
+                expected_slug="different-notebook",
+                env=dummy_env,
+                which_fn=lambda _: "/usr/bin/kaggle",
+            )
+            self.assertFalse(slug_diff["pushed"])
+            self.assertFalse(slug_diff["push_attempted"])
+            self.assertEqual(slug_diff["status"], "blocked_slug_mismatch")
+
+            # 4. Blocked without credentials or CLI
             no_creds = sync.push_bundle(
                 bundle_dir=bundle,
                 execute_push=True,
                 authorize_kaggle_write=True,
+                expected_owner="example-owner",
                 env={},
                 which_fn=lambda _: "/usr/bin/kaggle",
             )
-            self.assertFalse(no_creds["pushed"])
             self.assertEqual(no_creds["status"], "blocked_missing_credentials")
 
             no_cli = sync.push_bundle(
                 bundle_dir=bundle,
                 execute_push=True,
                 authorize_kaggle_write=True,
-                env={"KAGGLE_API_TOKEN": "KGAT_dummy_local_unit_test_only"},
+                expected_owner="example-owner",
+                env=dummy_env,
                 which_fn=lambda _: None,
             )
-            self.assertFalse(no_cli["pushed"])
             self.assertEqual(no_cli["status"], "blocked_missing_cli")
 
+            # 5. Blocked when notebook does NOT exist on Kaggle (never attempts push!)
+            missing_cmds: list[list[str]] = []
+
+            def missing_runner(cmd: list[str], **kw) -> subprocess.CompletedProcess[str]:
+                missing_cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="ref,title,author\n", stderr="")
+
+            not_found = sync.push_bundle(
+                bundle_dir=bundle,
+                execute_push=True,
+                authorize_kaggle_write=True,
+                expected_owner="example-owner",
+                expected_slug="notebook47bff6217d",
+                env=dummy_env,
+                runner=missing_runner,
+                which_fn=lambda _: "/usr/bin/kaggle",
+            )
+            self.assertFalse(not_found["pushed"])
+            self.assertFalse(not_found["push_attempted"])
+            self.assertEqual(not_found["status"], "blocked_kernel_not_found")
+            self.assertEqual(len(missing_cmds), 1)
+            self.assertEqual(missing_cmds[0][:4], ["kaggle", "kernels", "list", "--mine"])
+
+            # 6. Succeeds in simulation ONLY after exact identity match, always passing --no-run
             captured_cmds: list[list[str]] = []
 
-            def fake_runner(cmd: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+            def ok_runner(cmd: list[str], **kw) -> subprocess.CompletedProcess[str]:
                 captured_cmds.append(cmd)
+                if cmd[:3] == ["kaggle", "kernels", "list"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout="ref,title,author\nexample-owner/notebook47bff6217d,EDA,example-owner\n",
+                        stderr="",
+                    )
                 return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
             ok = sync.push_bundle(
                 bundle_dir=bundle,
                 execute_push=True,
                 authorize_kaggle_write=True,
-                env={"KAGGLE_API_TOKEN": "KGAT_dummy_local_unit_test_only"},
-                runner=fake_runner,
+                expected_owner="example-owner",
+                expected_slug="notebook47bff6217d",
+                env=dummy_env,
+                runner=ok_runner,
                 which_fn=lambda _: "/usr/bin/kaggle",
             )
             self.assertTrue(ok["pushed"])
+            self.assertTrue(ok["push_attempted"])
             self.assertEqual(ok["status"], "pushed_no_run_ok")
             self.assertFalse(ok["auto_run_enabled"])
-            self.assertEqual(len(captured_cmds), 1)
-            self.assertIn("--no-run", captured_cmds[0])
+            self.assertFalse(ok["allow_create_new_notebook"])
+            self.assertEqual(len(captured_cmds), 2)
+            self.assertEqual(captured_cmds[0][:4], ["kaggle", "kernels", "list", "--mine"])
+            self.assertEqual(captured_cmds[1][:3], ["kaggle", "kernels", "push"])
+            self.assertIn("--no-run", captured_cmds[1])
             self.assertNotIn("KGAT_dummy_local_unit_test_only", json.dumps(ok))
 
-    def test_kernel_metadata_template_is_valid_and_safe(self) -> None:
+    def test_kernel_metadata_template_and_workflow_are_pinned_and_safe(self) -> None:
         tpl_path = sync.REPO_ROOT / "kaggle_worker" / "notebooks" / "kernel-metadata.template.json"
         tpl = json.loads(tpl_path.read_text(encoding="utf-8"))
         self.assertTrue(tpl["id"].endswith("/notebook47bff6217d"))
@@ -153,6 +333,19 @@ class TestKaggleNotebookSync(unittest.TestCase):
         self.assertTrue(tpl["is_private"])
         self.assertFalse(tpl["enable_internet"])
         self.assertFalse(tpl["enable_gpu"])
+
+        wf_path = sync.REPO_ROOT / ".github" / "workflows" / "sync_kaggle_notebook.yml"
+        wf = wf_path.read_text(encoding="utf-8")
+        self.assertIn(f'KAGGLE_CLI_VERSION: "{sync.PINNED_KAGGLE_CLI_VERSION}"', wf)
+        self.assertIn(sync.PINNED_KAGGLE_CLI_WHEEL_SHA256, wf)
+        self.assertIn("sha256sum -c -", wf)
+        self.assertNotIn("--upgrade", wf)
+        self.assertNotIn("pip install --quiet kaggle\n", wf)
+        self.assertIn("authorize_internet:", wf)
+        self.assertIn("enable_internet:", wf)
+        self.assertIn("--expected-owner", wf)
+        self.assertIn("--expected-slug", wf)
+        self.assertEqual(wf.count("default: false"), 3)
 
 
 if __name__ == "__main__":

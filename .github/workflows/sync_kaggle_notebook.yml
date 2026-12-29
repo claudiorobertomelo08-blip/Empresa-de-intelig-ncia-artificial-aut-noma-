@@ -1,13 +1,16 @@
 name: Sync Kaggle Notebook (Manual, No-Run)
 
 # Sincronização automatizada do notebook oficial para a conta Kaggle existente
-# usando a API oficial (`kaggle kernels push --no-run`), preservando a identidade
-# de `notebook47bff6217d`.
+# usando a CLI oficial fixada (`kaggle==2.2.6` + verificação SHA-256 da wheel),
+# preservando a identidade de `notebook47bff6217d` e impedindo criação acidental
+# de novo notebook.
 #
 # Garantias de segurança:
 # - Disparo exclusivamente manual (`workflow_dispatch`).
 # - Dry-run por padrão (`push_to_kaggle=false`).
+# - Verifica existência e propriedade exata (`--mine`) ANTES de qualquer push.
 # - Sempre utiliza `--no-run`: nunca executa o notebook no Kaggle.
+# - `enable_internet=false` por padrão, exigindo autorização independente (`authorize_internet=true`).
 # - Nunca altera Secrets do Kaggle nem abre túnel Cloudflare.
 # - Permissão mínima no GitHub (`contents: read`, `persist-credentials: false`).
 
@@ -24,17 +27,22 @@ on:
         required: true
         default: "notebook47bff6217d"
       expected_commit_sha:
-        description: "Commit SHA fixo esperado (40 hex)"
+        description: "Commit SHA fixo esperado no notebook (40 hex)"
         type: string
         required: true
         default: "cfa75ee87f51c372f178d43b9b1b5d5933a3b9dc"
       enable_internet:
-        description: "Habilitar Internet nos metadados do notebook (desativado por padrão)"
+        description: "Habilitar Internet nos metadados (desativado por padrão; exige authorize_internet=true)"
+        type: boolean
+        required: true
+        default: false
+      authorize_internet:
+        description: "AUTORIZAÇÃO INDEPENDENTE: permite enable_internet=true (desativada por padrão)"
         type: boolean
         required: true
         default: false
       push_to_kaggle:
-        description: "AUTORIZAÇÃO EXPLÍCITA: enviar notebook atualizado via API Kaggle (--no-run)"
+        description: "AUTORIZAÇÃO EXPLÍCITA: atualizar notebook existente via API Kaggle (--no-run)"
         type: boolean
         required: true
         default: false
@@ -48,12 +56,15 @@ concurrency:
 
 jobs:
   sync:
-    name: Validate & optionally push notebook (--no-run)
+    name: Validate & optionally update existing notebook (--no-run)
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     env:
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      KAGGLE_CLI_VERSION: "2.2.6"
+      KAGGLE_CLI_WHEEL_SHA256: "71dd551e44b85a7fb0e763dc094d262bdc1fcfb9a9df40c667f38e789eab2cbc"
 
     steps:
       - name: Checkout repository (read-only, no persisted token)
@@ -75,11 +86,16 @@ jobs:
           INPUT_SLUG: ${{ inputs.kernel_slug }}
           INPUT_SHA: ${{ inputs.expected_commit_sha }}
           INPUT_INTERNET: ${{ inputs.enable_internet }}
+          INPUT_AUTH_INTERNET: ${{ inputs.authorize_internet }}
         run: |
           set -euo pipefail
           EXTRA_ARGS=()
           if [[ "${INPUT_INTERNET}" == "true" ]]; then
-            EXTRA_ARGS+=(--enable-internet)
+            if [[ "${INPUT_AUTH_INTERNET}" != "true" ]]; then
+              echo "[erro] enable_internet=true bloqueado sem authorize_internet=true." >&2
+              exit 1
+            fi
+            EXTRA_ARGS+=(--enable-internet --authorize-internet)
           fi
           python3 scripts/ci/kaggle_notebook_sync.py validate --expected-sha "${INPUT_SHA}"
           python3 scripts/ci/kaggle_notebook_sync.py prepare \
@@ -89,17 +105,43 @@ jobs:
             --expected-sha "${INPUT_SHA}" \
             "${EXTRA_ARGS[@]}"
 
-      - name: Push updated notebook to Kaggle (--no-run, explicit authorization only)
+      - name: Install pinned Kaggle CLI (SHA-256 verified wheel, no auto-upgrade)
+        if: ${{ inputs.push_to_kaggle == true }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/kaggle_whl
+          python3 -m pip download --quiet --only-binary=:all: --no-deps \
+            "kaggle==${KAGGLE_CLI_VERSION}" -d /tmp/kaggle_whl
+          WHEEL_FILE="/tmp/kaggle_whl/kaggle-${KAGGLE_CLI_VERSION}-py3-none-any.whl"
+          test -f "${WHEEL_FILE}"
+          echo "${KAGGLE_CLI_WHEEL_SHA256}  ${WHEEL_FILE}" | sha256sum -c -
+          python3 -m pip install --quiet --no-cache-dir --no-build-isolation \
+            "${WHEEL_FILE}"
+          INSTALLED_VER="$(python3 -c 'import importlib.metadata; print(importlib.metadata.version("kaggle"))')"
+          echo "kaggle_cli_installed_version=${INSTALLED_VER}"
+          test "${INSTALLED_VER}" = "${KAGGLE_CLI_VERSION}"
+
+      - name: Verify existing notebook ownership and update with --no-run
         if: ${{ inputs.push_to_kaggle == true }}
         env:
+          INPUT_OWNER: ${{ inputs.kaggle_owner }}
+          INPUT_SLUG: ${{ inputs.kernel_slug }}
+          INPUT_INTERNET: ${{ inputs.enable_internet }}
+          INPUT_AUTH_INTERNET: ${{ inputs.authorize_internet }}
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
           set +x
           set -euo pipefail
-          pip install --quiet kaggle
-          python3 scripts/ci/kaggle_notebook_sync.py push \
-            --bundle-dir /tmp/kaggle_bundle \
-            --execute-push \
+          PUSH_ARGS=(
+            --bundle-dir /tmp/kaggle_bundle
+            --expected-owner "${INPUT_OWNER}"
+            --expected-slug "${INPUT_SLUG}"
+            --execute-push
             --authorize-kaggle-write
+          )
+          if [[ "${INPUT_INTERNET}" == "true" && "${INPUT_AUTH_INTERNET}" == "true" ]]; then
+            PUSH_ARGS+=(--authorize-internet)
+          fi
+          python3 scripts/ci/kaggle_notebook_sync.py push "${PUSH_ARGS[@]}"
