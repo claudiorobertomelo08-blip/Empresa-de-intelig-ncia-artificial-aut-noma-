@@ -111,7 +111,7 @@ jobs:
           } | tee -a "${GITHUB_STEP_SUMMARY}"
         id: fetch
 
-      - name: Create reviewable Pull Request with exact requirements.lock
+      - name: Create or reuse branch and reviewable Pull Request (no force push)
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ steps.fetch.outputs.source_run_id }}
@@ -121,24 +121,8 @@ jobs:
           LOCK_HASHES: ${{ steps.fetch.outputs.lock_hash_entries }}
           ARTIFACT_NAME: ${{ steps.fetch.outputs.artifact_name }}
           REPO: ${{ github.repository }}
+          BASE_BRANCH: main
+          TARGET_PATH: kaggle_worker/requirements.lock
         run: |
           set -euo pipefail
-          if git diff --quiet -- kaggle_worker/requirements.lock && git ls-files --error-unmatch kaggle_worker/requirements.lock >/dev/null 2>&1; then
-            echo "[ok] kaggle_worker/requirements.lock já está atualizado e idêntico ao artefato."
-            exit 0
-          fi
-          BRANCH="chore/promote-requirements-lock-${RUN_ID}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "${BRANCH}"
-          git add kaggle_worker/requirements.lock
-          git commit -m "chore(kaggle-worker): promote verified requirements.lock from Run ${RUN_ID}"
-          git push --force-with-lease origin "${BRANCH}"
-          PR_BODY="$(printf 'Promoção exata (byte-a-byte, sem regenerar nem alterar hashes) de `kaggle_worker/requirements.lock` a partir do Run oficial `%s`.\n\n- **Run oficial:** https://github.com/%s/actions/runs/%s\n- **Artefato:** `%s`\n- **SHA-256:** `%s`\n- **Tamanho:** `%s` bytes\n- **Pacotes fixados:** `%s`\n- **Entradas `--hash=sha256:`:** `%s`\n- **Validação:** `RUN_PIP_DRY_RUN=1 bash kaggle_worker/scripts/verify_lock.sh` aprovado.\n' "${RUN_ID}" "${REPO}" "${RUN_ID}" "${ARTIFACT_NAME}" "${LOCK_SHA256}" "${LOCK_BYTES}" "${LOCK_PKGS}" "${LOCK_HASHES}")"
-          if gh pr list --repo "${REPO}" --head "${BRANCH}" --state open --json number --jq '.[0].number' | grep -qE '^[0-9]+$'; then
-            echo "[ok] Pull Request já aberta para ${BRANCH}."
-          else
-            gh pr create --repo "${REPO}" --base main --head "${BRANCH}" \
-              --title "chore(kaggle-worker): include verified requirements.lock (Run ${RUN_ID})" \
-              --body "${PR_BODY}"
-          fi
+          bash scripts/ci/promote_requirements_lock.sh

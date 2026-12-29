@@ -185,15 +185,23 @@ class TestHomologationSuite(unittest.TestCase):
 
     def test_promote_lock_workflow_invariants_are_manual_and_pr_only(self) -> None:
         wf_path = REPO_ROOT / ".github" / "workflows" / "promote_requirements_lock.yml"
+        script_path = REPO_ROOT / "scripts" / "ci" / "promote_requirements_lock.sh"
         wf = wf_path.read_text(encoding="utf-8")
+        script = script_path.read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch:", wf)
         self.assertNotIn("\n  push:", wf)
         self.assertIn("permissions:\n  actions: read\n  contents: write\n  pull-requests: write", wf)
         self.assertIn("actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065", wf)
         self.assertIn("RUN_PIP_DRY_RUN=1 bash kaggle_worker/scripts/verify_lock.sh", wf)
         self.assertIn("homologate_kaggle_worker_runtime.yml", wf)
-        self.assertIn("gh pr create", wf)
+        self.assertIn("bash scripts/ci/promote_requirements_lock.sh", wf)
+        self.assertIn("gh pr create", script)
+        self.assertIn("git ls-remote --exit-code --heads", script)
         self.assertIn("kaggle_worker/requirements.lock", wf)
+        self.assertNotIn("--force-with-lease", wf)
+        self.assertNotIn("--force-with-lease", script)
+        self.assertNotIn("gh pr merge", wf)
+        self.assertNotIn("gh pr merge", script)
         self.assertNotIn("kaggle kernels push", wf)
         self.assertNotIn("enable_internet: true", wf)
         self.assertNotIn("KAGGLE_API_TOKEN", wf)
