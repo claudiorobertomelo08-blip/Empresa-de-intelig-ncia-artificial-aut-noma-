@@ -20,6 +20,7 @@ on:
       - "kaggle_worker/**"
       - "gateway_bridge/**"
       - "scripts/ci/**"
+      - "package.json"
       - ".github/workflows/homologate_kaggle_worker.yml"
 
 permissions:
@@ -33,7 +34,7 @@ jobs:
   homologate:
     name: Local homologation & regression (no Kaggle run)
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
@@ -55,6 +56,32 @@ jobs:
           python-version: "3.11"
           architecture: x64
 
+      - name: Setup Node.js 22 (for gateway_bridge console/server.ts regression tests)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          check-latest: false
+
+      - name: Install Node.js dependencies from existing package.json and expose tsx in PATH
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund --no-package-lock
+          echo "${GITHUB_WORKSPACE}/node_modules/.bin" >> "${GITHUB_PATH}"
+
+      - name: Verify runtime tool availability (tsx, node, python, openssl, express, dotenv, vite)
+        run: |
+          set -euo pipefail
+          mkdir -p "${EVIDENCE_DIR}"
+          {
+            echo "node=$(node --version)"
+            echo "npm=$(npm --version)"
+            echo "python=$(python3 --version)"
+            echo "openssl=$(openssl version)"
+            echo "tsx_path=$(command -v tsx)"
+            echo "tsx_version=$(tsx --version)"
+          } | tee "${EVIDENCE_DIR}/runtime_tools.txt"
+          node --input-type=module -e "import 'express'; import 'dotenv'; import 'vite'; console.log('node_deps_ok=true')"
+
       - name: Run bash syntax checks on worker scripts
         run: |
           set -euo pipefail
@@ -71,12 +98,43 @@ jobs:
             > /dev/null
           cat "${EVIDENCE_DIR}/homologation_report.md" | tee -a "${GITHUB_STEP_SUMMARY}"
 
-      - name: Run full regression suites (scripts/ci, gateway_bridge, kaggle_worker)
+      - name: Run regression suite — scripts/ci
+        id: reg_ci
         run: |
           set -euo pipefail
           python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v 2>&1 | tee "${EVIDENCE_DIR}/regression_scripts_ci.log"
+
+      - name: Run regression suite — gateway_bridge
+        id: reg_gateway
+        run: |
+          set -euo pipefail
           python3 -m unittest discover -s gateway_bridge/tests -v 2>&1 | tee "${EVIDENCE_DIR}/regression_gateway_bridge.log"
+
+      - name: Run regression suite — kaggle_worker
+        id: reg_worker
+        run: |
+          set -euo pipefail
           python3 -m unittest discover -s kaggle_worker/tests -v 2>&1 | tee "${EVIDENCE_DIR}/regression_kaggle_worker.log"
+
+      - name: Publish regression summary table (no secrets)
+        if: always()
+        env:
+          OUT_CI: ${{ steps.reg_ci.outcome }}
+          OUT_GW: ${{ steps.reg_gateway.outcome }}
+          OUT_KW: ${{ steps.reg_worker.outcome }}
+        run: |
+          set -euo pipefail
+          {
+            echo ""
+            echo "### Resumo da Regressão Completa"
+            echo "| Suíte | Resultado |"
+            echo "|---|---|"
+            echo "| \`scripts/ci\` | \`${OUT_CI}\` |"
+            echo "| \`gateway_bridge/tests\` | \`${OUT_GW}\` |"
+            echo "| \`kaggle_worker/tests\` | \`${OUT_KW}\` |"
+            echo ""
+            echo "- Execução remota no Kaggle: \`false\` | Internet no Kaggle: \`false\` | Secrets utilizados: \`none\`"
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload homologation evidence artifact
         if: always()
