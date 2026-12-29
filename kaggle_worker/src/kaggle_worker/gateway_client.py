@@ -148,8 +148,12 @@ class GatewayClient:
         parsed = urlparse(url)
         if parsed.scheme != "https" or not parsed.netloc:
             raise GatewayContractError(f"gateway.base_url inválido (HTTPS obrigatório): {url!r}.")
-        if "postgres" in url.lower():
-            raise GatewayContractError("Worker não deve receber URL de banco de dados.")
+        if parsed.username or parsed.password:
+            raise GatewayContractError("gateway.base_url não deve conter credenciais embutidas.")
+        lower_url = url.lower()
+        for db_token in ("postgres", "sqlite", "mysql", "mariadb", "mongodb", "redis"):
+            if db_token in lower_url:
+                raise GatewayContractError("Worker não deve receber URL de banco de dados.")
 
     def _route(self, name: str) -> str:
         route_path = OFFICIAL_GATEWAY_ENDPOINTS.get(name)

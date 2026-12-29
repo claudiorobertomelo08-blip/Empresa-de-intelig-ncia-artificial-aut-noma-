@@ -240,7 +240,7 @@ class TestEnvironmentIntegration(unittest.TestCase):
             self.skipTest(f"PENDENTE (endpoint grounding): {ground_status.reason}")
 
         preflight = run_preflight(ROOT)
-        if not preflight.gpu_detected and not grounding_spec.kaggle_gpu_validated:
+        if not preflight.nvidia_device_present and not grounding_spec.kaggle_gpu_validated:
             self.skipTest("PENDENTE: GPU não detectada e grounding local não validado.")
 
         main_key = build_secret_handle(main_spec.api_key_secret_name, allow_env_fallback=True)

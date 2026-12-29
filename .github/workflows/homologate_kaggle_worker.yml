@@ -1,0 +1,89 @@
+name: Homologate Kaggle Worker (Auto, Offline & Safe)
+
+# Executa automaticamente a homologação técnica local (8 verificações independentes)
+# e a bateria de regressão (`scripts/ci`, `gateway_bridge`, `kaggle_worker`) após
+# sincronizações na branch `main`.
+#
+# Garantias obrigatórias:
+# - NÃO executa o notebook no Kaggle.
+# - NÃO habilita Internet no Kaggle.
+# - NÃO usa Secrets, tokens, senhas ou chaves.
+# - NÃO inicia missões externas, não publica conteúdo e não gera custos.
+# - Zero loops: `permissions: contents: read`, `persist-credentials: false`,
+#   nunca cria commits nem dispara outros workflows.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "kaggle_worker/**"
+      - "gateway_bridge/**"
+      - "scripts/ci/**"
+      - ".github/workflows/homologate_kaggle_worker.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homologate-kaggle-worker-main
+  cancel-in-progress: false
+
+jobs:
+  homologate:
+    name: Local homologation & regression (no Kaggle run)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PYTHONPATH: "kaggle_worker/src"
+      EVIDENCE_DIR: "evidence_homologation"
+
+    steps:
+      - name: Checkout official main (read-only, no persisted token)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+          architecture: x64
+
+      - name: Run bash syntax checks on worker scripts
+        run: |
+          set -euo pipefail
+          mkdir -p "${EVIDENCE_DIR}"
+          bash -n kaggle_worker/scripts/*.sh
+
+      - name: Run 8 independent homologation checks (offline, zero secrets)
+        run: |
+          set -euo pipefail
+          python3 -m kaggle_worker.homologation \
+            --worker-root kaggle_worker \
+            --json-out "${EVIDENCE_DIR}/homologation_report.json" \
+            --md-out "${EVIDENCE_DIR}/homologation_report.md" \
+            > /dev/null
+          cat "${EVIDENCE_DIR}/homologation_report.md" | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Run full regression suites (scripts/ci, gateway_bridge, kaggle_worker)
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v 2>&1 | tee "${EVIDENCE_DIR}/regression_scripts_ci.log"
+          python3 -m unittest discover -s gateway_bridge/tests -v 2>&1 | tee "${EVIDENCE_DIR}/regression_gateway_bridge.log"
+          python3 -m unittest discover -s kaggle_worker/tests -v 2>&1 | tee "${EVIDENCE_DIR}/regression_kaggle_worker.log"
+
+      - name: Upload homologation evidence artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kaggle-worker-homologation-${{ github.run_id }}
+          path: evidence_homologation/
+          retention-days: 14
+          if-no-files-found: warn
+          include-hidden-files: false

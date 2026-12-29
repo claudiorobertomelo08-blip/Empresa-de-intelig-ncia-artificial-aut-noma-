@@ -195,6 +195,8 @@ class EpisodicWorkerRunner:
         final_status = "released"
         final_classification: str | None = None
         final_reason = "encerrado"
+        aborted_by_stale = False
+        in_flight_exception: BaseException | None = None
         last_ckpt_path = self.checkpoint_store.save(checkpoint)
 
         try:
@@ -393,24 +395,36 @@ class EpisodicWorkerRunner:
                 final_classification = "step_limit_reached"
                 final_reason = f"Limite máximo de passos atingido ({lease.max_steps})."
         except (StaleLeaseError, StaleCheckpointError):
+            aborted_by_stale = True
+            raise
+        except BaseException as exc:
+            in_flight_exception = exc
+            final_status = "failed"
+            final_classification = "unexpected_error"
+            final_reason = f"Erro inesperado no worker: {type(exc).__name__}"
             raise
         finally:
             agent_adapter.close()
-            checkpoint.status = final_status
-            checkpoint.classification = final_classification
-            checkpoint.reason = final_reason
-            checkpoint.updated_at_epoch = time.time()
-            checkpoint.elapsed_seconds = checkpoint.updated_at_epoch - started_at
-            try:
-                last_ckpt_path = self.checkpoint_store.save(checkpoint)
-            except StaleCheckpointError:
-                pass
-            if final_status in {"paused", "released"}:
-                self.gateway.release(
-                    identity,
-                    reason=final_reason,
-                    classification=final_classification or final_status,
-                )
+            if not aborted_by_stale:
+                checkpoint.status = final_status
+                checkpoint.classification = final_classification
+                checkpoint.reason = final_reason
+                checkpoint.updated_at_epoch = time.time()
+                checkpoint.elapsed_seconds = checkpoint.updated_at_epoch - started_at
+                try:
+                    last_ckpt_path = self.checkpoint_store.save(checkpoint)
+                except StaleCheckpointError:
+                    pass
+                if final_status in {"paused", "released"}:
+                    try:
+                        self.gateway.release(
+                            identity,
+                            reason=final_reason,
+                            classification=final_classification or final_status,
+                        )
+                    except Exception:
+                        if in_flight_exception is None:
+                            raise
 
         return WorkerOutcome(
             identity=identity,

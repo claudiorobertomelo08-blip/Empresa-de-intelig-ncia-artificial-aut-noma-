@@ -111,21 +111,25 @@ class HeadedChromiumSession:
             raise BrowserError("Sandbox do Chromium não deve ser desabilitado sem revisão explícita.")
 
         self._playwright = sync_playwright().start()
-        browser = self._playwright.chromium.launch(
-            headless=False,
-            args=args,
-            env=launch_env,
-        )
-        # Novo contexto efêmero por tarefa: sem persistência de cookies ou sessão.
-        self._context = browser.new_context(
-            viewport={"width": self.config.width, "height": self.config.height},
-            accept_downloads=False,
-            ignore_https_errors=False,
-        )
-        self._context.set_default_navigation_timeout(self.config.default_navigation_timeout_ms)
-        self._context.set_default_timeout(self.config.default_action_timeout_ms)
-        self.page = self._context.new_page()
-        return self.page
+        try:
+            browser = self._playwright.chromium.launch(
+                headless=False,
+                args=args,
+                env=launch_env,
+            )
+            # Novo contexto efêmero por tarefa: sem persistência de cookies ou sessão.
+            self._context = browser.new_context(
+                viewport={"width": self.config.width, "height": self.config.height},
+                accept_downloads=False,
+                ignore_https_errors=False,
+            )
+            self._context.set_default_navigation_timeout(self.config.default_navigation_timeout_ms)
+            self._context.set_default_timeout(self.config.default_action_timeout_ms)
+            self.page = self._context.new_page()
+            return self.page
+        except Exception:
+            self.close()
+            raise
 
     def read_page_snapshot(self) -> dict[str, Any]:
         """Lê apenas dados públicos necessários à classificação de bloqueio (sem cookies/tokens)."""
@@ -171,17 +175,27 @@ class HeadedChromiumSession:
 
     def close(self) -> None:
         if self._context is not None:
+            ctx = self._context
+            browser = getattr(ctx, "browser", None)
             try:
-                browser = self._context.browser
-                self._context.close()
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
                 if browser is not None:
-                    browser.close()
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
             finally:
                 self._context = None
                 self.page = None
         if self._playwright is not None:
+            pw = self._playwright
             try:
-                self._playwright.stop()
+                pw.stop()
+            except Exception:
+                pass
             finally:
                 self._playwright = None
 

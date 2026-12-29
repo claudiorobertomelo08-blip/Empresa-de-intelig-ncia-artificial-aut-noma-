@@ -141,6 +141,13 @@ def run_preflight(target_dir: str | Path = "/kaggle/working") -> PreflightReport
     disk_free_mb = int(usage.free // (1024 * 1024))
     ram_total_mb = _read_ram_total_mb()
 
+    pw_cache_root = Path(
+        os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache" / "ms-playwright")
+    )
+    pw_chromium_cached = pw_cache_root.is_dir() and any(
+        p.is_dir() and p.name.startswith("chromium") for p in pw_cache_root.iterdir()
+    )
+
     binaries = {
         "Xvfb": shutil.which("Xvfb") is not None,
         "xdpyinfo": shutil.which("xdpyinfo") is not None,
@@ -151,7 +158,9 @@ def run_preflight(target_dir: str | Path = "/kaggle/working") -> PreflightReport
             shutil.which("chromium") is not None
             or shutil.which("chromium-browser") is not None
             or shutil.which("google-chrome") is not None
+            or pw_chromium_cached
         ),
+        "playwright_chromium_cache": pw_chromium_cached,
     }
 
     python_modules = {
