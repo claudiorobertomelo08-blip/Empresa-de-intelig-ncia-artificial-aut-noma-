@@ -557,6 +557,235 @@ def push_bundle(
     }
 
 
+DEFAULT_MANIFEST = REPO_ROOT / "kaggle_worker" / "config" / "kaggle_sync_manifest.json"
+DEFAULT_RECEIPT_PATH = REPO_ROOT / ".kaggle-sync-receipt" / "receipt.json"
+
+
+def compute_idempotency_key(manifest: dict[str, Any]) -> str:
+    """Chave determinística para evitar envios duplicados do mesmo manifesto/notebook."""
+    material = "|".join(
+        [
+            str(manifest["sync_id"]),
+            str(manifest["kaggle_owner"]),
+            str(manifest["kernel_slug"]),
+            str(manifest["expected_commit_sha"]),
+            str(manifest["expected_notebook_sha256"]),
+            str(manifest["push_mode"]),
+        ]
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:24]
+
+
+def load_and_validate_manifest(
+    manifest_path: Path = DEFAULT_MANIFEST,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    """Valida o manifesto declarativo de sincronização automática (fail-closed)."""
+    if not manifest_path.is_file():
+        return {"valid": False, "errors": [f"Manifesto não encontrado: {manifest_path}"]}
+
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return {"valid": False, "errors": [f"Manifesto JSON inválido: {exc.msg}"]}
+
+    if not isinstance(raw, dict):
+        return {"valid": False, "errors": ["Manifesto deve ser um objeto JSON."]}
+
+    errors: list[str] = []
+    if raw.get("schema_version") != 1:
+        errors.append("schema_version deve ser 1.")
+
+    sync_id = _strip_input(str(raw.get("sync_id", "")))
+    if not re.fullmatch(r"[A-Za-z0-9._-]{4,80}", sync_id):
+        errors.append("sync_id inválido (use 4-80 caracteres [A-Za-z0-9._-]).")
+
+    if raw.get("authorized") is not True:
+        errors.append("authorized deve ser true para permitir sincronização automática.")
+
+    owner = _strip_input(str(raw.get("kaggle_owner", "")))
+    slug = _strip_input(str(raw.get("kernel_slug", "")))
+    kernel_id: str | None = None
+    try:
+        kernel_id = validate_kaggle_id(owner, slug)
+    except ValueError as exc:
+        errors.append(str(exc))
+
+    # Travas inegociáveis do manifesto automático.
+    for key in ("enable_internet", "authorize_internet", "enable_gpu", "allow_create_new_notebook", "auto_run_enabled"):
+        if raw.get(key) is not False:
+            errors.append(f"{key} deve ser obrigatoriamente false no manifesto automático.")
+    if raw.get("is_private") is not True:
+        errors.append("is_private deve ser obrigatoriamente true.")
+    if raw.get("push_mode") != "no_run":
+        errors.append("push_mode deve ser obrigatoriamente 'no_run'.")
+
+    expected_sha = _strip_input(str(raw.get("expected_commit_sha", "")))
+    if not _SHA40_RE.match(expected_sha):
+        errors.append("expected_commit_sha inválido (esperados 40 hex minúsculos).")
+
+    expected_nb_sha256 = _strip_input(str(raw.get("expected_notebook_sha256", "")))
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_nb_sha256):
+        errors.append("expected_notebook_sha256 inválido (esperados 64 hex minúsculos).")
+
+    nb_rel = _strip_input(str(raw.get("notebook_path", "")))
+    nb_path = (repo_root / nb_rel).resolve() if nb_rel else None
+    repo_resolved = repo_root.resolve()
+    if (
+        nb_path is None
+        or not nb_rel
+        or nb_rel.startswith("/")
+        or ".." in Path(nb_rel).parts
+        or not str(nb_path).startswith(str(repo_resolved) + os.sep)
+        or not nb_path.is_file()
+    ):
+        errors.append("notebook_path inválido ou fora do repositório.")
+        nb_validation: dict[str, Any] = {"valid": False, "errors": ["notebook_path inválido."]}
+        actual_nb_sha256 = None
+    else:
+        nb_validation = validate_notebook(nb_path, expected_sha=expected_sha if _SHA40_RE.match(expected_sha) else None)
+        actual_nb_sha256 = nb_validation.get("notebook_sha256")
+        if not nb_validation["valid"]:
+            errors.extend(nb_validation["errors"])
+        if re.fullmatch(r"[0-9a-f]{64}", expected_nb_sha256) and actual_nb_sha256 != expected_nb_sha256:
+            errors.append(
+                f"SHA-256 do notebook ({actual_nb_sha256}) difere de expected_notebook_sha256 ({expected_nb_sha256})."
+            )
+
+    normalized = {
+        "schema_version": 1,
+        "sync_id": sync_id,
+        "authorized": raw.get("authorized"),
+        "kaggle_owner": owner,
+        "kernel_slug": slug,
+        "kernel_id": kernel_id,
+        "notebook_path": nb_rel,
+        "expected_commit_sha": expected_sha,
+        "expected_notebook_sha256": expected_nb_sha256,
+        "actual_notebook_sha256": actual_nb_sha256,
+        "enable_internet": False,
+        "authorize_internet": False,
+        "enable_gpu": False,
+        "is_private": True,
+        "push_mode": "no_run",
+        "allow_create_new_notebook": False,
+        "auto_run_enabled": False,
+        "pinned_kaggle_cli_version": PINNED_KAGGLE_CLI_VERSION,
+    }
+    idem_key = compute_idempotency_key(normalized) if not errors else None
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "manifest": normalized,
+        "idempotency_key": idem_key,
+        "notebook_path_resolved": str(nb_path) if nb_path else None,
+        "notebook_code_cells": nb_validation.get("code_cells"),
+    }
+
+
+def _read_receipt(receipt_path: Path) -> dict[str, Any] | None:
+    if not receipt_path.is_file():
+        return None
+    try:
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def push_from_manifest(
+    *,
+    manifest_path: Path = DEFAULT_MANIFEST,
+    bundle_dir: Path,
+    receipt_path: Path = DEFAULT_RECEIPT_PATH,
+    repo_root: Path = REPO_ROOT,
+    execute_push: bool = False,
+    authorize_kaggle_write: bool = False,
+    env: dict[str, str] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> dict[str, Any]:
+    """Executa sincronização idempotente baseada no manifesto declarativo (--no-run)."""
+    check = load_and_validate_manifest(manifest_path=manifest_path, repo_root=repo_root)
+    if not check["valid"]:
+        return {
+            "pushed": False,
+            "push_attempted": False,
+            "skipped": False,
+            "status": "manifest_validation_failed",
+            "errors": check["errors"],
+            "enable_internet": False,
+            "auto_run_enabled": False,
+        }
+
+    m = check["manifest"]
+    idem_key = check["idempotency_key"]
+
+    existing = _read_receipt(receipt_path)
+    if existing and existing.get("idempotency_key") == idem_key and existing.get("status") == "pushed_no_run_ok":
+        return {
+            "pushed": False,
+            "push_attempted": False,
+            "skipped": True,
+            "status": "skipped_already_synced",
+            "idempotency_key": idem_key,
+            "kernel_id": m["kernel_id"],
+            "sync_id": m["sync_id"],
+            "enable_internet": False,
+            "auto_run_enabled": False,
+            "allow_create_new_notebook": False,
+        }
+
+    prepare_bundle(
+        notebook_path=Path(check["notebook_path_resolved"]),
+        out_dir=bundle_dir,
+        owner=m["kaggle_owner"],
+        slug=m["kernel_slug"],
+        is_private=True,
+        enable_gpu=False,
+        enable_internet=False,
+        authorize_internet=False,
+        expected_sha=m["expected_commit_sha"],
+    )
+
+    result = push_bundle(
+        bundle_dir=bundle_dir,
+        execute_push=execute_push,
+        authorize_kaggle_write=authorize_kaggle_write,
+        expected_owner=m["kaggle_owner"],
+        expected_slug=m["kernel_slug"],
+        authorize_internet=False,
+        env=env,
+        runner=runner,
+        which_fn=which_fn,
+    )
+    result["idempotency_key"] = idem_key
+    result["sync_id"] = m["sync_id"]
+    result["kernel_id"] = m["kernel_id"]
+    result["enable_internet"] = False
+    result["skipped"] = False
+
+    if result.get("pushed"):
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt = {
+            "schema_version": 1,
+            "idempotency_key": idem_key,
+            "sync_id": m["sync_id"],
+            "kernel_id": m["kernel_id"],
+            "expected_commit_sha": m["expected_commit_sha"],
+            "notebook_sha256": m["actual_notebook_sha256"],
+            "kaggle_cli_version": PINNED_KAGGLE_CLI_VERSION,
+            "push_mode": "no_run",
+            "enable_internet": False,
+            "auto_run_enabled": False,
+            "status": "pushed_no_run_ok",
+        }
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        result["receipt_path"] = str(receipt_path)
+
+    return result
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Valida e prepara sincronização segura do notebook Kaggle.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -591,6 +820,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_push.add_argument("--execute-push", action="store_true", default=False)
     p_push.add_argument("--authorize-kaggle-write", action="store_true", default=False)
     p_push.add_argument("--authorize-internet", action="store_true", default=False)
+
+    p_val_m = sub.add_parser("validate-manifest", help="Valida manifesto declarativo de sincronização automática.")
+    p_val_m.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    p_val_m.add_argument("--github-output", type=Path, default=None)
+
+    p_push_m = sub.add_parser("push-manifest", help="Executa sincronização idempotente via manifesto (--no-run).")
+    p_push_m.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    p_push_m.add_argument("--bundle-dir", type=Path, required=True)
+    p_push_m.add_argument("--receipt-path", type=Path, default=DEFAULT_RECEIPT_PATH)
+    p_push_m.add_argument("--execute-push", action="store_true", default=False)
+    p_push_m.add_argument("--authorize-kaggle-write", action="store_true", default=False)
 
     return parser
 
@@ -664,6 +904,36 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2))
         return 0 if res["pushed"] else 1
+
+    if args.command == "validate-manifest":
+        res = load_and_validate_manifest(manifest_path=args.manifest)
+        print(json.dumps(res, indent=2))
+        if res["valid"] and args.github_output:
+            m = res["manifest"]
+            lines = [
+                f"idempotency_key={res['idempotency_key']}",
+                f"sync_id={m['sync_id']}",
+                f"kaggle_owner={m['kaggle_owner']}",
+                f"kernel_slug={m['kernel_slug']}",
+                f"kernel_id={m['kernel_id']}",
+                f"expected_commit_sha={m['expected_commit_sha']}",
+                f"notebook_sha256={m['actual_notebook_sha256']}",
+                f"kaggle_cli_version={PINNED_KAGGLE_CLI_VERSION}",
+            ]
+            with args.github_output.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        return 0 if res["valid"] else 1
+
+    if args.command == "push-manifest":
+        res = push_from_manifest(
+            manifest_path=args.manifest,
+            bundle_dir=args.bundle_dir,
+            receipt_path=args.receipt_path,
+            execute_push=args.execute_push,
+            authorize_kaggle_write=args.authorize_kaggle_write,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if (res.get("pushed") or res.get("skipped")) else 1
 
     return 2
 

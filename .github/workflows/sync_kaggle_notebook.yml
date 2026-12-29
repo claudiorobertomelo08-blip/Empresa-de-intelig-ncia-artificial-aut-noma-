@@ -1,35 +1,35 @@
-name: Sync Kaggle Notebook (Manual, No-Run)
+name: Sync Kaggle Notebook (Manual Fallback, No-Run)
 
-# Sincronização automatizada do notebook oficial para a conta Kaggle existente
-# usando a CLI oficial fixada (`kaggle==2.2.6` + verificação SHA-256 da wheel),
-# preservando a identidade de `notebook47bff6217d` e impedindo criação acidental
-# de novo notebook.
+# Workflow manual simplificado de apoio (fallback).
+# Substitui os 4 checkboxes booleanos por um único seletor `mode`, eliminando
+# erros de toque em dispositivos móveis.
 #
-# Modos de execução (exclusivamente manuais via `workflow_dispatch`):
-# 1) Dry-run (padrão): `verify_kernel_only=false` e `push_to_kaggle=false`.
-#    Valida o notebook e prepara o bundle local sem tocar na conta Kaggle.
-# 2) Verificação somente leitura: `verify_kernel_only=true` e `push_to_kaggle=false`.
-#    Confirma via `kaggle kernels list --mine` que `owner/slug` já existe na conta
-#    autenticada. Não cria, não altera, não envia e não executa nenhum notebook.
-# 3) Envio real (--no-run): `verify_kernel_only=false` e `push_to_kaggle=true`.
-#    Revalida identidade antes do push e envia SOMENTE com `--no-run`.
-#
-# Os modos (2) e (3) são mutuamente exclusivos: a verificação nunca dispara envio automático.
-#
-# Garantias adicionais:
-# - `enable_internet=false` por padrão, exigindo autorização independente (`authorize_internet=true`).
-# - Nunca altera Secrets do Kaggle nem abre túnel Cloudflare.
-# - Permissão mínima no GitHub (`contents: read`, `persist-credentials: false`).
+# Internet e execução remota são SEMPRE desabilitadas neste workflow:
+# - `enable_internet=false` (travado em código)
+# - `authorize_internet=false` (travado em código)
+# - Envio sempre com `kaggle kernels push -p <bundle> --no-run`
+# - Revalidação obrigatória de existência e propriedade via `kaggle kernels list --mine`
+# - CLI oficial fixada (`kaggle==2.2.6`) com verificação SHA-256 da wheel.
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "Operação desejada (padrão seguro: dry_run)"
+        type: choice
+        required: true
+        default: "dry_run"
+        options:
+          - "dry_run"
+          - "verify_only"
+          - "push_no_run"
       kaggle_owner:
-        description: "Username Kaggle dono do notebook (ex.: claudiorobertomelo)"
+        description: "Username Kaggle dono do notebook"
         type: string
         required: true
+        default: "claudiorobertomelo"
       kernel_slug:
-        description: "Slug do notebook existente a verificar/atualizar"
+        description: "Slug do notebook existente"
         type: string
         required: true
         default: "notebook47bff6217d"
@@ -38,37 +38,17 @@ on:
         type: string
         required: true
         default: "cfa75ee87f51c372f178d43b9b1b5d5933a3b9dc"
-      verify_kernel_only:
-        description: "SOMENTE LEITURA: confirmar existência e proprietário na conta Kaggle (não envia nem executa)"
-        type: boolean
-        required: true
-        default: false
-      enable_internet:
-        description: "Habilitar Internet nos metadados (desativado por padrão; exige authorize_internet=true)"
-        type: boolean
-        required: true
-        default: false
-      authorize_internet:
-        description: "AUTORIZAÇÃO INDEPENDENTE: permite enable_internet=true (desativada por padrão)"
-        type: boolean
-        required: true
-        default: false
-      push_to_kaggle:
-        description: "AUTORIZAÇÃO EXPLÍCITA: atualizar notebook existente via API Kaggle (--no-run; incompatível com verify_kernel_only)"
-        type: boolean
-        required: true
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: sync-kaggle-notebook-${{ github.ref }}
+  group: auto-sync-kaggle-notebook
   cancel-in-progress: false
 
 jobs:
   sync:
-    name: Validate, verify read-only, or update existing notebook (--no-run)
+    name: Manual Kaggle sync (${{ inputs.mode }})
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     env:
@@ -86,24 +66,31 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Enforce separated verification and push modes
+      - name: Log effective non-sensitive inputs and locked safety policy
         env:
-          INPUT_VERIFY_ONLY: ${{ inputs.verify_kernel_only }}
-          INPUT_PUSH: ${{ inputs.push_to_kaggle }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_OWNER: ${{ inputs.kaggle_owner }}
+          INPUT_SLUG: ${{ inputs.kernel_slug }}
+          INPUT_SHA: ${{ inputs.expected_commit_sha }}
         run: |
           set -euo pipefail
-          if [[ "${INPUT_VERIFY_ONLY}" == "true" && "${INPUT_PUSH}" == "true" ]]; then
-            echo "[erro] verify_kernel_only e push_to_kaggle são modos separados e mutuamente exclusivos." >&2
-            echo "       Execute primeiro verify_kernel_only=true com push_to_kaggle=false." >&2
-            exit 1
-          fi
-          if [[ "${INPUT_VERIFY_ONLY}" == "true" ]]; then
-            echo "execution_mode=verify_kernel_only_read_only"
-          elif [[ "${INPUT_PUSH}" == "true" ]]; then
-            echo "execution_mode=push_existing_kernel_no_run"
-          else
-            echo "execution_mode=dry_run_only"
-          fi
+          {
+            echo "### Manual Kaggle Sync (Fallback, No-Run)"
+            echo "- **mode:** \`${INPUT_MODE}\`"
+            echo "- **kaggle_owner (raw):** \`${INPUT_OWNER}\`"
+            echo "- **kernel_slug (raw):** \`${INPUT_SLUG}\`"
+            echo "- **expected_commit_sha (raw):** \`${INPUT_SHA}\`"
+            echo "- **enable_internet:** \`false\` (travado)"
+            echo "- **authorize_internet:** \`false\` (travado)"
+            echo "- **push_mode:** \`no_run\` (travado)"
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+          case "${INPUT_MODE}" in
+            dry_run|verify_only|push_no_run) ;;
+            *)
+              echo "[erro] Modo inválido recebido." >&2
+              exit 1
+              ;;
+          esac
 
       - name: Setup Python 3.11
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -111,33 +98,22 @@ jobs:
           python-version: "3.11"
           architecture: x64
 
-      - name: Validate hardened notebook and prepare staging bundle (dry-run)
+      - name: Validate hardened notebook and prepare staging bundle (Internet locked off)
         env:
           INPUT_OWNER: ${{ inputs.kaggle_owner }}
           INPUT_SLUG: ${{ inputs.kernel_slug }}
           INPUT_SHA: ${{ inputs.expected_commit_sha }}
-          INPUT_INTERNET: ${{ inputs.enable_internet }}
-          INPUT_AUTH_INTERNET: ${{ inputs.authorize_internet }}
         run: |
           set -euo pipefail
-          EXTRA_ARGS=()
-          if [[ "${INPUT_INTERNET}" == "true" ]]; then
-            if [[ "${INPUT_AUTH_INTERNET}" != "true" ]]; then
-              echo "[erro] enable_internet=true bloqueado sem authorize_internet=true." >&2
-              exit 1
-            fi
-            EXTRA_ARGS+=(--enable-internet --authorize-internet)
-          fi
           python3 scripts/ci/kaggle_notebook_sync.py validate --expected-sha "${INPUT_SHA}"
           python3 scripts/ci/kaggle_notebook_sync.py prepare \
             --out-dir /tmp/kaggle_bundle \
             --owner "${INPUT_OWNER}" \
             --slug "${INPUT_SLUG}" \
-            --expected-sha "${INPUT_SHA}" \
-            "${EXTRA_ARGS[@]}"
+            --expected-sha "${INPUT_SHA}"
 
       - name: Install pinned Kaggle CLI (SHA-256 verified wheel, no auto-upgrade)
-        if: ${{ inputs.verify_kernel_only == true || inputs.push_to_kaggle == true }}
+        if: ${{ inputs.mode == 'verify_only' || inputs.mode == 'push_no_run' }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/kaggle_whl
@@ -152,8 +128,8 @@ jobs:
           echo "kaggle_cli_installed_version=${INSTALLED_VER}"
           test "${INSTALLED_VER}" = "${KAGGLE_CLI_VERSION}"
 
-      - name: Read-only verification of existing notebook identity (no write, no push, no run)
-        if: ${{ inputs.verify_kernel_only == true && inputs.push_to_kaggle == false }}
+      - name: Read-only verification of existing notebook identity
+        if: ${{ inputs.mode == 'verify_only' }}
         env:
           INPUT_OWNER: ${{ inputs.kaggle_owner }}
           INPUT_SLUG: ${{ inputs.kernel_slug }}
@@ -168,26 +144,19 @@ jobs:
             --slug "${INPUT_SLUG}"
 
       - name: Verify existing notebook ownership and update with --no-run
-        if: ${{ inputs.push_to_kaggle == true && inputs.verify_kernel_only == false }}
+        if: ${{ inputs.mode == 'push_no_run' }}
         env:
           INPUT_OWNER: ${{ inputs.kaggle_owner }}
           INPUT_SLUG: ${{ inputs.kernel_slug }}
-          INPUT_INTERNET: ${{ inputs.enable_internet }}
-          INPUT_AUTH_INTERNET: ${{ inputs.authorize_internet }}
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
           set +x
           set -euo pipefail
-          PUSH_ARGS=(
-            --bundle-dir /tmp/kaggle_bundle
-            --expected-owner "${INPUT_OWNER}"
-            --expected-slug "${INPUT_SLUG}"
-            --execute-push
+          python3 scripts/ci/kaggle_notebook_sync.py push \
+            --bundle-dir /tmp/kaggle_bundle \
+            --expected-owner "${INPUT_OWNER}" \
+            --expected-slug "${INPUT_SLUG}" \
+            --execute-push \
             --authorize-kaggle-write
-          )
-          if [[ "${INPUT_INTERNET}" == "true" && "${INPUT_AUTH_INTERNET}" == "true" ]]; then
-            PUSH_ARGS+=(--authorize-internet)
-          fi
-          python3 scripts/ci/kaggle_notebook_sync.py push "${PUSH_ARGS[@]}"

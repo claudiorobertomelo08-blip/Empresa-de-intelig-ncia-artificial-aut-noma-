@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "sync_id": "2026-12-29-initial-no-run-v1",
+  "authorized": true,
+  "kaggle_owner": "claudiorobertomelo",
+  "kernel_slug": "notebook47bff6217d",
+  "notebook_path": "kaggle_worker/notebooks/kaggle_worker_live_demo.ipynb",
+  "expected_commit_sha": "cfa75ee87f51c372f178d43b9b1b5d5933a3b9dc",
+  "expected_notebook_sha256": "e627d364f10746178958b914793a82e46920fb9d94bf2c28ab3181db61e9e4c1",
+  "enable_internet": false,
+  "authorize_internet": false,
+  "enable_gpu": false,
+  "is_private": true,
+  "push_mode": "no_run",
+  "allow_create_new_notebook": false,
+  "auto_run_enabled": false
+}

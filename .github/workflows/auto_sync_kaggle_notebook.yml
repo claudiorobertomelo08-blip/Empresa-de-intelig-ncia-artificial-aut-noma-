@@ -1,0 +1,149 @@
+name: Auto Sync Kaggle Notebook (Authorized, No-Run)
+
+# Sincronização automática e idempotente do notebook EXISTENTE no Kaggle
+# (`claudiorobertomelo/notebook47bff6217d`) orientada por manifesto declarativo
+# (`kaggle_worker/config/kaggle_sync_manifest.json`).
+#
+# Garantias de segurança:
+# - Sem inputs manuais sujeitos a erro de clique em dispositivos móveis.
+# - Gatilho restrito a `push` na branch `main` somente quando um dos arquivos
+#   diretamente ligados à sincronização é alterado (zero disparos em commits alheios).
+# - Zero loops: `permissions: contents: read`, `persist-credentials: false`,
+#   nunca cria commits nem dispara outros workflows.
+# - Proteção contra envios duplicados: `concurrency` serializada + chave de
+#   idempotência em cache (`actions/cache`) gravada apenas após sucesso real.
+# - Trava anti-criação: revalida `owner/slug` via `kaggle kernels list --mine`
+#   antes de qualquer `kaggle kernels push`.
+# - Internet e GPU obrigatoriamente desativadas (`false`); envio sempre com `--no-run`.
+# - CLI oficial fixada (`kaggle==2.2.6`) com verificação SHA-256 da wheel.
+# - Nunca exibe, copia ou grava tokens/senhas/Secrets.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "kaggle_worker/config/kaggle_sync_manifest.json"
+      - "kaggle_worker/notebooks/kaggle_worker_live_demo.ipynb"
+      - "scripts/ci/kaggle_notebook_sync.py"
+      - ".github/workflows/auto_sync_kaggle_notebook.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-sync-kaggle-notebook
+  cancel-in-progress: false
+
+jobs:
+  auto_sync:
+    name: Auto-sync existing Kaggle notebook (--no-run)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      KAGGLE_CLI_VERSION: "2.2.6"
+      KAGGLE_CLI_WHEEL_SHA256: "71dd551e44b85a7fb0e763dc094d262bdc1fcfb9a9df40c667f38e789eab2cbc"
+      MANIFEST_PATH: "kaggle_worker/config/kaggle_sync_manifest.json"
+      RECEIPT_DIR: ".kaggle-sync-receipt"
+
+    steps:
+      - name: Checkout repository (read-only, no persisted token)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+          architecture: x64
+
+      - name: Validate manifest, notebook, and compute idempotency key
+        id: manifest
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/kaggle_notebook_sync.py validate-manifest \
+            --manifest "${MANIFEST_PATH}" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Restore idempotency receipt cache
+        id: receipt_cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .kaggle-sync-receipt
+          key: kaggle-sync-done-${{ steps.manifest.outputs.idempotency_key }}
+
+      - name: Log effective non-sensitive parameters
+        env:
+          SYNC_ID: ${{ steps.manifest.outputs.sync_id }}
+          KERNEL_ID: ${{ steps.manifest.outputs.kernel_id }}
+          EXPECTED_SHA: ${{ steps.manifest.outputs.expected_commit_sha }}
+          NB_SHA256: ${{ steps.manifest.outputs.notebook_sha256 }}
+          IDEM_KEY: ${{ steps.manifest.outputs.idempotency_key }}
+          CACHE_HIT: ${{ steps.receipt_cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Auto Sync Kaggle Notebook (No-Run)"
+            echo "- **Modo:** \`auto_push_manifest_no_run\`"
+            echo "- **sync_id:** \`${SYNC_ID}\`"
+            echo "- **kernel_id:** \`${KERNEL_ID}\`"
+            echo "- **expected_commit_sha:** \`${EXPECTED_SHA}\`"
+            echo "- **notebook_sha256:** \`${NB_SHA256}\`"
+            echo "- **idempotency_key:** \`${IDEM_KEY}\`"
+            echo "- **enable_internet:** \`false\` (travado)"
+            echo "- **enable_gpu:** \`false\` (travado)"
+            echo "- **push_mode:** \`no_run\` (travado)"
+            echo "- **already_synced_cache_hit:** \`${CACHE_HIT:-false}\`"
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Skip duplicate sync (already pushed for this idempotency key)
+        if: ${{ steps.receipt_cache.outputs.cache-hit == 'true' }}
+        run: |
+          echo "status=skipped_already_synced"
+          echo "Nenhuma escrita realizada: este manifesto e SHA-256 já foram sincronizados anteriormente." | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Install pinned Kaggle CLI (SHA-256 verified wheel, no auto-upgrade)
+        if: ${{ steps.receipt_cache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/kaggle_whl
+          python3 -m pip download --quiet --only-binary=:all: --no-deps \
+            "kaggle==${KAGGLE_CLI_VERSION}" -d /tmp/kaggle_whl
+          WHEEL_FILE="/tmp/kaggle_whl/kaggle-${KAGGLE_CLI_VERSION}-py3-none-any.whl"
+          test -f "${WHEEL_FILE}"
+          echo "${KAGGLE_CLI_WHEEL_SHA256}  ${WHEEL_FILE}" | sha256sum -c -
+          python3 -m pip install --quiet --no-cache-dir --no-build-isolation \
+            "${WHEEL_FILE}"
+          INSTALLED_VER="$(python3 -c 'import importlib.metadata; print(importlib.metadata.version("kaggle"))')"
+          echo "kaggle_cli_installed_version=${INSTALLED_VER}"
+          test "${INSTALLED_VER}" = "${KAGGLE_CLI_VERSION}"
+
+      - name: Verify existing notebook ownership and push with --no-run
+        id: push
+        if: ${{ steps.receipt_cache.outputs.cache-hit != 'true' }}
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set +x
+          set -euo pipefail
+          python3 scripts/ci/kaggle_notebook_sync.py push-manifest \
+            --manifest "${MANIFEST_PATH}" \
+            --bundle-dir /tmp/kaggle_bundle \
+            --receipt-path "${RECEIPT_DIR}/receipt.json" \
+            --execute-push \
+            --authorize-kaggle-write
+
+      - name: Save idempotency receipt cache (only after confirmed push success)
+        if: ${{ steps.receipt_cache.outputs.cache-hit != 'true' && steps.push.outcome == 'success' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .kaggle-sync-receipt
+          key: kaggle-sync-done-${{ steps.manifest.outputs.idempotency_key }}
