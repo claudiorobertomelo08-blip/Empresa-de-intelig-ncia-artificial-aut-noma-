@@ -196,6 +196,14 @@ class TestLiveKaggleReadiness(unittest.TestCase):
             "DONE",
             "FAIL",
             "lease_id",
+            "PINNED_COMMIT_SHA = 'cfa75ee87f51c372f178d43b9b1b5d5933a3b9dc'",
+            "RUN_SYSTEM_INSTALL = False",
+            "RUN_PYTHON_INSTALL = False",
+            "ALLOW_UNLOCKED_REQUIREMENTS_INSTALL = False",
+            "RUN_DISPLAY_CHECK = False",
+            "RUN_GATEWAY_PROBE = False",
+            "RUN_LIVE_WORKER = False",
+            "ALLOW_LIVE_EXECUTION = False",
         ):
             self.assertIn(required, raw)
 

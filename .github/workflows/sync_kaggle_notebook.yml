@@ -1,0 +1,105 @@
+name: Sync Kaggle Notebook (Manual, No-Run)
+
+# Sincronização automatizada do notebook oficial para a conta Kaggle existente
+# usando a API oficial (`kaggle kernels push --no-run`), preservando a identidade
+# de `notebook47bff6217d`.
+#
+# Garantias de segurança:
+# - Disparo exclusivamente manual (`workflow_dispatch`).
+# - Dry-run por padrão (`push_to_kaggle=false`).
+# - Sempre utiliza `--no-run`: nunca executa o notebook no Kaggle.
+# - Nunca altera Secrets do Kaggle nem abre túnel Cloudflare.
+# - Permissão mínima no GitHub (`contents: read`, `persist-credentials: false`).
+
+on:
+  workflow_dispatch:
+    inputs:
+      kaggle_owner:
+        description: "Username Kaggle dono do notebook (ex.: claudioroberto)"
+        type: string
+        required: true
+      kernel_slug:
+        description: "Slug do notebook existente a atualizar"
+        type: string
+        required: true
+        default: "notebook47bff6217d"
+      expected_commit_sha:
+        description: "Commit SHA fixo esperado (40 hex)"
+        type: string
+        required: true
+        default: "cfa75ee87f51c372f178d43b9b1b5d5933a3b9dc"
+      enable_internet:
+        description: "Habilitar Internet nos metadados do notebook (desativado por padrão)"
+        type: boolean
+        required: true
+        default: false
+      push_to_kaggle:
+        description: "AUTORIZAÇÃO EXPLÍCITA: enviar notebook atualizado via API Kaggle (--no-run)"
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-kaggle-notebook-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Validate & optionally push notebook (--no-run)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout repository (read-only, no persisted token)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+          architecture: x64
+
+      - name: Validate hardened notebook and prepare staging bundle (dry-run)
+        env:
+          INPUT_OWNER: ${{ inputs.kaggle_owner }}
+          INPUT_SLUG: ${{ inputs.kernel_slug }}
+          INPUT_SHA: ${{ inputs.expected_commit_sha }}
+          INPUT_INTERNET: ${{ inputs.enable_internet }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "${INPUT_INTERNET}" == "true" ]]; then
+            EXTRA_ARGS+=(--enable-internet)
+          fi
+          python3 scripts/ci/kaggle_notebook_sync.py validate --expected-sha "${INPUT_SHA}"
+          python3 scripts/ci/kaggle_notebook_sync.py prepare \
+            --out-dir /tmp/kaggle_bundle \
+            --owner "${INPUT_OWNER}" \
+            --slug "${INPUT_SLUG}" \
+            --expected-sha "${INPUT_SHA}" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Push updated notebook to Kaggle (--no-run, explicit authorization only)
+        if: ${{ inputs.push_to_kaggle == true }}
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set +x
+          set -euo pipefail
+          pip install --quiet kaggle
+          python3 scripts/ci/kaggle_notebook_sync.py push \
+            --bundle-dir /tmp/kaggle_bundle \
+            --execute-push \
+            --authorize-kaggle-write
