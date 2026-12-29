@@ -65,7 +65,14 @@ jobs:
       - name: Install Node.js dependencies from existing package.json and expose tsx in PATH
         run: |
           set -euo pipefail
-          npm install --no-audit --no-fund --no-package-lock
+          # Em checkout limpo `dist/` não existe (.gitignore), portanto `server.ts` executa
+          # `await import('vite')` e carrega `vite.config.ts` (`@vitejs/plugin-react`,
+          # `@tailwindcss/vite`) mesmo com NODE_ENV=production nos testes de `gateway_bridge`.
+          # Usamos `--legacy-peer-deps` exclusivamente neste runner descartável porque
+          # `vite@8.4.6` declara peerOptional `esbuild@^0.27.0 || ^0.28.0` enquanto o
+          # `package.json` fixa `esbuild@^0.25.0`, gerando ERESOLVE no npm 10 sem flag.
+          # Não altera `package.json`, não gera lockfile fictício e não força instalações.
+          npm install --no-audit --no-fund --no-package-lock --legacy-peer-deps
           echo "${GITHUB_WORKSPACE}/node_modules/.bin" >> "${GITHUB_PATH}"
 
       - name: Verify runtime tool availability (tsx, node, python, openssl, express, dotenv, vite)
@@ -79,8 +86,9 @@ jobs:
             echo "openssl=$(openssl version)"
             echo "tsx_path=$(command -v tsx)"
             echo "tsx_version=$(tsx --version)"
+            node --input-type=module -e "import { createRequire } from 'node:module'; const r = createRequire(import.meta.url); console.log('resolved_versions=' + JSON.stringify({ express: r('express/package.json').version, dotenv: r('dotenv/package.json').version, tsx: r('tsx/package.json').version, vite: r('vite/package.json').version, esbuild: r('esbuild/package.json').version }));"
           } | tee "${EVIDENCE_DIR}/runtime_tools.txt"
-          node --input-type=module -e "import 'express'; import 'dotenv'; import 'vite'; console.log('node_deps_ok=true')"
+          node --input-type=module -e "import 'express'; import 'dotenv'; import 'vite'; import '@vitejs/plugin-react'; import '@tailwindcss/vite'; console.log('node_deps_ok=true')"
 
       - name: Run bash syntax checks on worker scripts
         run: |
