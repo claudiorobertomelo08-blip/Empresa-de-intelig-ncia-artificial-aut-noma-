@@ -75,24 +75,33 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _strip_input(value: str) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip()
+
+
 def validate_kaggle_id(owner: str, slug: str) -> str:
-    if not _KAGGLE_OWNER_RE.match(owner):
+    clean_owner = _strip_input(owner)
+    clean_slug = _strip_input(slug)
+    if not _KAGGLE_OWNER_RE.match(clean_owner):
         raise ValueError(
             "Owner Kaggle inválido. Use letras minúsculas, dígitos e hífens (sem espaços ou underscores)."
         )
-    if not _KAGGLE_SLUG_RE.match(slug):
+    if not _KAGGLE_SLUG_RE.match(clean_slug):
         raise ValueError(
             "Slug Kaggle inválido. Use apenas letras minúsculas, dígitos e hífens (ex.: notebook47bff6217d)."
         )
-    return f"{owner}/{slug}"
+    return f"{clean_owner}/{clean_slug}"
 
 
 def parse_kaggle_id(kernel_id: str) -> tuple[str, str]:
-    if not isinstance(kernel_id, str) or kernel_id.count("/") != 1:
+    clean_id = _strip_input(kernel_id)
+    if not clean_id or clean_id.count("/") != 1:
         raise ValueError("Identificador Kaggle inválido (esperado 'owner/slug').")
-    owner, slug = kernel_id.split("/", 1)
-    validate_kaggle_id(owner, slug)
-    return owner, slug
+    owner, slug = clean_id.split("/", 1)
+    clean_owner, clean_slug = validate_kaggle_id(owner, slug).split("/", 1)
+    return clean_owner, clean_slug
 
 
 def _extract_top_level_assignments(tree: ast.Module) -> dict[str, Any]:
@@ -145,10 +154,11 @@ def validate_notebook(notebook_path: Path, expected_sha: str | None = None) -> d
             errors.append(f"Padrão inseguro: {flag} deve ser False (encontrado {assignments[flag]!r}).")
 
     pinned_sha = assignments.get("PINNED_COMMIT_SHA")
+    clean_expected_sha = _strip_input(expected_sha) if expected_sha is not None else None
     if not isinstance(pinned_sha, str) or not _SHA40_RE.match(pinned_sha):
         errors.append("PINNED_COMMIT_SHA ausente ou inválido (esperados 40 hex minúsculos).")
-    elif expected_sha and pinned_sha != expected_sha:
-        errors.append(f"PINNED_COMMIT_SHA ({pinned_sha}) difere do esperado ({expected_sha}).")
+    elif clean_expected_sha and (not _SHA40_RE.match(clean_expected_sha) or pinned_sha != clean_expected_sha):
+        errors.append(f"PINNED_COMMIT_SHA ({pinned_sha}) difere do esperado ({clean_expected_sha}).")
 
     return {
         "valid": len(errors) == 0,
@@ -286,14 +296,16 @@ def verify_existing_kernel(
     Bloqueia fail-closed em qualquer divergência, ausência, falha de rede ou saída ambígua.
     Nunca revela stdout/stderr bruto que possa conter dados sensíveis.
     """
-    expected_id = validate_kaggle_id(expected_owner, expected_slug)
+    clean_owner = _strip_input(expected_owner)
+    clean_slug = _strip_input(expected_slug)
+    expected_id = validate_kaggle_id(clean_owner, clean_slug)
     cmd = [
         "kaggle",
         "kernels",
         "list",
         "--mine",
         "--search",
-        expected_slug,
+        clean_slug,
         "--page-size",
         "50",
         "--csv",
@@ -381,7 +393,7 @@ def verify_existing_kernel(
         }
 
     same_slug_other_owner = [
-        r for r in refs if "/" in r and r.split("/", 1)[1] == expected_slug and r.split("/", 1)[0] != expected_owner
+        r for r in refs if "/" in r and r.split("/", 1)[1] == clean_slug and r.split("/", 1)[0] != clean_owner
     ]
     if same_slug_other_owner:
         return {
@@ -446,7 +458,10 @@ def push_bundle(
             "reason": str(exc),
         }
 
-    if expected_slug and meta_slug != expected_slug:
+    clean_expected_slug = _strip_input(expected_slug) if expected_slug is not None else ""
+    clean_expected_owner = _strip_input(expected_owner) if expected_owner is not None else None
+
+    if clean_expected_slug and meta_slug != clean_expected_slug:
         return {
             "pushed": False,
             "push_attempted": False,
@@ -454,7 +469,7 @@ def push_bundle(
             "reason": "Slug em kernel-metadata.json difere do slug esperado; operação interrompida.",
         }
 
-    if expected_owner is not None and meta_owner != expected_owner:
+    if clean_expected_owner is not None and meta_owner != clean_expected_owner:
         return {
             "pushed": False,
             "push_attempted": False,

@@ -387,6 +387,89 @@ class TestKaggleNotebookSync(unittest.TestCase):
         self.assertFalse(payload["write_attempted"])
         self.assertEqual(payload["status"], "blocked_missing_credentials")
 
+    def test_outer_whitespace_trimmed_without_weakening_validation(self) -> None:
+        # 1. Trailing/leading whitespace stripped cleanly before validation.
+        self.assertEqual(
+            sync.validate_kaggle_id("  claudiorobertomelo ", "\tnotebook47bff6217d  "),
+            "claudiorobertomelo/notebook47bff6217d",
+        )
+        val_ok = sync.validate_notebook(
+            sync.DEFAULT_NOTEBOOK,
+            expected_sha=f"  {sync.DEFAULT_PINNED_SHA}\n",
+        )
+        self.assertTrue(val_ok["valid"], f"Erros inesperados: {val_ok['errors']}")
+
+        # 2. Internal whitespace, uppercase, underscores, empty, or malformed SHAs stay rejected.
+        for bad_owner, bad_slug in (
+            ("claudio roberto", "notebook47bff6217d"),
+            ("Claudiorobertomelo", "notebook47bff6217d"),
+            ("claudio_roberto", "notebook47bff6217d"),
+            ("   ", "notebook47bff6217d"),
+            ("claudiorobertomelo", "notebook 47bff6217d"),
+            ("claudiorobertomelo", "notebook_47bff6217d"),
+            ("claudiorobertomelo", "   "),
+        ):
+            with self.assertRaises(ValueError):
+                sync.validate_kaggle_id(bad_owner, bad_slug)
+
+        for bad_sha in (
+            f"{sync.DEFAULT_PINNED_SHA} extra",
+            f" {sync.DEFAULT_PINNED_SHA[:-1]} ",
+            f" {sync.DEFAULT_PINNED_SHA.upper()} ",
+        ):
+            res_bad_sha = sync.validate_notebook(sync.DEFAULT_NOTEBOOK, expected_sha=bad_sha)
+            self.assertFalse(res_bad_sha["valid"], f"SHA inválido deveria falhar: {bad_sha!r}")
+
+        # 3. prepare_bundle, verify_existing_kernel and push_bundle all normalize outer whitespace consistently.
+        with tempfile.TemporaryDirectory(prefix="eda_strip_") as tmp:
+            bundle = Path(tmp) / "bundle"
+            manifest = sync.prepare_bundle(
+                notebook_path=sync.DEFAULT_NOTEBOOK,
+                out_dir=bundle,
+                owner="claudiorobertomelo ",
+                slug=" notebook47bff6217d ",
+                expected_sha=f" {sync.DEFAULT_PINNED_SHA} ",
+            )
+            self.assertEqual(manifest["kernel_id"], "claudiorobertomelo/notebook47bff6217d")
+            meta = json.loads((bundle / "kernel-metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["id"], "claudiorobertomelo/notebook47bff6217d")
+
+            seen_cmds: list[list[str]] = []
+
+            def ok_runner(cmd: list[str], **kw) -> subprocess.CompletedProcess[str]:
+                seen_cmds.append(cmd)
+                if cmd[:3] == ["kaggle", "kernels", "list"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout="ref,title,author\nclaudiorobertomelo/notebook47bff6217d,EDA,claudiorobertomelo\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+            ver = sync.verify_existing_kernel(
+                expected_owner=" claudiorobertomelo ",
+                expected_slug=" notebook47bff6217d ",
+                runner=ok_runner,
+            )
+            self.assertTrue(ver["verified"])
+            self.assertEqual(ver["matched_id"], "claudiorobertomelo/notebook47bff6217d")
+            self.assertEqual(seen_cmds[0][seen_cmds[0].index("--search") + 1], "notebook47bff6217d")
+
+            pushed = sync.push_bundle(
+                bundle_dir=bundle,
+                execute_push=True,
+                authorize_kaggle_write=True,
+                expected_owner=" claudiorobertomelo ",
+                expected_slug=" notebook47bff6217d ",
+                env={"KAGGLE_API_TOKEN": "KGAT_dummy_local_unit_test_only"},
+                runner=ok_runner,
+                which_fn=lambda _: "/usr/bin/kaggle",
+            )
+            self.assertTrue(pushed["pushed"])
+            self.assertEqual(pushed["status"], "pushed_no_run_ok")
+            self.assertIn("--no-run", seen_cmds[-1])
+
 
 if __name__ == "__main__":
     unittest.main()
