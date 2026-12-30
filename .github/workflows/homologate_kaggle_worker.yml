@@ -31,13 +31,20 @@ on:
       - "scripts/ci/**"
       - "package.json"
       - ".github/workflows/homologate_kaggle_worker.yml"
+  workflow_call:
+    inputs:
+      checkout_ref:
+        description: "Commit SHA exato a homologar (vazio = SHA do evento)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: homologate-kaggle-worker-main
-  cancel-in-progress: false
+  group: homologate-kaggle-worker-${{ github.event.pull_request.number || inputs.checkout_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   homologate:
@@ -55,6 +62,7 @@ jobs:
       - name: Checkout target commit (read-only, no persisted token)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
           fetch-depth: 1
           persist-credentials: false
 

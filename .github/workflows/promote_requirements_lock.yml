@@ -32,6 +32,11 @@ concurrency:
 jobs:
   promote:
     name: Open PR with exact verified requirements.lock
+    outputs:
+      status: ${{ steps.create_pr.outputs.status }}
+      branch: ${{ steps.create_pr.outputs.branch }}
+      head_sha: ${{ steps.create_pr.outputs.head_sha }}
+      pr_number: ${{ steps.create_pr.outputs.pr_number }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     env:
@@ -123,6 +128,33 @@ jobs:
           REPO: ${{ github.repository }}
           BASE_BRANCH: main
           TARGET_PATH: kaggle_worker/requirements.lock
+        id: create_pr
         run: |
           set -euo pipefail
           bash scripts/ci/promote_requirements_lock.sh
+
+  # Homologação automática do commit exato da PR, na mesma execução.
+  # PRs criadas com GITHUB_TOKEN geram runs pull_request em estado
+  # approval-required (regra anti-loop do GitHub); estes jobs reutilizáveis
+  # rodam sem aprovação repetida, só com contents: read e sem secrets.
+  # Não aprovam a própria alteração: merge continua decisão humana.
+  homologate_pr_offline:
+    name: Auto homologation (offline) on PR head
+    needs: promote
+    if: needs.promote.outputs.head_sha != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/homologate_kaggle_worker.yml
+    with:
+      checkout_ref: ${{ needs.promote.outputs.head_sha }}
+
+  homologate_pr_runtime:
+    name: Auto homologation (runtime H2/H3/H4) on PR head
+    needs: promote
+    if: needs.promote.outputs.head_sha != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/homologate_kaggle_worker_runtime.yml
+    with:
+      checkout_ref: ${{ needs.promote.outputs.head_sha }}
+      regenerate_lock: false
