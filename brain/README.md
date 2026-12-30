@@ -1,0 +1,95 @@
+# Cérebro Operacional — OpenCode + Ollama (Qwen3-1.7B)
+
+Arquitetura oficial da **Empresa Digital Autônoma**:
+
+- **OpenCode**: único cérebro central e coordenador (`opencode.json`).
+- **Ollama + Qwen3-1.7B**: modelo local inicial (`brain/ollama/Modelfile.qwen3-1.7b-32k`, `num_ctx 32768`).
+- **Memória episódica provisória**: Markdown local compatível com MemSearch (`brain/memory.py`).
+- **MemSearch vetorial / Graphiti**: apenas contratos preparados; **não instalados nem operacionais** neste repositório.
+- **Segurança**: HTTP permitido somente em loopback (`127.0.0.1` / `localhost` / `::1`). Conexões remotas exigem **HTTPS**, mesmo com `OPENCODE_ALLOW_REMOTE=1` ou `OLLAMA_ALLOW_REMOTE=1`.
+
+## Requisitos mínimos de hardware
+
+| Perfil | RAM / VRAM | Disco livre | Observação |
+|---|---:|---:|---|
+| Mínimo experimental (8K ctx) | ~4 GB (ideal 6–8 GB) | >= 4 GB | `qwen3:1.7b` (`Q4_K_M`, ~1.4 GB em disco). |
+| Recomendado (`num_ctx 32768`) | **>= 8 GB RAM** | >= 6 GB | Necessário para schemas/instruções do OpenCode sem truncar contexto. |
+
+GPU NVIDIA é opcional para `Qwen3-1.7B`; em CPU moderna o modelo responde com latência maior.
+
+## 1. Diagnóstico somente leitura (não altera a máquina)
+
+Esses scripts **não instalam programas, não baixam modelos, não iniciam serviços e não modificam configurações**.
+
+### Linux / macOS
+
+```bash
+# Somente pré-requisitos e saúde dos serviços
+bash brain/scripts/check_brain_runtime.sh
+
+# Incluir 1 mensagem real e segura ao OpenCode (somente após iniciar os serviços)
+bash brain/scripts/check_brain_runtime.sh --live-chat
+```
+
+### Windows (PowerShell)
+
+```powershell
+# Somente pré-requisitos e saúde dos serviços
+powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1
+
+# Incluir 1 mensagem real e segura ao OpenCode (somente após iniciar os serviços)
+powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1 -LiveChat
+```
+
+Código de saída `0` indica conversa real verificada ponta a ponta confirmando `ollama` + modelo Qwen esperado. Código `10` indica serviço offline, modelo ausente ou modelo não verificado.
+
+## 2. Preparação manual na máquina do fundador (quando autorizado)
+
+Estes comandos **não são executados automaticamente** pelo repositório:
+
+### Linux / macOS
+
+```bash
+# 1) Inspecionar sem alterar nada (padrão seguro: DRY_RUN=1)
+DRY_RUN=1 bash brain/scripts/setup_local_brain.sh
+
+# 2) Em terminal 1, iniciar Ollama local (após instalação manual oficial)
+ollama serve
+
+# 3) Em terminal 2, baixar o modelo base e criar a variante 32k
+ollama pull qwen3:1.7b
+ollama create qwen3-1.7b-32k -f brain/ollama/Modelfile.qwen3-1.7b-32k
+
+# 4) Em terminal 3, iniciar OpenCode server somente em loopback
+opencode serve --hostname 127.0.0.1 --port 4096
+
+# 5) Validar ponta a ponta
+bash brain/scripts/check_brain_runtime.sh --live-chat
+```
+
+### Windows (PowerShell)
+
+```powershell
+# 1) Em terminal 1, iniciar Ollama local (após instalação manual oficial)
+ollama serve
+
+# 2) Em terminal 2, baixar o modelo base e criar a variante 32k
+ollama pull qwen3:1.7b
+ollama create qwen3-1.7b-32k -f brain\ollama\Modelfile.qwen3-1.7b-32k
+
+# 3) Em terminal 3, iniciar OpenCode server somente em loopback
+opencode serve --hostname 127.0.0.1 --port 4096
+
+# 4) Validar ponta a ponta
+powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1 -LiveChat
+```
+
+## 3. Semântica honesta dos estados na interface
+
+- **Serviços indisponíveis**: nem Ollama nem OpenCode responderam.
+- **OpenCode disponível**: somente o OpenCode respondeu (Ollama offline ou modelo ausente).
+- **Ollama disponível**: somente o Ollama respondeu (OpenCode offline).
+- **Qwen confirmado**: Ollama e OpenCode responderam e o modelo Qwen existe no Ollama, mas a conversa ponta a ponta ainda **não** foi comprovada.
+- **Modelo não verificado**: o OpenCode respondeu de verdade, mas os metadados não confirmam `ollama` + Qwen esperado (ou reportam outro provedor/modelo).
+- **Conversa real concluída**: o OpenCode respondeu de verdade confirmando provedor `ollama` e modelo Qwen esperado.
+- **Falha de comunicação**: erro de rede, timeout, `401/403`, redirecionamento bloqueado, HTTP remoto recusado ou resposta inválida.

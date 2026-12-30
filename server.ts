@@ -951,7 +951,7 @@ async function runPythonCliJson(
 }
 
 const ALLOWED_MODULE_COMMANDS: Record<'brain.cli' | 'commerce.cli', ReadonlySet<string>> = {
-  'brain.cli': new Set(['status', 'chat', 'list-episodes', 'add-episode']),
+  'brain.cli': new Set(['status', 'diagnose', 'chat', 'list-episodes', 'add-episode']),
   'commerce.cli': new Set([
     'overview',
     'add-offer',
@@ -1855,6 +1855,29 @@ async function bootstrap() {
         ok: false,
         error_code: 'brain_status_failed',
         message: redactServerText(err instanceof Error ? err.message : 'Falha ao verificar cérebro.'),
+      });
+    }
+  });
+
+  app.post('/api/brain/diagnose', async (req: Request, res: Response) => {
+    const raw = asPlainObject(req.body);
+    const payload = {
+      include_live_chat: raw.include_live_chat === true,
+    };
+    try {
+      const { exitCode, data } = await runModuleCliJson(
+        'brain.cli',
+        'diagnose',
+        payload,
+        buildBrainChildEnv(),
+        payload.include_live_chat ? 40_000 : 15_000,
+      );
+      res.status(exitCode === 0 ? 200 : safeHttpErrorStatus(data.status_code, 503)).json(data);
+    } catch (err) {
+      res.status(503).json({
+        ok: false,
+        error_code: 'brain_diagnose_failed',
+        message: redactServerText(err instanceof Error ? err.message : 'Falha ao diagnosticar cérebro.'),
       });
     }
   });

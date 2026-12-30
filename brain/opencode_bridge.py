@@ -14,6 +14,8 @@ import base64
 import ipaddress
 import json
 import os
+import platform
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -260,12 +262,12 @@ def _extract_opencode_reply(data: Any) -> str:
         parts = data.get("parts")
         if isinstance(parts, list):
             texts = [
-                str(p.get("text", ""))
+                p["text"].strip()
                 for p in parts
-                if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
+                if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str) and p["text"].strip()
             ]
             if texts:
-                return "\n".join(texts).strip()
+                return "\n".join(texts)
         for key in ("content", "text", "response"):
             val = data.get(key)
             if isinstance(val, str) and val.strip():
@@ -324,22 +326,101 @@ def _extract_opencode_model_metadata(data: Any) -> tuple[str | None, str | None]
     return provider, model
 
 
-def _is_expected_ollama_qwen_model(provider: str | None, model: str | None) -> bool:
+def _classify_ollama_qwen_model(
+    provider: str | None,
+    model: str | None,
+    *,
+    target_model: str = DEFAULT_TARGET_MODEL,
+    fallback_model: str = DEFAULT_FALLBACK_MODEL,
+) -> tuple[bool, str]:
+    """Classifica metadados reportados pelo OpenCode sem jamais presumir o modelo.
+
+    Retorna `(model_verified, model_check_outcome)`:
+    - `"confirmed_qwen"`: provedor `ollama` + modelo esperado confirmados.
+    - `"different_model"`: metadados presentes, mas divergentes do esperado.
+    - `"insufficient_metadata"`: API nao informou provedor e/ou modelo suficientes.
+    """
     if not provider or not model:
-        return False
+        return False, "insufficient_metadata"
     prov_norm = provider.strip().lower()
     if prov_norm != "ollama":
-        return False
+        return False, "different_model"
     model_norm = model.strip().lower()
     expected = {
-        DEFAULT_TARGET_MODEL.lower(),
-        DEFAULT_FALLBACK_MODEL.lower(),
-        f"ollama/{DEFAULT_TARGET_MODEL.lower()}",
-        f"ollama/{DEFAULT_FALLBACK_MODEL.lower()}",
+        target_model.strip().lower(),
+        fallback_model.strip().lower(),
+        f"ollama/{target_model.strip().lower()}",
+        f"ollama/{fallback_model.strip().lower()}",
     }
-    if model_norm in expected:
-        return True
-    return any(model_norm.startswith(f"{exp}:") for exp in expected)
+    if model_norm in expected or any(model_norm.startswith(f"{exp}:") for exp in expected):
+        return True, "confirmed_qwen"
+    return False, "different_model"
+
+
+def _detect_total_ram_mb() -> int | None:
+    """Detecta RAM total de forma somente leitura e sem subprocesso."""
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) // 1024
+        if hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+                return (pages * page_size) // (1024 * 1024)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def inspect_system_prerequisites(base_dir: str | Path | None = None) -> dict[str, Any]:
+    """Verifica pre-requisitos do ambiente sem instalar, baixar ou alterar nada."""
+    root = Path(base_dir).resolve() if base_dir else _REPO_ROOT
+    ram_total_mb = _detect_total_ram_mb()
+    disk_free_mb: int | None = None
+    try:
+        usage = shutil.disk_usage(root)
+        disk_free_mb = int(usage.free // (1024 * 1024))
+    except OSError:
+        disk_free_mb = None
+
+    ollama_bin = shutil.which("ollama")
+    opencode_bin = shutil.which("opencode")
+    warnings: list[str] = []
+    if ram_total_mb is not None and ram_total_mb < 8192:
+        warnings.append(
+            f"RAM detectada ({ram_total_mb} MB) abaixo dos 8192 MB recomendados para Qwen3-1.7B com num_ctx=32768 "
+            "(contexto 8K pode operar com ~3.4 GB RAM)."
+        )
+    if disk_free_mb is not None and disk_free_mb < 4096:
+        warnings.append(
+            f"Espaco livre em disco ({disk_free_mb} MB) abaixo dos 4096 MB recomendados."
+        )
+    if not ollama_bin:
+        warnings.append("Binario 'ollama' nao encontrado no PATH deste ambiente.")
+    if not opencode_bin:
+        warnings.append("Binario 'opencode' nao encontrado no PATH deste ambiente.")
+
+    return {
+        "os": platform.system(),
+        "os_release": platform.release(),
+        "arch": platform.machine(),
+        "python_version": platform.python_version(),
+        "ram_total_mb": ram_total_mb,
+        "ram_recommended_mb": 8192,
+        "ram_meets_32k_recommendation": (ram_total_mb >= 8192) if ram_total_mb is not None else None,
+        "disk_free_mb": disk_free_mb,
+        "disk_recommended_mb": 4096,
+        "ollama_binary_found": bool(ollama_bin),
+        "opencode_binary_found": bool(opencode_bin),
+        "opencode_config_exists": (root / "opencode.json").is_file(),
+        "modelfile_exists": (root / "brain" / "ollama" / "Modelfile.qwen3-1.7b-32k").is_file(),
+        "warnings": warnings,
+    }
 
 
 class OpenCodeBrainClient:
@@ -455,22 +536,30 @@ class OpenCodeBrainClient:
             )
             reply_text = redact_text(_extract_opencode_reply(data))
             provider_reported, model_reported = _extract_opencode_model_metadata(data)
-            model_verified = _is_expected_ollama_qwen_model(provider_reported, model_reported)
+            expected_target = os.environ.get("OLLAMA_MODEL") or DEFAULT_TARGET_MODEL
+            model_verified, model_check_outcome = _classify_ollama_qwen_model(
+                provider_reported,
+                model_reported,
+                target_model=expected_target,
+                fallback_model=DEFAULT_FALLBACK_MODEL,
+            )
             if model_verified:
                 verification_status = "verified_end_to_end_qwen"
                 verification_detail = (
-                    f"OpenCode respondeu confirmando provedor '{provider_reported}' e modelo '{model_reported}'."
+                    f"Conversa real concluida: OpenCode confirmou provedor '{provider_reported}' "
+                    f"e modelo '{model_reported}'."
                 )
-            elif provider_reported or model_reported:
+            elif model_check_outcome == "different_model":
                 verification_status = "opencode_responded_model_unverified"
                 verification_detail = (
                     f"OpenCode respondeu, mas reportou provedor='{provider_reported or 'ausente'}' / "
-                    f"modelo='{model_reported or 'ausente'}' (nao confirma Ollama + Qwen esperado)."
+                    f"modelo='{model_reported or 'ausente'}' (divergente de Ollama + Qwen esperado)."
                 )
             else:
                 verification_status = "opencode_responded_model_unverified"
                 verification_detail = (
-                    "OpenCode respondeu, mas a API nao confirmou o provedor nem o modelo efetivamente utilizado."
+                    "OpenCode respondeu, mas os metadados retornados sao insuficientes para confirmar "
+                    "o provedor Ollama e o modelo Qwen esperado."
                 )
             return {
                 "ok": True,
@@ -482,6 +571,7 @@ class OpenCodeBrainClient:
                 "provider_reported": provider_reported,
                 "model_reported": model_reported,
                 "model_verified": model_verified,
+                "model_check_outcome": model_check_outcome,
                 "verification_status": verification_status,
                 "verification_detail": verification_detail,
                 "executed_actions": False,
@@ -511,24 +601,23 @@ def build_brain_status(
         # Servicos acessiveis separadamente NAO comprovam que o OpenCode usou Ollama/Qwen.
         connection_state = "services_available_unverified"
         verification_detail = (
-            "OpenCode e Ollama estao acessiveis separadamente e o modelo foi encontrado no Ollama, "
-            "mas a comunicacao ponta a ponta OpenCode -> Ollama -> Qwen ainda nao foi verificada "
-            "por resposta real com metadados confiaveis."
+            "OpenCode e Ollama estao acessiveis separadamente e o modelo Qwen foi confirmado no Ollama, "
+            "mas a conversa ponta a ponta OpenCode -> Ollama -> Qwen ainda nao foi verificada."
         )
     elif oc_health["healthy"] and not has_model:
         connection_state = "opencode_only_model_missing"
         verification_detail = (
-            "OpenCode esta saudavel, mas o modelo Qwen esperado nao esta disponivel no Ollama."
+            "OpenCode esta disponivel, mas o modelo Qwen3-1.7B esperado nao foi encontrado no Ollama."
         )
     elif ol_status["reachable"] and not oc_health["healthy"]:
         connection_state = "ollama_only_opencode_offline"
         verification_detail = (
-            "Ollama esta acessivel, mas o OpenCode server nao respondeu ao healthcheck."
+            "Ollama esta disponivel, mas o OpenCode server nao respondeu ao healthcheck."
         )
     else:
         connection_state = "configured_offline"
         verification_detail = (
-            "OpenCode e Ollama estao offline ou nao instalados neste ambiente."
+            "Servicos indisponiveis: OpenCode e Ollama estao offline ou nao instalados neste ambiente."
         )
 
     return {
@@ -539,6 +628,7 @@ def build_brain_status(
         "real_connection": False,
         "end_to_end_verified": False,
         "model_verified": False,
+        "qwen_confirmed_in_ollama": has_model,
         "verification_detail": verification_detail,
         "paid_external_provider_required": False,
         "simulated_replies_enabled": False,
@@ -549,4 +639,134 @@ def build_brain_status(
             {"id": "planning", "label": "Planejamento", "executes_actions": False},
             {"id": "execution_proposal", "label": "Proposta de execução", "executes_actions": False},
         ],
+    }
+
+
+_DEFAULT_PROBE_PROMPT = (
+    "Responda em uma frase curta apenas com: OK-EDA-RUNTIME. "
+    "Nao execute comandos, nao altere arquivos e nao acione ferramentas."
+)
+
+
+def run_brain_diagnostics(
+    *,
+    include_live_chat: bool = False,
+    probe_prompt: str = _DEFAULT_PROBE_PROMPT,
+    opencode_client: OpenCodeBrainClient | None = None,
+    ollama_client: OllamaClient | None = None,
+) -> dict[str, Any]:
+    """Executa diagnostico completo e nao destrutivo do runtime OpenCode + Ollama + Qwen3-1.7B."""
+    prerequisites = inspect_system_prerequisites()
+    status = build_brain_status(opencode_client=opencode_client, ollama_client=ollama_client)
+
+    oc_healthy = bool(status["opencode"]["healthy"])
+    ol_reachable = bool(status["ollama"]["reachable"])
+    qwen_in_ollama = bool(status["qwen_confirmed_in_ollama"])
+
+    next_steps: list[str] = []
+    if not ol_reachable:
+        next_steps.append("Inicie o Ollama localmente ('ollama serve') e confira http://127.0.0.1:11434/api/tags.")
+    elif not qwen_in_ollama:
+        next_steps.append(
+            "Baixe o modelo local autorizado ('ollama pull qwen3:1.7b') e crie a variante 32k "
+            "('ollama create qwen3-1.7b-32k -f brain/ollama/Modelfile.qwen3-1.7b-32k')."
+        )
+    if not oc_healthy:
+        next_steps.append("Inicie o OpenCode server localmente ('opencode serve --hostname 127.0.0.1 --port 4096').")
+
+    probe_result: dict[str, Any] = {
+        "attempted": False,
+        "ok": False,
+        "error_code": None,
+        "verification_status": "not_attempted",
+        "model_check_outcome": "not_attempted",
+        "provider_reported": None,
+        "model_reported": None,
+        "reply_preview": None,
+        "detail": "Teste de conversa ponta a ponta nao solicitado nesta verificacao (somente leitura).",
+    }
+
+    overall_state = status["connection_state"]
+    end_to_end_verified = False
+    model_verified = False
+    diagnostic_summary = status["verification_detail"]
+
+    if include_live_chat:
+        if not oc_healthy:
+            probe_result.update(
+                {
+                    "attempted": False,
+                    "error_code": status["opencode"]["error_code"] or "opencode_offline",
+                    "verification_status": "communication_failed",
+                    "detail": "OpenCode indisponivel; nao foi possivel enviar o teste ponta a ponta.",
+                }
+            )
+            overall_state = "communication_failed" if ol_reachable else "configured_offline"
+            diagnostic_summary = probe_result["detail"]
+        else:
+            oc = opencode_client or OpenCodeBrainClient(timeout_seconds=30.0)
+            probe_result["attempted"] = True
+            try:
+                live = oc.send_message(message=probe_prompt, mode="conversation")
+                model_verified = bool(live["model_verified"])
+                end_to_end_verified = True
+                overall_state = (
+                    "conversation_verified_qwen"
+                    if model_verified
+                    else "opencode_responded_model_unverified"
+                )
+                diagnostic_summary = str(live["verification_detail"])
+                probe_result.update(
+                    {
+                        "ok": True,
+                        "error_code": None,
+                        "verification_status": live["verification_status"],
+                        "model_check_outcome": live["model_check_outcome"],
+                        "provider_reported": live["provider_reported"],
+                        "model_reported": live["model_reported"],
+                        "reply_preview": str(live["reply"])[:240],
+                        "detail": live["verification_detail"],
+                    }
+                )
+                if not model_verified:
+                    next_steps.append(
+                        "Verifique em opencode.json se o provedor ativo e 'ollama' e o modelo e 'ollama/qwen3-1.7b-32k'."
+                    )
+            except OpenCodeBrainError as exc:
+                overall_state = "communication_failed"
+                diagnostic_summary = f"Falha de comunicacao ao testar conversa real ({exc.error_code}): {exc}"
+                probe_result.update(
+                    {
+                        "ok": False,
+                        "error_code": exc.error_code,
+                        "verification_status": "communication_failed",
+                        "model_check_outcome": "not_attempted",
+                        "detail": str(exc),
+                    }
+                )
+                if exc.error_code == "unauthorized":
+                    next_steps.append("Confira OPENCODE_SERVER_PASSWORD / OPENCODE_SERVER_USERNAME no ambiente privado.")
+                elif exc.error_code == "insecure_remote_scheme":
+                    next_steps.append("Use HTTPS para qualquer conexao remota (HTTP e permitido apenas em loopback local).")
+                elif exc.error_code == "invalid_response":
+                    next_steps.append("Verifique se o OpenCode server esta em versao compativel com /session e /session/{id}/message.")
+                else:
+                    next_steps.append("Confira logs locais do OpenCode server e acessibilidade da porta 11434 (Ollama).")
+    elif oc_healthy and ol_reachable and qwen_in_ollama:
+        next_steps.append(
+            "Execute o diagnostico com teste de conversa real (--live-chat) para comprovar comunicacao ponta a ponta."
+        )
+
+    return {
+        "ok": True,
+        "overall_state": overall_state,
+        "end_to_end_verified": end_to_end_verified,
+        "model_verified": model_verified,
+        "qwen_confirmed_in_ollama": qwen_in_ollama,
+        "simulated_replies_enabled": False,
+        "diagnostic_summary": diagnostic_summary,
+        "prerequisites": prerequisites,
+        "status": status,
+        "probe": probe_result,
+        "next_steps": next_steps,
     }

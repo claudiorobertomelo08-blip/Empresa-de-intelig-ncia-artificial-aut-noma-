@@ -25,6 +25,8 @@ from brain.opencode_bridge import (
     OpenCodeBrainClient,
     OpenCodeBrainError,
     build_brain_status,
+    inspect_system_prerequisites,
+    run_brain_diagnostics,
     validate_service_url,
 )
 
@@ -294,6 +296,174 @@ class TestOpenCodeAndOllamaIntegration(unittest.TestCase):
             offline_oc.send_message(message="teste offline", mode="conversation")
         self.assertEqual(ctx.exception.error_code, "opencode_offline")
 
+    def test_rev15_diagnostics_matrix_all_scenarios(self) -> None:
+        # 1) Pre-requisitos somente leitura
+        pre = inspect_system_prerequisites()
+        self.assertIn("os", pre)
+        self.assertIn("ram_recommended_mb", pre)
+        self.assertEqual(pre["ram_recommended_mb"], 8192)
+
+        # 2) Ambos servicos indisponiveis
+        offline_oc = OpenCodeBrainClient(base_url="http://127.0.0.1:1")
+        offline_ol = OllamaClient(base_url="http://127.0.0.1:1")
+        d_off = run_brain_diagnostics(include_live_chat=False, opencode_client=offline_oc, ollama_client=offline_ol)
+        self.assertEqual(d_off["overall_state"], "configured_offline")
+        self.assertFalse(d_off["end_to_end_verified"])
+        self.assertFalse(d_off["model_verified"])
+        self.assertFalse(d_off["simulated_replies_enabled"])
+
+        # 3) Cenarios HTTP reais em loopback: modelo ausente, diferente, metadados insuficientes, resposta invalida, confirmado
+        state: dict[str, object] = {
+            "models": [],
+            "oc_healthy": True,
+            "reply_mode": "missing_meta",
+        }
+
+        class StubMatrixOllama(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/api/tags":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"models": state["models"]}).encode("utf-8"))
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        class StubMatrixOpenCode(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/global/health":
+                    if state["oc_healthy"]:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"healthy": True, "version": "1.2.3"}).encode("utf-8"))
+                    else:
+                        self.send_response(503)
+                        self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/session":
+                    if state["reply_mode"] == "bad_session":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(json.dumps({}).encode("utf-8"))
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"id": "sess-diag"}).encode("utf-8"))
+                    return
+                if self.path == "/session/sess-diag/message":
+                    rm = state["reply_mode"]
+                    if rm == "empty_reply":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"parts": [{"type": "text", "text": "   "}]}).encode("utf-8"))
+                        return
+                    if rm == "http_500":
+                        self.send_response(500)
+                        self.end_headers()
+                        return
+                    if rm == "missing_meta":
+                        payload = {"parts": [{"type": "text", "text": "OK-EDA-RUNTIME"}]}
+                    elif rm == "different_model":
+                        payload = {
+                            "info": {"providerID": "ollama", "modelID": "llama3:8b"},
+                            "parts": [{"type": "text", "text": "OK-EDA-RUNTIME"}],
+                        }
+                    else:
+                        payload = {
+                            "info": {"providerID": "ollama", "modelID": "qwen3-1.7b-32k"},
+                            "parts": [{"type": "text", "text": "OK-EDA-RUNTIME"}],
+                        }
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(payload).encode("utf-8"))
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        ol_srv, ol_url = _start_stub_server(StubMatrixOllama)
+        oc_srv, oc_url = _start_stub_server(StubMatrixOpenCode)
+        try:
+            ol = OllamaClient(base_url=ol_url, target_model="qwen3-1.7b-32k")
+            oc = OpenCodeBrainClient(base_url=oc_url)
+
+            # Modelo ausente no Ollama com OpenCode saudavel
+            d_missing = run_brain_diagnostics(include_live_chat=False, opencode_client=oc, ollama_client=ol)
+            self.assertEqual(d_missing["overall_state"], "opencode_only_model_missing")
+            self.assertFalse(d_missing["qwen_confirmed_in_ollama"])
+
+            # Somente Ollama disponivel (OpenCode indisponivel)
+            state["models"] = [{"name": "qwen3-1.7b-32k:latest"}]
+            state["oc_healthy"] = False
+            d_oc_down = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
+            self.assertEqual(d_oc_down["overall_state"], "communication_failed")
+            self.assertFalse(d_oc_down["end_to_end_verified"])
+
+            d_ol_only = run_brain_diagnostics(include_live_chat=False, opencode_client=oc, ollama_client=ol)
+            self.assertEqual(d_ol_only["overall_state"], "ollama_only_opencode_offline")
+
+            # Ambos disponiveis sem chat ao vivo -> nao pode declarar conversa concluida
+            state["oc_healthy"] = True
+            d_sep = run_brain_diagnostics(include_live_chat=False, opencode_client=oc, ollama_client=ol)
+            self.assertEqual(d_sep["overall_state"], "services_available_unverified")
+            self.assertTrue(d_sep["qwen_confirmed_in_ollama"])
+            self.assertFalse(d_sep["end_to_end_verified"])
+
+            # Metadados insuficientes
+            state["reply_mode"] = "missing_meta"
+            d_ins = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
+            self.assertEqual(d_ins["overall_state"], "opencode_responded_model_unverified")
+            self.assertTrue(d_ins["end_to_end_verified"])
+            self.assertFalse(d_ins["model_verified"])
+            self.assertEqual(d_ins["probe"]["model_check_outcome"], "insufficient_metadata")
+
+            # Modelo diferente do esperado
+            state["reply_mode"] = "different_model"
+            d_diff = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
+            self.assertEqual(d_diff["overall_state"], "opencode_responded_model_unverified")
+            self.assertFalse(d_diff["model_verified"])
+            self.assertEqual(d_diff["probe"]["model_check_outcome"], "different_model")
+
+            # Resposta vazia / invalida e falha HTTP 500
+            for bad_mode, expected_err in [
+                ("bad_session", "invalid_response"),
+                ("empty_reply", "invalid_response"),
+                ("http_500", "http_error"),
+            ]:
+                state["reply_mode"] = bad_mode
+                d_bad = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
+                self.assertEqual(d_bad["overall_state"], "communication_failed")
+                self.assertFalse(d_bad["end_to_end_verified"])
+                self.assertEqual(d_bad["probe"]["error_code"], expected_err)
+
+            # Conversa real confirmada com Ollama + Qwen3-1.7B
+            state["reply_mode"] = "confirmed"
+            d_ok = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
+            self.assertEqual(d_ok["overall_state"], "conversation_verified_qwen")
+            self.assertTrue(d_ok["end_to_end_verified"])
+            self.assertTrue(d_ok["model_verified"])
+            self.assertEqual(d_ok["probe"]["model_check_outcome"], "confirmed_qwen")
+        finally:
+            oc_srv.shutdown()
+            oc_srv.server_close()
+            ol_srv.shutdown()
+            ol_srv.server_close()
+
 
 class TestMemoryContractsAndStore(unittest.TestCase):
     def test_episodic_markdown_store_dedup_search_and_confinement(self) -> None:
@@ -358,6 +528,15 @@ class TestMemoryContractsAndStore(unittest.TestCase):
                 listed = json.loads(buf2.getvalue())
                 self.assertEqual(len(listed["episodes"]), 1)
                 self.assertFalse(listed["overview"]["persistent_memory_operational"])
+
+                buf3 = io.StringIO()
+                with mock.patch("sys.stdin", io.StringIO('{"include_live_chat": false}')), redirect_stdout(buf3):
+                    rc3 = cli.main(["diagnose"])
+                self.assertEqual(rc3, 0)
+                diag = json.loads(buf3.getvalue())
+                self.assertTrue(diag["ok"])
+                self.assertEqual(diag["overall_state"], "configured_offline")
+                self.assertFalse(diag["end_to_end_verified"])
 
 
 if __name__ == "__main__":

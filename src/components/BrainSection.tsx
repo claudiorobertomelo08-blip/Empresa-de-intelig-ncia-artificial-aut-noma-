@@ -34,6 +34,7 @@ interface BrainStatusResponse {
   real_connection: boolean;
   end_to_end_verified?: boolean;
   model_verified?: boolean;
+  qwen_confirmed_in_ollama?: boolean;
   verification_detail?: string;
   paid_external_provider_required: boolean;
   simulated_replies_enabled: boolean;
@@ -94,10 +95,44 @@ interface ChatEntry {
   timestamp: string;
 }
 
+interface BrainDiagnoseResponse {
+  ok: boolean;
+  overall_state: string;
+  end_to_end_verified: boolean;
+  model_verified: boolean;
+  qwen_confirmed_in_ollama: boolean;
+  diagnostic_summary: string;
+  prerequisites: {
+    os: string;
+    arch: string;
+    python_version: string;
+    ram_total_mb: number | null;
+    ram_recommended_mb: number;
+    disk_free_mb: number | null;
+    ollama_binary_found: boolean;
+    opencode_binary_found: boolean;
+    warnings: string[];
+  };
+  status: BrainStatusResponse;
+  probe: {
+    attempted: boolean;
+    ok: boolean;
+    error_code: string | null;
+    verification_status: string;
+    model_check_outcome: string;
+    provider_reported: string | null;
+    model_reported: string | null;
+    reply_preview: string | null;
+    detail: string;
+  };
+  next_steps: string[];
+}
+
 type LiveVerificationState =
   | 'unverified'
   | 'opencode_responded_model_unverified'
-  | 'verified_end_to_end_qwen';
+  | 'verified_end_to_end_qwen'
+  | 'communication_failed';
 
 interface BrainSectionProps {
   adminToken: string | null;
@@ -126,22 +161,34 @@ const MODE_LABELS: { id: BrainMode; label: string; hint: string }[] = [
   },
 ];
 
-const CONNECTION_LABEL: Record<string, { label: string; color: string }> = {
-  services_available_unverified: {
-    label: 'Serviços disponíveis · ponta a ponta não verificado',
-    color: 'text-amber-700',
+const STATE_META: Record<string, { label: string; color: string }> = {
+  configured_offline: {
+    label: 'Serviços indisponíveis',
+    color: 'text-slate-700',
   },
   opencode_only_model_missing: {
-    label: 'OpenCode ativo · modelo Qwen3 ausente no Ollama',
+    label: 'OpenCode disponível',
     color: 'text-amber-700',
   },
   ollama_only_opencode_offline: {
-    label: 'Ollama ativo · OpenCode server indisponível',
+    label: 'Ollama disponível',
     color: 'text-amber-700',
   },
-  configured_offline: {
-    label: 'Configurado · aguardando runtime local (Ollama + OpenCode)',
-    color: 'text-slate-700',
+  services_available_unverified: {
+    label: 'Qwen confirmado (sem conversa ponta a ponta)',
+    color: 'text-amber-700',
+  },
+  opencode_responded_model_unverified: {
+    label: 'Modelo não verificado',
+    color: 'text-amber-700',
+  },
+  conversation_verified_qwen: {
+    label: 'Conversa real concluída',
+    color: 'text-emerald-700',
+  },
+  communication_failed: {
+    label: 'Falha de comunicação',
+    color: 'text-red-700',
   },
 };
 
@@ -165,6 +212,8 @@ export function BrainSection({
     state: LiveVerificationState;
     detail: string | null;
   }>({ state: 'unverified', detail: null });
+  const [diag, setDiag] = useState<BrainDiagnoseResponse | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
 
   const [epTitle, setEpTitle] = useState('');
   const [epContent, setEpContent] = useState('');
@@ -186,17 +235,22 @@ export function BrainSection({
     if (!adminToken) return;
     setLoadingStatus(true);
     try {
-      const [stRes, epRes] = await Promise.all([
-        fetch('/api/brain/status', { headers: authHeaders() }),
+      const [diagRes, epRes] = await Promise.all([
+        fetch('/api/brain/diagnose', {
+          method: 'POST',
+          headers: authHeaders(true),
+          body: JSON.stringify({ include_live_chat: false }),
+        }),
         fetch('/api/brain/memory/episodes', { headers: authHeaders() }),
       ]);
-      if (stRes.status === 401 || epRes.status === 401) {
+      if (diagRes.status === 401 || epRes.status === 401) {
         onUnauthorized();
         return;
       }
-      if (stRes.ok) {
-        const stData = (await stRes.json()) as BrainStatusResponse;
-        setStatus(stData);
+      if (diagRes.ok) {
+        const dData = (await diagRes.json()) as BrainDiagnoseResponse;
+        setDiag(dData);
+        setStatus(dData.status);
       }
       if (epRes.ok) {
         const epData = await epRes.json();
@@ -204,6 +258,39 @@ export function BrainSection({
       }
     } finally {
       setLoadingStatus(false);
+    }
+  }, [adminToken, authHeaders, onUnauthorized]);
+
+  const runLiveDiagnosticProbe = useCallback(async () => {
+    if (!adminToken) return;
+    setDiagBusy(true);
+    try {
+      const res = await fetch('/api/brain/diagnose', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({ include_live_chat: true }),
+      });
+      if (res.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        const dData = (await res.json()) as BrainDiagnoseResponse;
+        setDiag(dData);
+        setStatus(dData.status);
+        if (dData.overall_state === 'conversation_verified_qwen') {
+          setLiveVerification({ state: 'verified_end_to_end_qwen', detail: dData.diagnostic_summary });
+        } else if (dData.overall_state === 'opencode_responded_model_unverified') {
+          setLiveVerification({
+            state: 'opencode_responded_model_unverified',
+            detail: dData.diagnostic_summary,
+          });
+        } else if (dData.overall_state === 'communication_failed') {
+          setLiveVerification({ state: 'communication_failed', detail: dData.diagnostic_summary });
+        }
+      }
+    } finally {
+      setDiagBusy(false);
     }
   }, [adminToken, authHeaders, onUnauthorized]);
 
@@ -253,15 +340,17 @@ export function BrainSection({
       const data = await res.json();
       const respTime = new Date().toLocaleTimeString('pt-BR', { hour12: false });
       if (!res.ok || data.ok === false) {
+        const errText =
+          data.message ||
+          'OpenCode indisponível. Nenhuma resposta simulada foi gerada.';
+        setLiveVerification({ state: 'communication_failed', detail: errText });
         setChatLog((prev) => [
           ...prev,
           {
             id: `e-${Date.now()}`,
             role: 'error',
             mode,
-            text:
-              data.message ||
-              'OpenCode indisponível. Nenhuma resposta simulada foi gerada.',
+            text: errText,
             timestamp: respTime,
           },
         ]);
@@ -351,18 +440,19 @@ export function BrainSection({
     }
   };
 
-  const conn =
+  const resolvedStateKey =
     liveVerification.state === 'verified_end_to_end_qwen'
-      ? { label: 'OpenCode + Qwen verificado ponta a ponta', color: 'text-emerald-700' }
+      ? 'conversation_verified_qwen'
       : liveVerification.state === 'opencode_responded_model_unverified'
-        ? { label: 'OpenCode respondeu · modelo não verificado', color: 'text-amber-700' }
-        : status
-          ? CONNECTION_LABEL[status.connection_state] || {
-              label: status.connection_state,
-              color: 'text-slate-700',
-            }
-          : { label: 'Verificando...', color: 'text-slate-500' };
-  const connDetail = liveVerification.detail ?? status?.verification_detail ?? null;
+        ? 'opencode_responded_model_unverified'
+        : liveVerification.state === 'communication_failed'
+          ? 'communication_failed'
+          : (diag?.overall_state ?? status?.connection_state ?? '');
+  const conn = STATE_META[resolvedStateKey] || {
+    label: status ? resolvedStateKey : 'Verificando...',
+    color: 'text-slate-500',
+  };
+  const connDetail = liveVerification.detail ?? diag?.diagnostic_summary ?? status?.verification_detail ?? null;
   const activeModeMeta = MODE_LABELS.find((m) => m.id === mode) ?? MODE_LABELS[0];
   const memory = status?.memory;
   const comparison = memory?.graph_backend_comparison;
@@ -384,7 +474,7 @@ export function BrainSection({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => void loadBrain()}
@@ -393,6 +483,15 @@ export function BrainSection({
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingStatus ? 'animate-spin' : ''}`} />
             Verificar runtime
+          </button>
+          <button
+            type="button"
+            onClick={() => void runLiveDiagnosticProbe()}
+            disabled={diagBusy}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-[#0f4c5c] rounded-md hover:bg-[#0a3642] disabled:opacity-50 cursor-pointer"
+          >
+            <Send className="w-3.5 h-3.5" />
+            {diagBusy ? 'Testando...' : 'Testar conversa real'}
           </button>
           <button
             type="button"
@@ -421,12 +520,12 @@ export function BrainSection({
           <p className="text-xs font-medium text-slate-500">OpenCode server</p>
           <p
             className={`text-sm font-semibold ${
-              status?.opencode.healthy ? 'text-emerald-700' : 'text-amber-700'
+              status?.opencode.healthy ? 'text-amber-700' : 'text-slate-700'
             }`}
           >
             {status?.opencode.healthy
-              ? `Saudável${status.opencode.version ? ` (${status.opencode.version})` : ''}`
-              : 'Offline / não iniciado'}
+              ? `OpenCode disponível${status.opencode.version ? ` (${status.opencode.version})` : ''}`
+              : 'Serviço indisponível'}
           </p>
           <p className="text-xs text-slate-500 font-mono truncate">
             {status?.opencode.url ?? 'http://127.0.0.1:4096'}
@@ -438,21 +537,77 @@ export function BrainSection({
           <p
             className={`text-sm font-semibold ${
               status?.ollama.model_available || status?.ollama.fallback_model_available
-                ? 'text-emerald-700'
-                : 'text-amber-700'
+                ? 'text-amber-700'
+                : 'text-slate-700'
             }`}
           >
             {status?.ollama.model_available
-              ? `Pronto (${status.ollama.target_model})`
+              ? `Qwen confirmado (${status.ollama.target_model})`
               : status?.ollama.fallback_model_available
-                ? `Base presente (${status.ollama.fallback_model})`
-                : 'Offline / modelo ausente'}
+                ? `Qwen confirmado (${status.ollama.fallback_model})`
+                : status?.ollama.reachable
+                  ? 'Ollama disponível · modelo ausente'
+                  : 'Serviço indisponível'}
           </p>
           <p className="text-xs text-slate-500 font-mono truncate">
             {status?.ollama.url ?? 'http://127.0.0.1:11434'}
           </p>
         </div>
       </section>
+
+      {diag && (
+        <section className="bg-white border border-slate-200 rounded-md p-5 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <h2 className="text-sm font-semibold text-slate-900">Diagnóstico do ambiente e conectividade</h2>
+            <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+              {diag.prerequisites.os} {diag.prerequisites.arch} · Python {diag.prerequisites.python_version}
+              {diag.prerequisites.ram_total_mb !== null ? ` · RAM ${diag.prerequisites.ram_total_mb} MB` : ''}
+              {diag.prerequisites.disk_free_mb !== null ? ` · Disco livre ${diag.prerequisites.disk_free_mb} MB` : ''}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="border border-slate-200 rounded p-2.5">
+              <div className="text-slate-500">Binário Ollama</div>
+              <div className="font-medium text-slate-900">
+                {diag.prerequisites.ollama_binary_found ? 'Encontrado' : 'Ausente'}
+              </div>
+            </div>
+            <div className="border border-slate-200 rounded p-2.5">
+              <div className="text-slate-500">Binário OpenCode</div>
+              <div className="font-medium text-slate-900">
+                {diag.prerequisites.opencode_binary_found ? 'Encontrado' : 'Ausente'}
+              </div>
+            </div>
+            <div className="border border-slate-200 rounded p-2.5">
+              <div className="text-slate-500">Verificação do modelo</div>
+              <div className="font-medium text-slate-900">
+                {diag.probe.model_check_outcome === 'confirmed_qwen'
+                  ? 'Confirmado (Ollama + Qwen)'
+                  : diag.probe.model_check_outcome === 'different_model'
+                    ? 'Modelo divergente'
+                    : diag.probe.model_check_outcome === 'insufficient_metadata'
+                      ? 'Metadados insuficientes'
+                      : 'Não testado'}
+              </div>
+            </div>
+            <div className="border border-slate-200 rounded p-2.5">
+              <div className="text-slate-500">Conversa real</div>
+              <div className="font-medium text-slate-900">
+                {diag.end_to_end_verified ? 'Respondida' : 'Não comprovada'}
+              </div>
+            </div>
+          </div>
+
+          {diag.next_steps.length > 0 && (
+            <ul className="text-xs text-slate-600 list-disc pl-5 space-y-1">
+              {diag.next_steps.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       <section className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 bg-white border border-slate-200 rounded-md flex flex-col">
