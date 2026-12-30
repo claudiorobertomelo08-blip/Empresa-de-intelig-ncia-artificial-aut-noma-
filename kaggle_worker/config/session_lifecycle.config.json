@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "project": "empresa-digital-autonoma",
+  "component": "kaggle-session-lifecycle",
+  "target_notebook": {
+    "manifest_kernel_id": "claudiorobertomelo/notebook47bff6217d",
+    "kernel_slug": "notebook47bff6217d",
+    "user_reference_note": "Solicitacao mais recente mencionou 'claudioroberto/notebook47bff6217d', mas o manifesto oficial sincronizado na main e o historico de Runs confirmam 'claudiorobertomelo/notebook47bff6217d'. Confirmar antes de qualquer sincronizacao.",
+    "enable_internet": false,
+    "enable_gpu": false,
+    "is_private": true,
+    "push_mode": "no_run",
+    "allow_create_new_notebook": false
+  },
+  "session_budget": {
+    "max_session_seconds": 32400,
+    "preventive_checkpoint_seconds": 25200,
+    "graceful_shutdown_margin_seconds": 900,
+    "checkpoint_poll_interval_seconds": 300,
+    "notes": "Sessao temporaria planejada de ~9h (32400s), com checkpoint e backup preventivo aos 7h (25200s) e margem de encerramento seguro de 15 min (900s)."
+  },
+  "backup": {
+    "archive_format": "tar.gz",
+    "max_single_file_bytes": 10485760,
+    "max_total_uncompressed_bytes": 262144000,
+    "max_files": 2000,
+    "include_categories": [
+      "checkpoints",
+      "artifacts",
+      "episodic_memory",
+      "logs",
+      "session_state"
+    ],
+    "excluded_patterns": [
+      ".env",
+      ".env.*",
+      "kaggle.json",
+      "*.pem",
+      "*.key",
+      "*.p12",
+      "*.pfx",
+      "*cookie*",
+      "*cookies*",
+      "*chromium_profile*",
+      "*credentials*",
+      "*.sqlite3-shm",
+      "*.sqlite3-wal",
+      "*.token",
+      ".git",
+      "__pycache__",
+      "node_modules"
+    ],
+    "redact_text_extensions": [
+      ".json",
+      ".log",
+      ".txt",
+      ".md",
+      ".csv"
+    ],
+    "require_sha256_manifest": true,
+    "monotonic_checkpoint_merge": true
+  },
+  "kaggle_platform_limitations": {
+    "background_cron_guaranteed": false,
+    "persistent_working_dir_across_sessions": false,
+    "direct_database_access_allowed": false,
+    "outbound_internet_enabled_by_default": false,
+    "notes": [
+      "O Kaggle NAO garante execucao de tarefas agendadas (cron/daemons) em segundo plano.",
+      "O diretorio /kaggle/working e efemero e descartado ao fim da sessao, salvo quando exportado manualmente/via versao de Output, salvo em Dataset privado ou sincronizado pelo Gateway HTTPS.",
+      "Com enable_internet=false (padrao atual), chamadas HTTPS externas ficam bloqueadas ate autorizacao explicita do fundador."
+    ]
+  },
+  "storage_paths": {
+    "checkpoints_subdir": "checkpoints",
+    "artifacts_subdir": "artifacts",
+    "episodic_memory_subdir": "memory",
+    "logs_subdir": "logs",
+    "session_state_subdir": "session_state",
+    "backup_output_subdir": "backups"
+  }
+}

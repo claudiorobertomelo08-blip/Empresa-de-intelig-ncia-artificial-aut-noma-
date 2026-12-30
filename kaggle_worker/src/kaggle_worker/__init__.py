@@ -20,6 +20,7 @@ __all__ = [
     "checkpoint",
     "gateway_client",
     "worker_runner",
+    "session_backup",
 ]
 
 __version__ = "0.1.0-scaffold"
