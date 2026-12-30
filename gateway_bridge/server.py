@@ -25,6 +25,7 @@ from .protocol import (
     OFFICIAL_GATEWAY_ENDPOINTS,
     OPENCODE_ROUTES,
     GatewayValidationError,
+    _SAFE_ID_RE,
     build_audit_event,
     is_json_content_type,
     parse_lease_identity,
@@ -176,6 +177,10 @@ def _make_handler(
                 self._send_json(415, {"accepted": False, "error_code": "unsupported_media_type"}, drain_body=True)
                 return None
 
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(400, {"accepted": False, "error_code": "transfer_encoding_not_supported"})
+                return None
+
             raw_len = self.headers.get("Content-Length")
             if raw_len is None:
                 self._send_json(400, {"accepted": False, "error_code": "missing_content_length"})
@@ -269,7 +274,7 @@ def _make_handler(
                 rest = path[len(OPENCODE_ROUTES["task_status_prefix"]) :]
                 if rest.endswith("/checkpoints"):
                     task_id = rest[: -len("/checkpoints")]
-                    if not task_id or "/" in task_id:
+                    if not task_id or len(task_id) > 128 or not _SAFE_ID_RE.match(task_id):
                         self._send_json(400, {"accepted": False, "error_code": "invalid_task_id"})
                         return
                     try:
@@ -288,6 +293,18 @@ def _make_handler(
                             },
                         )
                         return
+                    store.record_audit(
+                        build_audit_event(
+                            event="opencode_get_checkpoints",
+                            actor="opencode",
+                            route=path,
+                            status_code=200,
+                            outcome="ok",
+                            task_id=rec.task_id,
+                            workflow_id=rec.workflow_id,
+                            idempotency_key=rec.idempotency_key,
+                        )
+                    )
                     self._send_json(
                         200,
                         {
@@ -298,7 +315,7 @@ def _make_handler(
                     )
                     return
                 task_id = rest
-                if not task_id or "/" in task_id:
+                if not task_id or len(task_id) > 128 or not _SAFE_ID_RE.match(task_id):
                     self._send_json(400, {"accepted": False, "error_code": "invalid_task_id"})
                     return
                 try:

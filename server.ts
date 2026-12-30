@@ -80,6 +80,87 @@ const OPENCODE_TOKEN =
   process.env.OPENCODE_GATEWAY_TOKEN?.trim() || crypto.randomBytes(32).toString('base64url');
 const WORKER_TOKEN =
   process.env.KW_GATEWAY_WORKER_TOKEN?.trim() || crypto.randomBytes(32).toString('base64url');
+const EPISODES_DIR = path.join(RUNTIME_DIR, 'memsearch_episodes');
+const COMMERCE_DB_PATH = path.join(RUNTIME_DIR, 'commerce_state.sqlite3');
+const AFFILIATE_ENV_KEYS = [
+  'AWIN_API_TOKEN',
+  'AWIN_PUBLISHER_ID',
+  'HOTMART_CLIENT_ID',
+  'HOTMART_CLIENT_SECRET',
+  'ADMITAD_CLIENT_ID',
+  'ADMITAD_CLIENT_SECRET',
+  'LOMADEE_API_KEY',
+] as const;
+const SAFE_HEADER_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function redactServerText(input: string): string {
+  let out = String(input || '');
+  const secretValues = [
+    OPENCODE_TOKEN,
+    WORKER_TOKEN,
+    adminEnvPassword,
+    process.env.OPENCODE_SERVER_PASSWORD?.trim() || '',
+    process.env.GEMINI_API_KEY?.trim() || '',
+    ...AFFILIATE_ENV_KEYS.map((k) => process.env[k]?.trim() || ''),
+  ].filter((v) => v.length >= 6);
+  for (const secret of secretValues) {
+    out = out.split(secret).join('[REDACTED]');
+  }
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]');
+  out = out.replace(/Basic\s+[A-Za-z0-9+/=]{8,}/gi, 'Basic [REDACTED]');
+  out = out.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, 'sk-[REDACTED]');
+  return out;
+}
+
+function buildSanitizedChildEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+    HOME: process.env.HOME || RUNTIME_DIR,
+    LANG: process.env.LANG || 'C.UTF-8',
+    PYTHONDONTWRITEBYTECODE: '1',
+  };
+  if (process.env.LC_ALL) clean.LC_ALL = process.env.LC_ALL;
+  if (process.env.TMPDIR) clean.TMPDIR = process.env.TMPDIR;
+  if (process.env.TERM) clean.TERM = process.env.TERM;
+  if (process.env.SYSTEMROOT) clean.SYSTEMROOT = process.env.SYSTEMROOT;
+  for (const [k, v] of Object.entries(extra)) {
+    clean[k] = v;
+  }
+  return clean;
+}
+
+function buildBrainChildEnv(): Record<string, string> {
+  const env: Record<string, string> = {
+    EDA_EPISODES_DIR: EPISODES_DIR,
+  };
+  for (const key of [
+    'OPENCODE_SERVER_URL',
+    'OPENCODE_SERVER_PASSWORD',
+    'OPENCODE_SERVER_USERNAME',
+    'OPENCODE_SERVER_AUTH_SCHEME',
+    'OPENCODE_ALLOW_REMOTE',
+    'OLLAMA_BASE_URL',
+    'OLLAMA_MODEL',
+    'OLLAMA_ALLOW_REMOTE',
+  ]) {
+    const val = process.env[key]?.trim();
+    if (val) env[key] = val;
+  }
+  return env;
+}
+
+function buildCommercePresenceEnv(): Record<string, string> {
+  const env: Record<string, string> = {
+    EDA_COMMERCE_DB_PATH: COMMERCE_DB_PATH,
+  };
+  // Pass only non-secret presence marker so connector checks never receive real affiliate secrets.
+  for (const key of AFFILIATE_ENV_KEYS) {
+    if (process.env[key]?.trim()) {
+      env[key] = 'configured_redacted';
+    }
+  }
+  return env;
+}
 
 interface StoredAdminHash {
   saltHex: string;
@@ -674,15 +755,13 @@ async function startPythonGateway(isRestart = false): Promise<void> {
     {
       cwd: __dirname,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        PYTHONDONTWRITEBYTECODE: '1',
+      env: buildSanitizedChildEnv({
         OPENCODE_GATEWAY_TOKEN: OPENCODE_TOKEN,
         KW_GATEWAY_WORKER_TOKEN: WORKER_TOKEN,
         GATEWAY_TLS_CERT: certPath,
         GATEWAY_TLS_KEY: keyPath,
         GATEWAY_DB_PATH: DB_PATH,
-      },
+      }),
     },
   );
 
@@ -697,7 +776,7 @@ async function startPythonGateway(isRestart = false): Promise<void> {
 
   let stderrBuf = '';
   child.stderr?.on('data', (chunk: Buffer) => {
-    stderrBuf = (stderrBuf + chunk.toString('utf8')).slice(-2000);
+    stderrBuf = redactServerText((stderrBuf + chunk.toString('utf8')).slice(-2000));
   });
   child.on('exit', (code) => {
     if (gwState.process === child) {
@@ -705,7 +784,9 @@ async function startPythonGateway(isRestart = false): Promise<void> {
       gwState.port = null;
       gwState.pid = null;
       if (code !== 0 && code !== null) {
-        gwState.lastError = `Gateway Python encerrou com código ${code}. ${stderrBuf.trim()}`;
+        gwState.lastError = redactServerText(
+          `Gateway Python encerrou com código ${code}. ${stderrBuf.trim()}`,
+        );
       }
     }
   });
@@ -864,13 +945,85 @@ async function runPythonCliJson(
     cwd: __dirname,
     timeout: timeoutMs,
     maxBuffer: 2 * 1024 * 1024,
-    env: {
-      ...process.env,
-      PYTHONDONTWRITEBYTECODE: '1',
-      ...extraEnv,
-    },
+    env: buildSanitizedChildEnv(extraEnv),
   });
   return JSON.parse(res.stdout);
+}
+
+function runModuleCliJson(
+  moduleName: 'brain.cli' | 'commerce.cli',
+  command: string,
+  payload: Record<string, unknown> | null,
+  extraEnv: Record<string, string>,
+  timeoutMs = 35_000,
+): Promise<{ exitCode: number; data: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', ['-m', moduleName, command], {
+      cwd: __dirname,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: buildSanitizedChildEnv(extraEnv),
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore already exited.
+      }
+      reject(new Error(`Timeout ao executar ${moduleName} ${command}.`));
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (stdout.length < 1_048_576) {
+        stdout += chunk.toString('utf8');
+      }
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < 8_192) {
+        stderr += chunk.toString('utf8');
+      }
+    });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        const parsed = stdout.trim() ? JSON.parse(stdout) : {};
+        resolve({
+          exitCode: code ?? 1,
+          data:
+            parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+              ? (parsed as Record<string, unknown>)
+              : { ok: false, message: 'Saída inesperada.' },
+        });
+      } catch {
+        resolve({
+          exitCode: code ?? 1,
+          data: {
+            ok: false,
+            error_code: 'invalid_cli_output',
+            message: redactServerText(stderr.trim() || 'Falha ao interpretar resposta do módulo.'),
+          },
+        });
+      }
+    });
+
+    if (payload !== null) {
+      child.stdin.write(JSON.stringify(payload), 'utf8');
+    }
+    child.stdin.end();
+  });
 }
 
 async function bootstrap() {
@@ -878,6 +1031,19 @@ async function bootstrap() {
   app.disable('x-powered-by');
   app.set('trust proxy', TRUST_PROXY_CONFIG);
   app.use(express.json({ limit: `${MAX_BODY_BYTES}b` }));
+  // Return structured JSON instead of HTML stack traces on malformed JSON bodies.
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (err && typeof err === 'object' && 'status' in err && Number((err as { status?: unknown }).status) === 400) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(400).json({
+        accepted: false,
+        error_code: 'invalid_json',
+        reason: 'Corpo JSON inválido ou malformado.',
+      });
+      return;
+    }
+    next(err);
+  });
 
   const cleanupTimer = setInterval(() => {
     pruneExpiredLoginFailures(Date.now());
@@ -887,7 +1053,7 @@ async function bootstrap() {
   try {
     await startPythonGateway(false);
   } catch (err) {
-    gwState.lastError = err instanceof Error ? err.message : String(err);
+    gwState.lastError = redactServerText(err instanceof Error ? err.message : String(err));
     console.error('[gateway-supervisor] Falha inicial:', gwState.lastError);
   }
 
@@ -913,13 +1079,21 @@ async function bootstrap() {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       const bearer = extractBearer(req.headers.authorization);
       const workerIdHeader = req.headers['x-worker-id'];
-      const workerId = typeof workerIdHeader === 'string' ? workerIdHeader : undefined;
+      const workerId = typeof workerIdHeader === 'string' ? workerIdHeader.trim() : undefined;
+      if (workerId !== undefined && workerId.length > 0 && !SAFE_HEADER_ID_RE.test(workerId)) {
+        res.status(400).json({
+          accepted: false,
+          error_code: 'invalid_worker_id',
+          reason: 'Cabeçalho X-Worker-Id contém caracteres não permitidos.',
+        });
+        return;
+      }
       try {
         const upstream = await requestGatewayHttps({
           method: 'POST',
           path: route,
           bearerToken: bearer,
-          workerId,
+          workerId: workerId || undefined,
           body: req.body ?? {},
           timeoutMs: 15_000,
         });
@@ -928,7 +1102,7 @@ async function bootstrap() {
         res.status(502).json({
           accepted: false,
           error_code: 'gateway_upstream_error',
-          reason: err instanceof Error ? err.message : 'Erro ao encaminhar ao Gateway.',
+          reason: redactServerText(err instanceof Error ? err.message : 'Erro ao encaminhar ao Gateway.'),
         });
       }
     });
@@ -1582,6 +1756,8 @@ async function bootstrap() {
 
   app.post('/api/gateway/tests/run', async (_req: Request, res: Response) => {
     const suites = [
+      { id: 'brain', args: ['-m', 'unittest', 'discover', '-s', 'brain/tests', '-v'] },
+      { id: 'commerce', args: ['-m', 'unittest', 'discover', '-s', 'commerce/tests', '-v'] },
       { id: 'gateway_bridge', args: ['-m', 'unittest', 'discover', '-s', 'gateway_bridge/tests', '-v'] },
       { id: 'kaggle_worker', args: ['-m', 'unittest', 'discover', '-s', 'kaggle_worker/tests', '-v'] },
       { id: 'scripts_ci', args: ['-m', 'unittest', 'discover', '-s', 'scripts/ci', '-p', 'test_*.py', '-v'] },
@@ -1601,9 +1777,9 @@ async function bootstrap() {
           cwd: __dirname,
           timeout: 90_000,
           maxBuffer: 2 * 1024 * 1024,
-          env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+          env: buildSanitizedChildEnv(),
         });
-        const combined = `${out.stdout}\n${out.stderr}`.trim();
+        const combined = redactServerText(`${out.stdout}\n${out.stderr}`.trim());
         const lines = combined.split('\n').filter(Boolean);
         const ranLine = [...lines].reverse().find((l) => l.startsWith('Ran ')) || '';
         const statusLine = lines[lines.length - 1] || 'OK';
@@ -1616,7 +1792,7 @@ async function bootstrap() {
         });
       } catch (err: unknown) {
         const e = err as { stdout?: string; stderr?: string; message?: string };
-        const combined = `${e.stdout || ''}\n${e.stderr || ''}\n${e.message || ''}`.trim();
+        const combined = redactServerText(`${e.stdout || ''}\n${e.stderr || ''}\n${e.message || ''}`.trim());
         const lines = combined.split('\n').filter(Boolean);
         results.push({
           id: suite.id,
@@ -1633,6 +1809,205 @@ async function bootstrap() {
       ranAt: new Date().toISOString(),
       suites: results,
     });
+  });
+
+  // Protected OpenCode Brain & Provisional Memory routes (zero secrets exposed, zero fake replies).
+  app.use('/api/brain', requireAdmin);
+
+  app.get('/api/brain/status', async (_req: Request, res: Response) => {
+    try {
+      const { exitCode, data } = await runModuleCliJson('brain.cli', 'status', null, buildBrainChildEnv(), 15_000);
+      res.status(exitCode === 0 ? 200 : Number(data.status_code || 503)).json(data);
+    } catch (err) {
+      res.status(503).json({
+        ok: false,
+        error_code: 'brain_status_failed',
+        message: redactServerText(err instanceof Error ? err.message : 'Falha ao verificar cérebro.'),
+      });
+    }
+  });
+
+  app.post('/api/brain/chat', async (req: Request, res: Response) => {
+    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const payload = {
+      message: typeof raw.message === 'string' ? raw.message : '',
+      mode: typeof raw.mode === 'string' ? raw.mode : 'conversation',
+      session_id: typeof raw.session_id === 'string' ? raw.session_id : undefined,
+    };
+    try {
+      const { exitCode, data } = await runModuleCliJson('brain.cli', 'chat', payload, buildBrainChildEnv(), 35_000);
+      res.status(exitCode === 0 ? 200 : Number(data.status_code || 503)).json(data);
+    } catch (err) {
+      res.status(503).json({
+        ok: false,
+        error_code: 'opencode_offline',
+        message: redactServerText(err instanceof Error ? err.message : 'Erro ao comunicar com OpenCode.'),
+      });
+    }
+  });
+
+  app.get('/api/brain/memory/episodes', async (req: Request, res: Response) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.slice(0, 120) : '';
+    try {
+      const { exitCode, data } = await runModuleCliJson(
+        'brain.cli',
+        'list-episodes',
+        { query, limit: 30 },
+        buildBrainChildEnv(),
+        15_000,
+      );
+      res.status(exitCode === 0 ? 200 : 400).json(data);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: redactServerText(err instanceof Error ? err.message : 'Falha ao listar episódios.'),
+      });
+    }
+  });
+
+  app.post('/api/brain/memory/episodes', async (req: Request, res: Response) => {
+    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const payload = {
+      title: typeof raw.title === 'string' ? raw.title : '',
+      content: typeof raw.content === 'string' ? raw.content : '',
+      mode: typeof raw.mode === 'string' ? raw.mode : 'conversation',
+      tags: Array.isArray(raw.tags) ? raw.tags.slice(0, 8).map(String) : [],
+    };
+    try {
+      const { exitCode, data } = await runModuleCliJson(
+        'brain.cli',
+        'add-episode',
+        payload,
+        buildBrainChildEnv(),
+        15_000,
+      );
+      res.status(exitCode === 0 ? 201 : Number(data.status_code || 400)).json(data);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: redactServerText(err instanceof Error ? err.message : 'Falha ao salvar episódio.'),
+      });
+    }
+  });
+
+  // Protected Commercial Operations routes (fail-closed W05/W06/W07 gates; zero fake sales).
+  app.use('/api/commerce', requireAdmin);
+
+  app.get('/api/commerce/overview', async (_req: Request, res: Response) => {
+    try {
+      const { exitCode, data } = await runModuleCliJson(
+        'commerce.cli',
+        'overview',
+        null,
+        buildCommercePresenceEnv(),
+        15_000,
+      );
+      res.status(exitCode === 0 ? 200 : 500).json(data);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: redactServerText(err instanceof Error ? err.message : 'Falha ao carregar área comercial.'),
+      });
+    }
+  });
+
+  app.post('/api/commerce/offers', async (req: Request, res: Response) => {
+    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    try {
+      const { exitCode, data } = await runModuleCliJson(
+        'commerce.cli',
+        'add-offer',
+        raw,
+        buildCommercePresenceEnv(),
+        15_000,
+      );
+      res.status(exitCode === 0 ? 201 : Number(data.status_code || 400)).json(data);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: redactServerText(err instanceof Error ? err.message : 'Falha ao cadastrar oferta.'),
+      });
+    }
+  });
+
+  app.post('/api/commerce/drafts', async (req: Request, res: Response) => {
+    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    try {
+      const { exitCode, data } = await runModuleCliJson(
+        'commerce.cli',
+        'create-draft',
+        raw,
+        buildCommercePresenceEnv(),
+        15_000,
+      );
+      res.status(exitCode === 0 ? 201 : Number(data.status_code || 400)).json(data);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: redactServerText(err instanceof Error ? err.message : 'Falha ao salvar rascunho.'),
+      });
+    }
+  });
+
+  app.post('/api/commerce/campaigns', async (req: Request, res: Response) => {
+    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    try {
+      const { exitCode, data } = await runModuleCliJson(
+        'commerce.cli',
+        'create-campaign',
+        raw,
+        buildCommercePresenceEnv(),
+        15_000,
+      );
+      res.status(exitCode === 0 ? 201 : Number(data.status_code || 400)).json(data);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: redactServerText(err instanceof Error ? err.message : 'Falha ao planejar campanha.'),
+      });
+    }
+  });
+
+  app.post('/api/commerce/events', async (req: Request, res: Response) => {
+    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    try {
+      const { exitCode, data } = await runModuleCliJson(
+        'commerce.cli',
+        'record-event',
+        raw,
+        buildCommercePresenceEnv(),
+        15_000,
+      );
+      res.status(exitCode === 0 ? 201 : Number(data.status_code || 400)).json(data);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: redactServerText(err instanceof Error ? err.message : 'Falha ao registrar evento.'),
+      });
+    }
+  });
+
+  app.post('/api/commerce/gates/:gateId/attempt', async (req: Request, res: Response) => {
+    const gateId = String(req.params.gateId || '').toUpperCase().slice(0, 16);
+    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const action = typeof raw.action === 'string' ? raw.action.slice(0, 80) : 'external_action';
+    try {
+      const { exitCode, data } = await runModuleCliJson(
+        'commerce.cli',
+        'attempt-gate',
+        { gate_id: gateId, action },
+        buildCommercePresenceEnv(),
+        10_000,
+      );
+      res.status(exitCode === 0 ? 200 : Number(data.status_code || 403)).json(data);
+    } catch (err) {
+      res.status(403).json({
+        ok: false,
+        blocked: true,
+        error_code: 'gate_check_failed_closed',
+        message: redactServerText(err instanceof Error ? err.message : 'Bloqueado por segurança (fail-closed).'),
+      });
+    }
   });
 
   // Allowlisted read-only notebook downloads (zero secrets inside notebooks).

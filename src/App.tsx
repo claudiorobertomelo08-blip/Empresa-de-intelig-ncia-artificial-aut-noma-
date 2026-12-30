@@ -1,26 +1,76 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Download } from 'lucide-react';
 import { PACKAGE_FILES } from './data/packageBundle';
 import { buildPackageZipBlob, triggerDownload } from './utils/zipBuilder';
+import { BrainSection } from './components/BrainSection';
+import { CommerceSection } from './components/CommerceSection';
 import { LiveConsoleSection } from './components/LiveConsoleSection';
 import { GoogleEnvsSection } from './components/GoogleEnvsSection';
-import { FileExplorerSection } from './components/FileExplorerSection';
-import { VerificationSection } from './components/VerificationSection';
-import { GithubTransferSection } from './components/GithubTransferSection';
+import { FilesHubSection } from './components/FilesHubSection';
+import type { AuthStatus } from './components/AuthGateCard';
 
-type TabId = 'live' | 'envs' | 'files' | 'verification' | 'github';
+type TabId = 'brain' | 'commerce' | 'live' | 'envs' | 'files';
 
 const NAV_ITEMS: { id: TabId; label: string }[] = [
+  { id: 'brain', label: 'Cérebro' },
+  { id: 'commerce', label: 'Comercial' },
   { id: 'live', label: 'Execução' },
   { id: 'envs', label: 'Ambientes' },
   { id: 'files', label: 'Arquivos' },
-  { id: 'verification', label: 'Verificação' },
-  { id: 'github', label: 'GitHub' },
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabId>('live');
+  const [activeTab, setActiveTab] = useState<TabId>('brain');
   const [selectedPath, setSelectedPath] = useState<string>('kaggle_worker/README.md');
+
+  // Admin session token held strictly in JS/React memory (never localStorage or sessionStorage).
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+
+  const checkAuthStatus = useCallback(async (tokenOverride?: string | null) => {
+    const active = tokenOverride === undefined ? adminToken : tokenOverride;
+    try {
+      const headers: Record<string, string> = {};
+      if (active) headers.Authorization = `Bearer ${active}`;
+      const res = await fetch('/api/auth/status', { headers });
+      if (res.ok) {
+        const data = (await res.json()) as AuthStatus;
+        setAuthStatus(data);
+        if (!data.authenticated && active) {
+          setAdminToken(null);
+        }
+      }
+    } catch {
+      // Keep clean state offline.
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [adminToken]);
+
+  useEffect(() => {
+    void checkAuthStatus();
+  }, [checkAuthStatus]);
+
+  const handleAuthenticated = useCallback((token: string, nextStatus: AuthStatus) => {
+    setAdminToken(token);
+    setAuthStatus(nextStatus);
+    setAuthLoading(false);
+  }, []);
+
+  const handleUnauthorized = useCallback(() => {
+    setAdminToken(null);
+    void checkAuthStatus(null);
+  }, [checkAuthStatus]);
+
+  const handleLogout = useCallback(() => {
+    const headers: Record<string, string> = { 'X-Requested-With': 'eda-console' };
+    if (adminToken) headers.Authorization = `Bearer ${adminToken}`;
+    void fetch('/api/auth/logout', { method: 'POST', headers }).finally(() => {
+      setAdminToken(null);
+      void checkAuthStatus(null);
+    });
+  }, [adminToken, checkAuthStatus]);
 
   const handleDownloadZip = () => {
     const blob = buildPackageZipBlob(PACKAGE_FILES);
@@ -35,7 +85,7 @@ export default function App() {
             href="#top"
             onClick={(e) => {
               e.preventDefault();
-              setActiveTab('live');
+              setActiveTab('brain');
             }}
             className="text-base font-semibold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
@@ -91,26 +141,52 @@ export default function App() {
       </header>
 
       <main className="flex-1 max-w-[1360px] w-full mx-auto px-6 py-8">
-        {activeTab === 'live' && <LiveConsoleSection />}
+        {activeTab === 'brain' && (
+          <BrainSection
+            adminToken={adminToken}
+            authStatus={authStatus}
+            authLoading={authLoading}
+            onAuthenticated={handleAuthenticated}
+            onUnauthorized={handleUnauthorized}
+            onLogout={handleLogout}
+          />
+        )}
+        {activeTab === 'commerce' && (
+          <CommerceSection
+            adminToken={adminToken}
+            authStatus={authStatus}
+            authLoading={authLoading}
+            onAuthenticated={handleAuthenticated}
+            onUnauthorized={handleUnauthorized}
+            onLogout={handleLogout}
+          />
+        )}
+        {activeTab === 'live' && (
+          <LiveConsoleSection
+            adminToken={adminToken}
+            authStatus={authStatus}
+            authLoading={authLoading}
+            onAuthenticated={handleAuthenticated}
+            onUnauthorized={handleUnauthorized}
+            onLogout={handleLogout}
+          />
+        )}
         {activeTab === 'envs' && <GoogleEnvsSection />}
         {activeTab === 'files' && (
-          <FileExplorerSection
+          <FilesHubSection
             files={PACKAGE_FILES}
             selectedPath={selectedPath}
             onSelectPath={setSelectedPath}
+            onDownloadZip={handleDownloadZip}
           />
-        )}
-        {activeTab === 'verification' && <VerificationSection />}
-        {activeTab === 'github' && (
-          <GithubTransferSection onDownloadZip={handleDownloadZip} />
         )}
       </main>
 
       <footer className="border-t border-slate-200 bg-white">
         <div className="max-w-[1360px] mx-auto px-6 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-slate-500">
-          <span>Empresa Digital Autônoma · Runtime gratuito Google AI Studio + Kaggle</span>
+          <span>Empresa Digital Autônoma · OpenCode + Qwen3-1.7B (local) · Kaggle Worker</span>
           <span className="tabular-nums">
-            {PACKAGE_FILES.length} arquivos no pacote · Escopo demonstrativo demo_noop
+            {PACKAGE_FILES.length} arquivos no pacote · Gates W05/W06/W07 bloqueados
           </span>
         </div>
       </footer>

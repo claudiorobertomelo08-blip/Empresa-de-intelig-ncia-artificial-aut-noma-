@@ -1,0 +1,15 @@
+# Modelfile oficial para executar Qwen3-1.7B no Ollama com janela de contexto
+# suficiente para os schemas e instrucoes do OpenCode (evita o truncamento do
+# padrao 4096 do Ollama).
+#
+# Uso local:
+#   ollama pull qwen3:1.7b
+#   ollama create qwen3-1.7b-32k -f brain/ollama/Modelfile.qwen3-1.7b-32k
+#
+# Requisitos de memoria estimados (quantizacao Q4_K_M ~1.4 GB em disco):
+#   - 8K contexto: ~2.7-3.4 GB RAM/VRAM
+#   - 32K contexto: ~5.3-5.5 GB RAM/VRAM (recomendado >= 8 GB RAM total)
+
+FROM qwen3:1.7b
+PARAMETER num_ctx 32768
+PARAMETER temperature 0.2
