@@ -63,6 +63,12 @@ sha256_git_blob() {
   git show "$1" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
 }
 
+emit_output() {
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    printf '%s=%s\n' "$1" "$2" >> "${GITHUB_OUTPUT}"
+  fi
+}
+
 append_summary() {
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     printf '%s\n' "$@" >> "${GITHUB_STEP_SUMMARY}"
@@ -89,6 +95,10 @@ if git cat-file -e "HEAD:${TARGET_PATH}" 2>/dev/null; then
       "### Resultado da Promoção" \
       "- Status: \`already_on_${BASE_BRANCH}\`" \
       "- SHA-256: \`${LOCK_SHA256}\`"
+    emit_output status "already_on_base"
+    emit_output branch "${BASE_BRANCH}"
+    emit_output head_sha "$(git rev-parse HEAD)"
+    emit_output pr_number ""
     exit 0
   fi
 fi
@@ -156,6 +166,14 @@ else
   exit "${LS_REMOTE_RC}"
 fi
 
+if [[ "${BRANCH_ACTION}" == "reused_existing" ]]; then
+  HEAD_SHA="${REMOTE_SHA}"
+else
+  HEAD_SHA="$(git rev-parse HEAD)"
+fi
+emit_output branch "${BRANCH}"
+emit_output head_sha "${HEAD_SHA}"
+
 # 4) Verifica se já existe Pull Request aberta para a branch (idempotência).
 OPEN_PRS_JSON="$(gh pr list --repo "${REPO}" --head "${BRANCH}" --state open --json number,url)"
 OPEN_PR_INFO="$(OPEN_PRS_JSON="${OPEN_PRS_JSON}" python3 - <<'PY'
@@ -176,6 +194,8 @@ if [[ -n "${OPEN_PR_INFO}" ]]; then
     "- Pull Request reutilizada: #${PR_NUMBER} (${PR_URL})" \
     "- SHA-256: \`${LOCK_SHA256}\`" \
     "- Merge automático: \`não realizado\`"
+  emit_output status "pr_reused"
+  emit_output pr_number "${PR_NUMBER}"
   exit 0
 fi
 
@@ -216,3 +236,6 @@ append_summary \
   "- Pull Request criada: ${PR_CREATE_OUT}" \
   "- SHA-256: \`${LOCK_SHA256}\` (\`${LOCK_BYTES}\` bytes, \`${LOCK_PKGS}\` pacotes, \`${LOCK_HASHES}\` hashes)" \
   "- Merge automático: \`não realizado\`"
+
+emit_output status "pr_created"
+emit_output pr_number "$(printf '%s' "${PR_CREATE_OUT}" | sed -n 's#.*/pull/\([0-9][0-9]*\).*#\1#p')"
