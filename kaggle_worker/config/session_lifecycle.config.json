@@ -4,8 +4,10 @@
   "component": "kaggle-session-lifecycle",
   "target_notebook": {
     "manifest_kernel_id": "claudiorobertomelo/notebook47bff6217d",
+    "confirmed_owner": "claudiorobertomelo",
     "kernel_slug": "notebook47bff6217d",
-    "user_reference_note": "Solicitacao mais recente mencionou 'claudioroberto/notebook47bff6217d', mas o manifesto oficial sincronizado na main e o historico de Runs confirmam 'claudiorobertomelo/notebook47bff6217d'. Confirmar antes de qualquer sincronizacao.",
+    "owner_confirmation_status": "confirmed_by_founder",
+    "confirmation_note": "Username oficial confirmado pelo fundador: 'claudiorobertomelo' (notebook existente 'claudiorobertomelo/notebook47bff6217d'). Manifesto e notebook existentes preservados sem alteracao.",
     "enable_internet": false,
     "enable_gpu": false,
     "is_private": true,

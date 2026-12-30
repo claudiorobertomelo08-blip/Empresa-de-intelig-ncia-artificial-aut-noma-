@@ -563,6 +563,138 @@ class TestSessionBackupSecurityAndRestore(unittest.TestCase):
             self.assertEqual(p_pg.returncode, 1)
             self.assertEqual(json.loads(p_pg.stdout)["error_code"], "gateway_url_missing")
 
+    def test_start_session_idempotent_maybe_backup_clock_archive_and_forged_wrapper_redaction(self) -> None:
+        helper = ROOT / "scripts" / "kaggle_session_helper.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src = base / "s1"
+            bk = base / "bk"
+            dst = base / "s2"
+            self._populate_session(src)
+
+            # JSON forjado com payload_sha256 invalido e segredo embutido deve ser redigido no backup.
+            (src / "logs" / "forged.json").write_text(
+                json.dumps(
+                    {
+                        "payload_sha256": "deadbeef",
+                        "checkpoint": {"note": "token=forged_secret_12345"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # start-session grava relogio local e confirma owner oficial
+            p_init = subprocess.run(
+                [sys.executable, str(helper), "start-session", "--session-id", "sess-audit", "--session-root", str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_init.returncode, 0, p_init.stderr)
+            self.assertFalse(json.loads(p_init.stdout)["already_started"])
+
+            # start-session repetido eh idempotente
+            p_init2 = subprocess.run(
+                [sys.executable, str(helper), "start-session", "--session-id", "sess-audit", "--session-root", str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_init2.returncode, 0, p_init2.stderr)
+            self.assertTrue(json.loads(p_init2.stdout)["already_started"])
+
+            # status sem --elapsed-seconds usa relogio persistido e confirma claudiorobertomelo
+            p_st = subprocess.run(
+                [sys.executable, str(helper), "status", "--session-id", "sess-audit", "--session-root", str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_st.returncode, 0, p_st.stderr)
+            st_data = json.loads(p_st.stdout)
+            self.assertEqual(st_data["elapsed_source"], "persisted_session_clock")
+            self.assertEqual(st_data["target_notebook"]["manifest_kernel_id"], "claudiorobertomelo/notebook47bff6217d")
+            self.assertEqual(st_data["target_notebook"]["owner_confirmation_status"], "confirmed_by_founder")
+
+            # maybe-backup antes de 7h nao dispara
+            p_mb_early = subprocess.run(
+                [sys.executable, str(helper), "maybe-backup", "--session-id", "sess-audit", "--session-root", str(src), "--backup-dir", str(bk)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_mb_early.returncode, 0, p_mb_early.stderr)
+            self.assertFalse(json.loads(p_mb_early.stdout)["triggered"])
+
+            # maybe-backup em >= 7h dispara e verifica backup
+            p_mb_due = subprocess.run(
+                [
+                    sys.executable,
+                    str(helper),
+                    "maybe-backup",
+                    "--session-id",
+                    "sess-audit",
+                    "--session-root",
+                    str(src),
+                    "--backup-dir",
+                    str(bk),
+                    "--elapsed-seconds",
+                    "25200",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_mb_due.returncode, 0, p_mb_due.stderr)
+            mb_due_json = json.loads(p_mb_due.stdout)
+            self.assertTrue(mb_due_json["triggered"])
+            self.assertTrue(mb_due_json["verified"])
+
+            # maybe-backup repetido em >= 7h nao duplica backup sem --force
+            p_mb_dup = subprocess.run(
+                [
+                    sys.executable,
+                    str(helper),
+                    "maybe-backup",
+                    "--session-id",
+                    "sess-audit",
+                    "--session-root",
+                    str(src),
+                    "--backup-dir",
+                    str(bk),
+                    "--elapsed-seconds",
+                    "25500",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_mb_dup.returncode, 0, p_mb_dup.stderr)
+            dup_json = json.loads(p_mb_dup.stdout)
+            self.assertFalse(dup_json["triggered"])
+            self.assertEqual(dup_json["reason"], "preventive_backup_already_completed")
+
+            # restore arquiva o relogio antigo em previous_session_clock.json e redige JSON forjado
+            p_rs = subprocess.run(
+                [
+                    sys.executable,
+                    str(helper),
+                    "restore",
+                    "--archive",
+                    mb_due_json["backup"]["archive_path"],
+                    "--target-root",
+                    str(dst),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_rs.returncode, 0, p_rs.stderr)
+            self.assertFalse((dst / "session_state" / "session_clock.json").exists())
+            self.assertTrue((dst / "session_state" / "previous_session_clock.json").is_file())
+            forged_restored = (dst / "logs" / "forged.json").read_text(encoding="utf-8")
+            self.assertNotIn("forged_secret_12345", forged_restored)
+
 
 if __name__ == "__main__":
     unittest.main()

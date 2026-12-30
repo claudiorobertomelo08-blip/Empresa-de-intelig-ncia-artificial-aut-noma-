@@ -250,11 +250,19 @@ def _sanitize_export_bytes(file_path: Path, raw_bytes: bytes, redact_extensions:
     if ext == ".json":
         try:
             obj = json.loads(text)
+            # Preserva byte a byte somente wrappers genuinos e integros do CheckpointStore.
+            if (
+                isinstance(obj, dict)
+                and isinstance(obj.get("payload_sha256"), str)
+                and isinstance(obj.get("checkpoint"), dict)
+            ):
+                recomputed = hashlib.sha256(
+                    json.dumps(obj["checkpoint"], ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+                ).hexdigest()
+                if recomputed == obj["payload_sha256"]:
+                    return raw_bytes, False
             cleaned_obj = redact_mapping(obj)
             cleaned_text = json.dumps(cleaned_obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-            # Não altera wrapper de integridade do CheckpointStore (já redigido no save).
-            if isinstance(obj, dict) and "payload_sha256" in obj and "checkpoint" in obj:
-                return raw_bytes, False
             return cleaned_text.encode("utf-8"), True
         except json.JSONDecodeError:
             pass
@@ -755,6 +763,13 @@ def restore_session_backup(
                     if not dest_file.exists():
                         _atomic_write_bytes(dest_file, src_file.read_bytes())
                         restored_files.append(rel_posix)
+                    continue
+
+                if rel_posix == f"{categories.get('session_state', 'session_state')}/session_clock.json":
+                    # Nao herda o relogio de 7h/9h da sessao encerrada como se fosse o relogio da nova sessao.
+                    prev_clock = dst / categories.get("session_state", "session_state") / "previous_session_clock.json"
+                    _atomic_write_bytes(prev_clock, src_file.read_bytes())
+                    restored_files.append(prev_clock.relative_to(dst).as_posix())
                     continue
 
                 dest_file = (dst / rel_posix).resolve()
