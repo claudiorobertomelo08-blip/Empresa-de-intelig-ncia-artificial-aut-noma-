@@ -45,13 +45,25 @@ on:
         type: boolean
         required: false
         default: false
+  workflow_call:
+    inputs:
+      checkout_ref:
+        description: "Commit SHA exato a homologar (vazio = SHA do evento)"
+        type: string
+        required: false
+        default: ""
+      regenerate_lock:
+        description: "Regenerar requirements.lock mesmo se já existir"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: homologate-kaggle-worker-runtime-${{ github.event.pull_request.number || github.ref_name }}
-  cancel-in-progress: false
+  group: homologate-kaggle-worker-runtime-${{ github.event.pull_request.number || inputs.checkout_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   runtime_homologation:
@@ -69,6 +81,7 @@ jobs:
       - name: Checkout target commit (read-only, no persisted token)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
           fetch-depth: 1
           persist-credentials: false
 
