@@ -121,6 +121,12 @@ def validate_service_url(raw_url: str, *, service_name: str, allow_non_loopback:
             f"{service_name} deve apontar para loopback (127.0.0.1/localhost) por padrao.",
             status_code=400,
         )
+    if not is_loopback and parsed.scheme != "https":
+        raise OpenCodeBrainError(
+            "insecure_remote_scheme",
+            f"Conexao remota para {service_name} exige HTTPS (HTTP remoto bloqueado mesmo com ALLOW_REMOTE=1).",
+            status_code=400,
+        )
     return cleaned
 
 
@@ -276,6 +282,66 @@ def _extract_opencode_reply(data: Any) -> str:
     )
 
 
+def _extract_opencode_model_metadata(data: Any) -> tuple[str | None, str | None]:
+    """Extrai provedor e modelo somente quando reportados explicitamente pela API OpenCode."""
+    if not isinstance(data, dict):
+        return None, None
+    candidates: list[dict[str, Any]] = [data]
+    for nested_key in ("info", "message", "metadata"):
+        nested = data.get(nested_key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+            deep = nested.get("info")
+            if isinstance(deep, dict):
+                candidates.append(deep)
+
+    provider: str | None = None
+    model: str | None = None
+    for obj in candidates:
+        if provider is None:
+            for pk in ("providerID", "provider_id", "provider"):
+                val = obj.get(pk)
+                if isinstance(val, str) and val.strip():
+                    provider = val.strip()
+                    break
+        if model is None:
+            for mk in ("modelID", "model_id"):
+                val = obj.get(mk)
+                if isinstance(val, str) and val.strip():
+                    model = val.strip()
+                    break
+            if model is None:
+                mval = obj.get("model")
+                if isinstance(mval, str) and mval.strip():
+                    model = mval.strip()
+                elif isinstance(mval, dict):
+                    mp = mval.get("providerID") or mval.get("provider")
+                    mi = mval.get("modelID") or mval.get("id")
+                    if provider is None and isinstance(mp, str) and mp.strip():
+                        provider = mp.strip()
+                    if isinstance(mi, str) and mi.strip():
+                        model = mi.strip()
+    return provider, model
+
+
+def _is_expected_ollama_qwen_model(provider: str | None, model: str | None) -> bool:
+    if not provider or not model:
+        return False
+    prov_norm = provider.strip().lower()
+    if prov_norm != "ollama":
+        return False
+    model_norm = model.strip().lower()
+    expected = {
+        DEFAULT_TARGET_MODEL.lower(),
+        DEFAULT_FALLBACK_MODEL.lower(),
+        f"ollama/{DEFAULT_TARGET_MODEL.lower()}",
+        f"ollama/{DEFAULT_FALLBACK_MODEL.lower()}",
+    }
+    if model_norm in expected:
+        return True
+    return any(model_norm.startswith(f"{exp}:") for exp in expected)
+
+
 class OpenCodeBrainClient:
     """Cliente real para a HTTP REST API oficial do OpenCode (`GET /global/health`, `/session`, `/message`)."""
 
@@ -388,12 +454,36 @@ class OpenCodeBrainClient:
                 timeout_seconds=self.timeout_seconds,
             )
             reply_text = redact_text(_extract_opencode_reply(data))
+            provider_reported, model_reported = _extract_opencode_model_metadata(data)
+            model_verified = _is_expected_ollama_qwen_model(provider_reported, model_reported)
+            if model_verified:
+                verification_status = "verified_end_to_end_qwen"
+                verification_detail = (
+                    f"OpenCode respondeu confirmando provedor '{provider_reported}' e modelo '{model_reported}'."
+                )
+            elif provider_reported or model_reported:
+                verification_status = "opencode_responded_model_unverified"
+                verification_detail = (
+                    f"OpenCode respondeu, mas reportou provedor='{provider_reported or 'ausente'}' / "
+                    f"modelo='{model_reported or 'ausente'}' (nao confirma Ollama + Qwen esperado)."
+                )
+            else:
+                verification_status = "opencode_responded_model_unverified"
+                verification_detail = (
+                    "OpenCode respondeu, mas a API nao confirmou o provedor nem o modelo efetivamente utilizado."
+                )
             return {
                 "ok": True,
                 "source": "opencode_live",
                 "session_id": active_session,
                 "mode": mode,
                 "reply": reply_text,
+                "opencode_reply_verified": True,
+                "provider_reported": provider_reported,
+                "model_reported": model_reported,
+                "model_verified": model_verified,
+                "verification_status": verification_status,
+                "verification_detail": verification_detail,
                 "executed_actions": False,
             }
         except OpenCodeBrainError as exc:
@@ -418,24 +508,38 @@ def build_brain_status(
     has_model = bool(ol_status["model_available"] or ol_status["fallback_model_available"])
 
     if oc_health["healthy"] and ol_status["reachable"] and has_model:
-        connection_state = "connected"
-        real_connection = True
+        # Servicos acessiveis separadamente NAO comprovam que o OpenCode usou Ollama/Qwen.
+        connection_state = "services_available_unverified"
+        verification_detail = (
+            "OpenCode e Ollama estao acessiveis separadamente e o modelo foi encontrado no Ollama, "
+            "mas a comunicacao ponta a ponta OpenCode -> Ollama -> Qwen ainda nao foi verificada "
+            "por resposta real com metadados confiaveis."
+        )
     elif oc_health["healthy"] and not has_model:
         connection_state = "opencode_only_model_missing"
-        real_connection = False
+        verification_detail = (
+            "OpenCode esta saudavel, mas o modelo Qwen esperado nao esta disponivel no Ollama."
+        )
     elif ol_status["reachable"] and not oc_health["healthy"]:
         connection_state = "ollama_only_opencode_offline"
-        real_connection = False
+        verification_detail = (
+            "Ollama esta acessivel, mas o OpenCode server nao respondeu ao healthcheck."
+        )
     else:
         connection_state = "configured_offline"
-        real_connection = False
+        verification_detail = (
+            "OpenCode e Ollama estao offline ou nao instalados neste ambiente."
+        )
 
     return {
         "orchestrator": "opencode",
         "config_file": "opencode.json",
         "modelfile": "brain/ollama/Modelfile.qwen3-1.7b-32k",
         "connection_state": connection_state,
-        "real_connection": real_connection,
+        "real_connection": False,
+        "end_to_end_verified": False,
+        "model_verified": False,
+        "verification_detail": verification_detail,
         "paid_external_provider_required": False,
         "simulated_replies_enabled": False,
         "opencode": oc_health,

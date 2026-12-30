@@ -32,6 +32,9 @@ interface BrainStatusResponse {
   modelfile: string;
   connection_state: string;
   real_connection: boolean;
+  end_to_end_verified?: boolean;
+  model_verified?: boolean;
+  verification_detail?: string;
   paid_external_provider_required: boolean;
   simulated_replies_enabled: boolean;
   opencode: {
@@ -85,8 +88,16 @@ interface ChatEntry {
   mode: BrainMode;
   text: string;
   sessionId?: string | null;
+  verificationStatus?: string | null;
+  providerReported?: string | null;
+  modelReported?: string | null;
   timestamp: string;
 }
+
+type LiveVerificationState =
+  | 'unverified'
+  | 'opencode_responded_model_unverified'
+  | 'verified_end_to_end_qwen';
 
 interface BrainSectionProps {
   adminToken: string | null;
@@ -116,7 +127,10 @@ const MODE_LABELS: { id: BrainMode; label: string; hint: string }[] = [
 ];
 
 const CONNECTION_LABEL: Record<string, { label: string; color: string }> = {
-  connected: { label: 'Conectado em tempo real', color: 'text-emerald-700' },
+  services_available_unverified: {
+    label: 'Serviços disponíveis · ponta a ponta não verificado',
+    color: 'text-amber-700',
+  },
   opencode_only_model_missing: {
     label: 'OpenCode ativo · modelo Qwen3 ausente no Ollama',
     color: 'text-amber-700',
@@ -147,6 +161,10 @@ export function BrainSection({
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [chatBusy, setChatBusy] = useState(false);
   const [chatLog, setChatLog] = useState<ChatEntry[]>([]);
+  const [liveVerification, setLiveVerification] = useState<{
+    state: LiveVerificationState;
+    detail: string | null;
+  }>({ state: 'unverified', detail: null });
 
   const [epTitle, setEpTitle] = useState('');
   const [epContent, setEpContent] = useState('');
@@ -249,6 +267,14 @@ export function BrainSection({
         ]);
       } else {
         if (data.session_id) setSessionId(String(data.session_id));
+        const vStatus: LiveVerificationState =
+          data.verification_status === 'verified_end_to_end_qwen'
+            ? 'verified_end_to_end_qwen'
+            : 'opencode_responded_model_unverified';
+        setLiveVerification({
+          state: vStatus,
+          detail: typeof data.verification_detail === 'string' ? data.verification_detail : null,
+        });
         setChatLog((prev) => [
           ...prev,
           {
@@ -257,6 +283,9 @@ export function BrainSection({
             mode,
             text: String(data.reply || ''),
             sessionId: data.session_id ? String(data.session_id) : null,
+            verificationStatus: vStatus,
+            providerReported: typeof data.provider_reported === 'string' ? data.provider_reported : null,
+            modelReported: typeof data.model_reported === 'string' ? data.model_reported : null,
             timestamp: respTime,
           },
         ]);
@@ -322,12 +351,18 @@ export function BrainSection({
     }
   };
 
-  const conn = status
-    ? CONNECTION_LABEL[status.connection_state] || {
-        label: status.connection_state,
-        color: 'text-slate-700',
-      }
-    : { label: 'Verificando...', color: 'text-slate-500' };
+  const conn =
+    liveVerification.state === 'verified_end_to_end_qwen'
+      ? { label: 'OpenCode + Qwen verificado ponta a ponta', color: 'text-emerald-700' }
+      : liveVerification.state === 'opencode_responded_model_unverified'
+        ? { label: 'OpenCode respondeu · modelo não verificado', color: 'text-amber-700' }
+        : status
+          ? CONNECTION_LABEL[status.connection_state] || {
+              label: status.connection_state,
+              color: 'text-slate-700',
+            }
+          : { label: 'Verificando...', color: 'text-slate-500' };
+  const connDetail = liveVerification.detail ?? status?.verification_detail ?? null;
   const activeModeMeta = MODE_LABELS.find((m) => m.id === mode) ?? MODE_LABELS[0];
   const memory = status?.memory;
   const comparison = memory?.graph_backend_comparison;
@@ -374,6 +409,9 @@ export function BrainSection({
         <div className="bg-white border border-slate-200 rounded-md p-5 space-y-1.5">
           <p className="text-xs font-medium text-slate-500">Estado da ligação real</p>
           <p className={`text-sm font-semibold ${conn.color}`}>{conn.label}</p>
+          {connDetail && (
+            <p className="text-[11px] text-slate-600 leading-relaxed">{connDetail}</p>
+          )}
           <p className="text-xs text-slate-500 font-mono">
             {status?.config_file ?? 'opencode.json'} · {status?.modelfile ?? 'Modelfile.qwen3-1.7b-32k'}
           </p>
@@ -448,9 +486,13 @@ export function BrainSection({
               <div className="text-xs text-slate-500 leading-relaxed space-y-2 py-8 text-center">
                 <p>Nenhuma mensagem enviada nesta sessão.</p>
                 <p>
-                  {status?.real_connection
-                    ? 'O OpenCode e o Qwen3-1.7B estão ativos e prontos para receber instruções.'
-                    : 'Para respostas reais, execute localmente: brain/scripts/setup_local_brain.sh (com DRY_RUN=0 quando autorizado) e inicie ollama serve + opencode serve.'}
+                  {liveVerification.state === 'verified_end_to_end_qwen'
+                    ? 'OpenCode respondeu confirmando o provedor Ollama e o modelo Qwen esperado.'
+                    : liveVerification.state === 'opencode_responded_model_unverified'
+                      ? 'OpenCode respondeu nesta sessão, mas sem confirmar o modelo efetivamente utilizado.'
+                      : status?.connection_state === 'services_available_unverified'
+                        ? 'Serviços acessíveis separadamente. Envie uma mensagem para testar a comunicação real com o OpenCode.'
+                        : 'Para respostas reais, execute localmente: brain/scripts/setup_local_brain.sh (com DRY_RUN=0 quando autorizado) e inicie ollama serve + opencode serve.'}
                 </p>
               </div>
             ) : (
@@ -471,7 +513,9 @@ export function BrainSection({
                         ? 'Fundador'
                         : entry.role === 'error'
                           ? 'Sem resposta real (offline / erro)'
-                          : 'OpenCode (ao vivo)'}{' '}
+                          : entry.verificationStatus === 'verified_end_to_end_qwen'
+                            ? `OpenCode (${entry.providerReported}/${entry.modelReported})`
+                            : 'OpenCode (modelo não verificado)'}{' '}
                       · {MODE_LABELS.find((m) => m.id === entry.mode)?.label}
                     </span>
                     <span className="tabular-nums font-mono">{entry.timestamp}</span>

@@ -52,6 +52,25 @@ class TestUrlValidationAndSecurity(unittest.TestCase):
         with self.assertRaises(OpenCodeBrainError):
             validate_service_url("file:///etc/passwd", service_name="OpenCode")
 
+    def test_blocks_remote_http_even_when_allowed_and_accepts_remote_https(self) -> None:
+        with self.assertRaises(OpenCodeBrainError) as ctx:
+            validate_service_url("http://opencode.internal:4096", service_name="OpenCode", allow_non_loopback=True)
+        self.assertEqual(ctx.exception.error_code, "insecure_remote_scheme")
+
+        with mock.patch.dict(os.environ, {"OPENCODE_ALLOW_REMOTE": "1", "OPENCODE_SERVER_URL": "http://remote.example:4096"}, clear=False):
+            with self.assertRaises(OpenCodeBrainError) as oc_ctx:
+                OpenCodeBrainClient()
+            self.assertEqual(oc_ctx.exception.error_code, "insecure_remote_scheme")
+
+        with mock.patch.dict(os.environ, {"OLLAMA_ALLOW_REMOTE": "1", "OLLAMA_BASE_URL": "http://remote.example:11434"}, clear=False):
+            with self.assertRaises(OpenCodeBrainError) as ol_ctx:
+                OllamaClient()
+            self.assertEqual(ol_ctx.exception.error_code, "insecure_remote_scheme")
+
+        with mock.patch.dict(os.environ, {"OPENCODE_ALLOW_REMOTE": "1", "OPENCODE_SERVER_URL": "https://opencode.internal:4096"}, clear=False):
+            client = OpenCodeBrainClient()
+            self.assertEqual(client.base_url, "https://opencode.internal:4096")
+
     def test_allows_loopback_and_explicit_remote(self) -> None:
         self.assertEqual(
             validate_service_url("http://127.0.0.1:4096/", service_name="OpenCode"),
@@ -146,8 +165,11 @@ class TestOpenCodeAndOllamaIntegration(unittest.TestCase):
             ol = OllamaClient(base_url=ol_url, target_model="qwen3-1.7b-32k")
 
             status = build_brain_status(opencode_client=oc, ollama_client=ol)
-            self.assertTrue(status["real_connection"])
-            self.assertEqual(status["connection_state"], "connected")
+            # Servicos acessiveis separadamente NAO comprovam OpenCode -> Ollama -> Qwen.
+            self.assertFalse(status["real_connection"])
+            self.assertFalse(status["end_to_end_verified"])
+            self.assertFalse(status["model_verified"])
+            self.assertEqual(status["connection_state"], "services_available_unverified")
             self.assertFalse(status["simulated_replies_enabled"])
             self.assertTrue(status["ollama"]["model_available"])
 
@@ -155,6 +177,9 @@ class TestOpenCodeAndOllamaIntegration(unittest.TestCase):
             self.assertTrue(reply["ok"])
             self.assertEqual(reply["source"], "opencode_live")
             self.assertEqual(reply["session_id"], "sess-001")
+            self.assertTrue(reply["opencode_reply_verified"])
+            self.assertFalse(reply["model_verified"])
+            self.assertEqual(reply["verification_status"], "opencode_responded_model_unverified")
             self.assertFalse(reply["executed_actions"])
             self.assertNotIn("sk-1234567890abcdef1234567890", reply["reply"])
             sent_text = recorded["message_payload"]["parts"][0]["text"]  # type: ignore[index]
@@ -174,6 +199,61 @@ class TestOpenCodeAndOllamaIntegration(unittest.TestCase):
             oc_srv.server_close()
             ol_srv.shutdown()
             ol_srv.server_close()
+
+    def test_model_verification_requires_matching_ollama_qwen_metadata(self) -> None:
+        responses: list[dict[str, object]] = [
+            {
+                "info": {"providerID": "ollama", "modelID": "qwen3-1.7b-32k"},
+                "parts": [{"type": "text", "text": "Resposta confirmada com Qwen."}],
+            },
+            {
+                "info": {"providerID": "openai", "modelID": "gpt-4o"},
+                "parts": [{"type": "text", "text": "Resposta com outro provedor."}],
+            },
+        ]
+
+        class StubMetaOpenCode(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/session":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"id": "sess-meta"}).encode("utf-8"))
+                    return
+                if self.path == "/session/sess-meta/message":
+                    payload = responses.pop(0)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(payload).encode("utf-8"))
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv, url = _start_stub_server(StubMetaOpenCode)
+        try:
+            oc = OpenCodeBrainClient(base_url=url)
+            verified = oc.send_message(message="Teste Qwen", mode="conversation")
+            self.assertTrue(verified["opencode_reply_verified"])
+            self.assertTrue(verified["model_verified"])
+            self.assertEqual(verified["verification_status"], "verified_end_to_end_qwen")
+            self.assertEqual(verified["provider_reported"], "ollama")
+            self.assertEqual(verified["model_reported"], "qwen3-1.7b-32k")
+
+            mismatch = oc.send_message(message="Teste outro modelo", mode="conversation")
+            self.assertTrue(mismatch["opencode_reply_verified"])
+            self.assertFalse(mismatch["model_verified"])
+            self.assertEqual(mismatch["verification_status"], "opencode_responded_model_unverified")
+            self.assertEqual(mismatch["provider_reported"], "openai")
+            self.assertEqual(mismatch["model_reported"], "gpt-4o")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_redirect_and_invalid_json_and_offline(self) -> None:
         class StubBad(BaseHTTPRequestHandler):

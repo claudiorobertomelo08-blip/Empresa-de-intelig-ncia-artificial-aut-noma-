@@ -950,6 +950,31 @@ async function runPythonCliJson(
   return JSON.parse(res.stdout);
 }
 
+const ALLOWED_MODULE_COMMANDS: Record<'brain.cli' | 'commerce.cli', ReadonlySet<string>> = {
+  'brain.cli': new Set(['status', 'chat', 'list-episodes', 'add-episode']),
+  'commerce.cli': new Set([
+    'overview',
+    'add-offer',
+    'create-draft',
+    'create-campaign',
+    'record-event',
+    'attempt-gate',
+  ]),
+};
+
+function safeHttpErrorStatus(rawStatus: unknown, fallback: number): number {
+  const n = Number(rawStatus);
+  if (Number.isInteger(n) && n >= 400 && n <= 599) return n;
+  return fallback;
+}
+
+function asPlainObject(body: unknown): Record<string, unknown> {
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    return body as Record<string, unknown>;
+  }
+  return {};
+}
+
 function runModuleCliJson(
   moduleName: 'brain.cli' | 'commerce.cli',
   command: string,
@@ -957,9 +982,13 @@ function runModuleCliJson(
   extraEnv: Record<string, string>,
   timeoutMs = 35_000,
 ): Promise<{ exitCode: number; data: Record<string, unknown> }> {
+  if (!ALLOWED_MODULE_COMMANDS[moduleName]?.has(command)) {
+    return Promise.reject(new Error(`Comando não autorizado para ${moduleName}.`));
+  }
   return new Promise((resolve, reject) => {
     const child = spawn('python3', ['-m', moduleName, command], {
       cwd: __dirname,
+      shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: buildSanitizedChildEnv(extraEnv),
     });
@@ -1019,6 +1048,9 @@ function runModuleCliJson(
       }
     });
 
+    child.stdin.on('error', () => {
+      // Ignore EPIPE when child exits before consuming stdin.
+    });
     if (payload !== null) {
       child.stdin.write(JSON.stringify(payload), 'utf8');
     }
@@ -1817,7 +1849,7 @@ async function bootstrap() {
   app.get('/api/brain/status', async (_req: Request, res: Response) => {
     try {
       const { exitCode, data } = await runModuleCliJson('brain.cli', 'status', null, buildBrainChildEnv(), 15_000);
-      res.status(exitCode === 0 ? 200 : Number(data.status_code || 503)).json(data);
+      res.status(exitCode === 0 ? 200 : safeHttpErrorStatus(data.status_code, 503)).json(data);
     } catch (err) {
       res.status(503).json({
         ok: false,
@@ -1828,7 +1860,7 @@ async function bootstrap() {
   });
 
   app.post('/api/brain/chat', async (req: Request, res: Response) => {
-    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const raw = asPlainObject(req.body);
     const payload = {
       message: typeof raw.message === 'string' ? raw.message : '',
       mode: typeof raw.mode === 'string' ? raw.mode : 'conversation',
@@ -1836,7 +1868,7 @@ async function bootstrap() {
     };
     try {
       const { exitCode, data } = await runModuleCliJson('brain.cli', 'chat', payload, buildBrainChildEnv(), 35_000);
-      res.status(exitCode === 0 ? 200 : Number(data.status_code || 503)).json(data);
+      res.status(exitCode === 0 ? 200 : safeHttpErrorStatus(data.status_code, 503)).json(data);
     } catch (err) {
       res.status(503).json({
         ok: false,
@@ -1866,7 +1898,7 @@ async function bootstrap() {
   });
 
   app.post('/api/brain/memory/episodes', async (req: Request, res: Response) => {
-    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const raw = asPlainObject(req.body);
     const payload = {
       title: typeof raw.title === 'string' ? raw.title : '',
       content: typeof raw.content === 'string' ? raw.content : '',
@@ -1881,7 +1913,7 @@ async function bootstrap() {
         buildBrainChildEnv(),
         15_000,
       );
-      res.status(exitCode === 0 ? 201 : Number(data.status_code || 400)).json(data);
+      res.status(exitCode === 0 ? 201 : safeHttpErrorStatus(data.status_code, 400)).json(data);
     } catch (err) {
       res.status(500).json({
         ok: false,
@@ -1912,7 +1944,7 @@ async function bootstrap() {
   });
 
   app.post('/api/commerce/offers', async (req: Request, res: Response) => {
-    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const raw = asPlainObject(req.body);
     try {
       const { exitCode, data } = await runModuleCliJson(
         'commerce.cli',
@@ -1921,7 +1953,7 @@ async function bootstrap() {
         buildCommercePresenceEnv(),
         15_000,
       );
-      res.status(exitCode === 0 ? 201 : Number(data.status_code || 400)).json(data);
+      res.status(exitCode === 0 ? 201 : safeHttpErrorStatus(data.status_code, 400)).json(data);
     } catch (err) {
       res.status(500).json({
         ok: false,
@@ -1931,7 +1963,7 @@ async function bootstrap() {
   });
 
   app.post('/api/commerce/drafts', async (req: Request, res: Response) => {
-    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const raw = asPlainObject(req.body);
     try {
       const { exitCode, data } = await runModuleCliJson(
         'commerce.cli',
@@ -1940,7 +1972,7 @@ async function bootstrap() {
         buildCommercePresenceEnv(),
         15_000,
       );
-      res.status(exitCode === 0 ? 201 : Number(data.status_code || 400)).json(data);
+      res.status(exitCode === 0 ? 201 : safeHttpErrorStatus(data.status_code, 400)).json(data);
     } catch (err) {
       res.status(500).json({
         ok: false,
@@ -1950,7 +1982,7 @@ async function bootstrap() {
   });
 
   app.post('/api/commerce/campaigns', async (req: Request, res: Response) => {
-    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const raw = asPlainObject(req.body);
     try {
       const { exitCode, data } = await runModuleCliJson(
         'commerce.cli',
@@ -1959,7 +1991,7 @@ async function bootstrap() {
         buildCommercePresenceEnv(),
         15_000,
       );
-      res.status(exitCode === 0 ? 201 : Number(data.status_code || 400)).json(data);
+      res.status(exitCode === 0 ? 201 : safeHttpErrorStatus(data.status_code, 400)).json(data);
     } catch (err) {
       res.status(500).json({
         ok: false,
@@ -1969,7 +2001,7 @@ async function bootstrap() {
   });
 
   app.post('/api/commerce/events', async (req: Request, res: Response) => {
-    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const raw = asPlainObject(req.body);
     try {
       const { exitCode, data } = await runModuleCliJson(
         'commerce.cli',
@@ -1978,7 +2010,7 @@ async function bootstrap() {
         buildCommercePresenceEnv(),
         15_000,
       );
-      res.status(exitCode === 0 ? 201 : Number(data.status_code || 400)).json(data);
+      res.status(exitCode === 0 ? 201 : safeHttpErrorStatus(data.status_code, 400)).json(data);
     } catch (err) {
       res.status(500).json({
         ok: false,
@@ -1989,7 +2021,7 @@ async function bootstrap() {
 
   app.post('/api/commerce/gates/:gateId/attempt', async (req: Request, res: Response) => {
     const gateId = String(req.params.gateId || '').toUpperCase().slice(0, 16);
-    const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const raw = asPlainObject(req.body);
     const action = typeof raw.action === 'string' ? raw.action.slice(0, 80) : 'external_action';
     try {
       const { exitCode, data } = await runModuleCliJson(
@@ -1999,7 +2031,16 @@ async function bootstrap() {
         buildCommercePresenceEnv(),
         10_000,
       );
-      res.status(exitCode === 0 ? 200 : Number(data.status_code || 403)).json(data);
+      res.status(exitCode === 0 ? 403 : safeHttpErrorStatus(data.status_code, 403)).json(
+        exitCode === 0
+          ? {
+              ok: false,
+              blocked: true,
+              error_code: 'gate_check_failed_closed',
+              message: 'Bloqueado por segurança (fail-closed).',
+            }
+          : data,
+      );
     } catch (err) {
       res.status(403).json({
         ok: false,

@@ -20,8 +20,16 @@ on:
       - "kaggle_worker/**"
       - "gateway_bridge/**"
       - "scripts/ci/**"
+      - "brain/**"
+      - "commerce/**"
+      - "opencode.json"
+      - "src/components/BrainSection.tsx"
+      - "src/components/CommerceSection.tsx"
+      - "server.ts"
       - "package.json"
       - ".github/workflows/homologate_kaggle_worker.yml"
+      - ".github/workflows/homologate_kaggle_worker_runtime.yml"
+      - ".github/workflows/promote_requirements_lock.yml"
   pull_request:
     branches:
       - main
@@ -29,8 +37,16 @@ on:
       - "kaggle_worker/**"
       - "gateway_bridge/**"
       - "scripts/ci/**"
+      - "brain/**"
+      - "commerce/**"
+      - "opencode.json"
+      - "src/components/BrainSection.tsx"
+      - "src/components/CommerceSection.tsx"
+      - "server.ts"
       - "package.json"
       - ".github/workflows/homologate_kaggle_worker.yml"
+      - ".github/workflows/homologate_kaggle_worker_runtime.yml"
+      - ".github/workflows/promote_requirements_lock.yml"
   workflow_call:
     inputs:
       checkout_ref:
@@ -106,11 +122,11 @@ jobs:
           } | tee "${EVIDENCE_DIR}/runtime_tools.txt"
           node --input-type=module -e "import 'express'; import 'dotenv'; import 'vite'; import '@vitejs/plugin-react'; import '@tailwindcss/vite'; console.log('node_deps_ok=true')"
 
-      - name: Run bash syntax checks on worker scripts
+      - name: Run bash syntax checks on worker and brain scripts
         run: |
           set -euo pipefail
           mkdir -p "${EVIDENCE_DIR}"
-          bash -n kaggle_worker/scripts/*.sh
+          bash -n kaggle_worker/scripts/*.sh brain/scripts/*.sh
 
       - name: Run 8 independent homologation checks (offline, zero secrets)
         run: |
@@ -140,12 +156,26 @@ jobs:
           set -euo pipefail
           python3 -m unittest discover -s kaggle_worker/tests -v 2>&1 | tee "${EVIDENCE_DIR}/regression_kaggle_worker.log"
 
+      - name: Run regression suite — brain
+        id: reg_brain
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s brain/tests -p 'test_*.py' -v 2>&1 | tee "${EVIDENCE_DIR}/regression_brain.log"
+
+      - name: Run regression suite — commerce
+        id: reg_commerce
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s commerce/tests -p 'test_*.py' -v 2>&1 | tee "${EVIDENCE_DIR}/regression_commerce.log"
+
       - name: Publish regression summary table (no secrets)
         if: always()
         env:
           OUT_CI: ${{ steps.reg_ci.outcome }}
           OUT_GW: ${{ steps.reg_gateway.outcome }}
           OUT_KW: ${{ steps.reg_worker.outcome }}
+          OUT_BRAIN: ${{ steps.reg_brain.outcome }}
+          OUT_COMMERCE: ${{ steps.reg_commerce.outcome }}
         run: |
           set -euo pipefail
           {
@@ -156,6 +186,8 @@ jobs:
             echo "| \`scripts/ci\` | \`${OUT_CI}\` |"
             echo "| \`gateway_bridge/tests\` | \`${OUT_GW}\` |"
             echo "| \`kaggle_worker/tests\` | \`${OUT_KW}\` |"
+            echo "| \`brain/tests\` | \`${OUT_BRAIN}\` |"
+            echo "| \`commerce/tests\` | \`${OUT_COMMERCE}\` |"
             echo ""
             echo "- Execução remota no Kaggle: \`false\` | Internet no Kaggle: \`false\` | Secrets utilizados: \`none\`"
           } | tee -a "${GITHUB_STEP_SUMMARY}"
