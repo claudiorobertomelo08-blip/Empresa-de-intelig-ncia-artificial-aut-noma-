@@ -40,19 +40,90 @@ from kaggle_worker.session_backup import (  # noqa: E402
 DEFAULT_LIFECYCLE_CFG = REPO_ROOT / "kaggle_worker" / "config" / "session_lifecycle.config.json"
 
 
+class SessionIdentityMismatchError(SessionBackupError):
+    """Erro fail-closed quando o relogio persistido pertence a outra sessao."""
+
+    def __init__(
+        self,
+        *,
+        clock_session_id: str,
+        requested_session_id: str,
+        clock_path: Path,
+        command: str,
+    ) -> None:
+        self.error_code = "session_clock_identity_mismatch"
+        self.clock_session_id = clock_session_id
+        self.requested_session_id = requested_session_id
+        self.clock_path = str(clock_path)
+        self.command = command
+        hint = (
+            " Use --reset explicitamente apenas se desejar reinicializar o relogio."
+            if command == "start-session"
+            else ""
+        )
+        super().__init__(
+            f"Divergencia de identidade do relogio em '{command}': "
+            f"relogio pertence a '{clock_session_id}', mas foi solicitada a sessao '{requested_session_id}'.{hint}"
+        )
+
+
 def _clock_path(session_root: Path, cfg: dict[str, Any]) -> Path:
     paths = cfg.get("storage_paths", {})
     return session_root / paths.get("session_state_subdir", "session_state") / "session_clock.json"
 
 
-def _load_clock(path: Path) -> dict[str, Any] | None:
+def _load_clock(path: Path, *, allow_corrupt: bool = False) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
+        raw_text = path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        if allow_corrupt:
+            return None
+        raise SessionBackupError(
+            f"Relogio persistido invalido ou ilegivel em '{path}': {type(exc).__name__}. "
+            "Interrompido em modo fail-closed (use start-session --reset apenas se autorizado)."
+        ) from exc
+    if not isinstance(data, dict):
+        if allow_corrupt:
+            return None
+        raise SessionBackupError(
+            f"Formato invalido no relogio persistido em '{path}': esperado objeto JSON."
+        )
+    clock_sid = data.get("session_id")
+    if not isinstance(clock_sid, str) or not clock_sid.strip():
+        if allow_corrupt:
+            return None
+        raise SessionBackupError(
+            f"Relogio persistido sem 'session_id' valido em '{path}'."
+        )
+    return data
+
+
+def _require_non_empty_session_id(session_id: str) -> str:
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("session_id deve ser uma string nao vazia.")
+    return session_id
+
+
+def _validate_clock_identity(
+    clock_data: dict[str, Any] | None,
+    requested_session_id: str,
+    clock_path: Path,
+    *,
+    command: str,
+) -> None:
+    if clock_data is None:
+        return
+    clock_sid = str(clock_data.get("session_id", ""))
+    if clock_sid != requested_session_id:
+        raise SessionIdentityMismatchError(
+            clock_session_id=clock_sid,
+            requested_session_id=requested_session_id,
+            clock_path=clock_path,
+            command=command,
+        )
 
 
 def _save_clock(path: Path, data: dict[str, Any]) -> None:
@@ -86,18 +157,33 @@ def _resolve_elapsed_seconds(
 def _cmd_start_session(args: argparse.Namespace) -> int:
     import time
 
+    requested_sid = _require_non_empty_session_id(args.session_id)
     cfg = load_session_lifecycle_config(args.config)
     budget = cfg["session_budget"]
     root = Path(args.session_root).resolve()
     c_path = _clock_path(root, cfg)
-    existing = _load_clock(c_path)
-    if existing and existing.get("session_id") == args.session_id and not args.reset:
-        print(json.dumps({"ok": True, "already_started": True, "clock_path": str(c_path), "clock": existing}, indent=2, ensure_ascii=False))
+    existing = _load_clock(c_path, allow_corrupt=bool(args.reset))
+    if existing is not None and not args.reset:
+        _validate_clock_identity(existing, requested_sid, c_path, command="start-session")
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "already_started": True,
+                    "reset_performed": False,
+                    "clock_path": str(c_path),
+                    "clock": existing,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
         return 0
+    previous_session_id = str(existing.get("session_id")) if existing is not None else None
     now = time.time()
     clock_data = {
         "schema_version": 1,
-        "session_id": args.session_id,
+        "session_id": requested_sid,
         "started_at_epoch": now,
         "max_session_seconds": int(budget["max_session_seconds"]),
         "preventive_checkpoint_seconds": int(budget["preventive_checkpoint_seconds"]),
@@ -108,18 +194,34 @@ def _cmd_start_session(args: argparse.Namespace) -> int:
         "note": "Relogio local da sessao Kaggle (nao constitui agendamento em segundo plano).",
     }
     _save_clock(c_path, clock_data)
-    print(json.dumps({"ok": True, "already_started": False, "clock_path": str(c_path), "clock": clock_data}, indent=2, ensure_ascii=False))
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "already_started": False,
+                "reset_performed": bool(args.reset),
+                "previous_session_id": previous_session_id,
+                "clock_path": str(c_path),
+                "clock": clock_data,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
+    requested_sid = _require_non_empty_session_id(args.session_id)
     cfg = load_session_lifecycle_config(args.config)
     budget = cfg["session_budget"]
     root = Path(args.session_root).resolve()
-    clock_data = _load_clock(_clock_path(root, cfg))
+    c_path = _clock_path(root, cfg)
+    clock_data = _load_clock(c_path)
+    _validate_clock_identity(clock_data, requested_sid, c_path, command="status")
     elapsed_seconds, elapsed_source = _resolve_elapsed_seconds(args.elapsed_seconds, clock_data)
     tracker = SessionBudgetTracker(
-        args.session_id,
+        requested_sid,
         SessionBudgetConfig(
             max_session_seconds=int(budget["max_session_seconds"]),
             preventive_checkpoint_seconds=int(budget["preventive_checkpoint_seconds"]),
@@ -180,14 +282,16 @@ def _run_backup(args: argparse.Namespace, cfg: dict[str, Any], snap) -> dict[str
 
 
 def _cmd_backup(args: argparse.Namespace) -> int:
+    requested_sid = _require_non_empty_session_id(args.session_id)
     cfg = load_session_lifecycle_config(args.config)
     budget = cfg["session_budget"]
     root = Path(args.session_root).resolve()
     c_path = _clock_path(root, cfg)
     clock_data = _load_clock(c_path)
+    _validate_clock_identity(clock_data, requested_sid, c_path, command="backup")
     elapsed_seconds, _src = _resolve_elapsed_seconds(args.elapsed_seconds, clock_data)
     tracker = SessionBudgetTracker(
-        args.session_id,
+        requested_sid,
         SessionBudgetConfig(
             max_session_seconds=int(budget["max_session_seconds"]),
             preventive_checkpoint_seconds=int(budget["preventive_checkpoint_seconds"]),
@@ -209,14 +313,16 @@ def _cmd_backup(args: argparse.Namespace) -> int:
 
 def _cmd_maybe_backup(args: argparse.Namespace) -> int:
     """Acionamento idempotente para loops de sessao ativa: so gera backup quando >= 7h."""
+    requested_sid = _require_non_empty_session_id(args.session_id)
     cfg = load_session_lifecycle_config(args.config)
     budget = cfg["session_budget"]
     root = Path(args.session_root).resolve()
     c_path = _clock_path(root, cfg)
     clock_data = _load_clock(c_path)
+    _validate_clock_identity(clock_data, requested_sid, c_path, command="maybe-backup")
     elapsed_seconds, elapsed_source = _resolve_elapsed_seconds(args.elapsed_seconds, clock_data)
     tracker = SessionBudgetTracker(
-        args.session_id,
+        requested_sid,
         SessionBudgetConfig(
             max_session_seconds=int(budget["max_session_seconds"]),
             preventive_checkpoint_seconds=int(budget["preventive_checkpoint_seconds"]),
@@ -393,6 +499,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
+    except SessionIdentityMismatchError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": type(exc).__name__,
+                    "error_code": exc.error_code,
+                    "command": exc.command,
+                    "clock_session_id": exc.clock_session_id,
+                    "requested_session_id": exc.requested_session_id,
+                    "clock_path": exc.clock_path,
+                    "reason": str(exc),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 1
     except (BackupIntegrityError, SessionBackupError, ValueError, FileNotFoundError) as exc:
         print(json.dumps({"ok": False, "error": type(exc).__name__, "reason": str(exc)}, indent=2, ensure_ascii=False))
         return 1

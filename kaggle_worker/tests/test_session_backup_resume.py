@@ -695,6 +695,284 @@ class TestSessionBackupSecurityAndRestore(unittest.TestCase):
             forged_restored = (dst / "logs" / "forged.json").read_text(encoding="utf-8")
             self.assertNotIn("forged_secret_12345", forged_restored)
 
+    def test_session_clock_identity_fail_closed_guards_rev17(self) -> None:
+        helper = ROOT / "scripts" / "kaggle_session_helper.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src = base / "s1"
+            bk = base / "bk"
+            dst = base / "s2"
+            self._populate_session(src)
+            clock_path = src / "session_state" / "session_clock.json"
+
+            def _snapshot_tree(root_dir: Path) -> dict[str, str]:
+                if not root_dir.exists():
+                    return {}
+                return {
+                    str(p.relative_to(root_dir)): hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in sorted(root_dir.rglob("*"))
+                    if p.is_file()
+                }
+
+            # 1. Inicio normal da sessao A.
+            p_start_a = subprocess.run(
+                [sys.executable, str(helper), "start-session", "--session-id", "sess-A", "--session-root", str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_start_a.returncode, 0, p_start_a.stderr)
+            start_a_json = json.loads(p_start_a.stdout)
+            self.assertTrue(start_a_json["ok"])
+            self.assertFalse(start_a_json["already_started"])
+            self.assertFalse(start_a_json["reset_performed"])
+            self.assertEqual(start_a_json["clock"]["session_id"], "sess-A")
+
+            # Snapshot completo de relogio, checkpoints, memoria, logs e backups.
+            snap_src_before = _snapshot_tree(src)
+            snap_bk_before = _snapshot_tree(bk)
+            clock_bytes_before = clock_path.read_bytes()
+
+            # 2 & 3. Tentativa de iniciar sessao B sem --reset eh rejeitada em modo fail-closed.
+            p_start_b_fail = subprocess.run(
+                [sys.executable, str(helper), "start-session", "--session-id", "sess-B", "--session-root", str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_start_b_fail.returncode, 1)
+            err_start_b = json.loads(p_start_b_fail.stdout)
+            self.assertFalse(err_start_b["ok"])
+            self.assertEqual(err_start_b["error_code"], "session_clock_identity_mismatch")
+            self.assertEqual(err_start_b["clock_session_id"], "sess-A")
+            self.assertEqual(err_start_b["requested_session_id"], "sess-B")
+
+            # 5. Rejeicao de status com identidade divergente (mesmo com --elapsed-seconds).
+            p_st_b = subprocess.run(
+                [
+                    sys.executable,
+                    str(helper),
+                    "status",
+                    "--session-id",
+                    "sess-B",
+                    "--session-root",
+                    str(src),
+                    "--elapsed-seconds",
+                    "25200",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_st_b.returncode, 1)
+            err_st_b = json.loads(p_st_b.stdout)
+            self.assertFalse(err_st_b["ok"])
+            self.assertEqual(err_st_b["error_code"], "session_clock_identity_mismatch")
+
+            # 6. Rejeicao de maybe-backup (e backup direto) com identidade divergente.
+            p_mb_b = subprocess.run(
+                [
+                    sys.executable,
+                    str(helper),
+                    "maybe-backup",
+                    "--session-id",
+                    "sess-B",
+                    "--session-root",
+                    str(src),
+                    "--backup-dir",
+                    str(bk),
+                    "--elapsed-seconds",
+                    "25200",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_mb_b.returncode, 1)
+            err_mb_b = json.loads(p_mb_b.stdout)
+            self.assertFalse(err_mb_b["ok"])
+            self.assertEqual(err_mb_b["error_code"], "session_clock_identity_mismatch")
+
+            p_bk_b = subprocess.run(
+                [
+                    sys.executable,
+                    str(helper),
+                    "backup",
+                    "--session-id",
+                    "sess-B",
+                    "--session-root",
+                    str(src),
+                    "--backup-dir",
+                    str(bk),
+                    "--elapsed-seconds",
+                    "25200",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_bk_b.returncode, 1)
+            err_bk_b = json.loads(p_bk_b.stdout)
+            self.assertFalse(err_bk_b["ok"])
+            self.assertEqual(err_bk_b["error_code"], "session_clock_identity_mismatch")
+
+            # 7. Nenhuma operacao rejeitada modificou relogio, checkpoints, ledger ou backups.
+            self.assertEqual(clock_path.read_bytes(), clock_bytes_before)
+            self.assertEqual(_snapshot_tree(src), snap_src_before)
+            self.assertEqual(_snapshot_tree(bk), snap_bk_before)
+
+            # 8. Continuidade normal quando o identificador coincide com sess-A.
+            p_st_a = subprocess.run(
+                [sys.executable, str(helper), "status", "--session-id", "sess-A", "--session-root", str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_st_a.returncode, 0, p_st_a.stderr)
+            self.assertEqual(json.loads(p_st_a.stdout)["elapsed_source"], "persisted_session_clock")
+
+            p_mb_a = subprocess.run(
+                [
+                    sys.executable,
+                    str(helper),
+                    "maybe-backup",
+                    "--session-id",
+                    "sess-A",
+                    "--session-root",
+                    str(src),
+                    "--backup-dir",
+                    str(bk),
+                    "--elapsed-seconds",
+                    "25200",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_mb_a.returncode, 0, p_mb_a.stderr)
+            mb_a_json = json.loads(p_mb_a.stdout)
+            self.assertTrue(mb_a_json["triggered"])
+            self.assertTrue(mb_a_json["verified"])
+
+            # 9 & 10. Restauracao, checkpoints e protecao contra duplicacao preservados.
+            p_rs = subprocess.run(
+                [
+                    sys.executable,
+                    str(helper),
+                    "restore",
+                    "--archive",
+                    mb_a_json["backup"]["archive_path"],
+                    "--target-root",
+                    str(dst),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_rs.returncode, 0, p_rs.stderr)
+            rs_json = json.loads(p_rs.stdout)
+            self.assertEqual(rs_json["checkpoints_merged"], 4)
+            self.assertFalse((dst / "session_state" / "session_clock.json").exists())
+            self.assertTrue((dst / "session_state" / "previous_session_clock.json").is_file())
+
+            p_cr_done = subprocess.run(
+                [
+                    sys.executable,
+                    str(helper),
+                    "check-resume",
+                    "--session-root",
+                    str(dst),
+                    "--task-id",
+                    "task-done",
+                    "--idempotency-key",
+                    "idem-done",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_cr_done.returncode, 2)
+            self.assertEqual(json.loads(p_cr_done.stdout)["decision"], "skip_already_completed")
+
+            # 4. Reinicializacao para sess-B somente com --reset explicito (preservando checkpoints e backups).
+            snap_ckpt_before_reset = _snapshot_tree(src / "checkpoints")
+            snap_bk_before_reset = _snapshot_tree(bk)
+            p_reset_b = subprocess.run(
+                [
+                    sys.executable,
+                    str(helper),
+                    "start-session",
+                    "--session-id",
+                    "sess-B",
+                    "--session-root",
+                    str(src),
+                    "--reset",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_reset_b.returncode, 0, p_reset_b.stderr)
+            reset_json = json.loads(p_reset_b.stdout)
+            self.assertTrue(reset_json["ok"])
+            self.assertFalse(reset_json["already_started"])
+            self.assertTrue(reset_json["reset_performed"])
+            self.assertEqual(reset_json["previous_session_id"], "sess-A")
+            self.assertEqual(reset_json["clock"]["session_id"], "sess-B")
+            self.assertEqual(_snapshot_tree(src / "checkpoints"), snap_ckpt_before_reset)
+            self.assertEqual(_snapshot_tree(bk), snap_bk_before_reset)
+
+            # Apos reset explicito, sess-A passa a ser rejeitada e sess-B funciona.
+            p_st_a_old = subprocess.run(
+                [sys.executable, str(helper), "status", "--session-id", "sess-A", "--session-root", str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_st_a_old.returncode, 1)
+            self.assertEqual(json.loads(p_st_a_old.stdout)["error_code"], "session_clock_identity_mismatch")
+
+            p_st_b_ok = subprocess.run(
+                [sys.executable, str(helper), "status", "--session-id", "sess-B", "--session-root", str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_st_b_ok.returncode, 0, p_st_b_ok.stderr)
+            self.assertEqual(json.loads(p_st_b_ok.stdout)["budget_snapshot"]["session_id"], "sess-B")
+
+    def test_corrupt_session_clock_fails_closed_until_explicit_reset(self) -> None:
+        helper = ROOT / "scripts" / "kaggle_session_helper.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src = base / "s_corrupt"
+            bk = base / "bk"
+            clock_path = src / "session_state" / "session_clock.json"
+            clock_path.parent.mkdir(parents=True, exist_ok=True)
+            clock_path.write_text("{invalid json", encoding="utf-8")
+
+            for cmd in (
+                ["start-session", "--session-id", "s1", "--session-root", str(src)],
+                ["status", "--session-id", "s1", "--session-root", str(src)],
+                ["maybe-backup", "--session-id", "s1", "--session-root", str(src), "--backup-dir", str(bk)],
+                ["backup", "--session-id", "s1", "--session-root", str(src), "--backup-dir", str(bk)],
+            ):
+                proc = subprocess.run([sys.executable, str(helper), *cmd], capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 1, cmd)
+                self.assertFalse(json.loads(proc.stdout)["ok"])
+                self.assertEqual(clock_path.read_text(encoding="utf-8"), "{invalid json")
+            self.assertFalse(bk.exists())
+
+            p_reset = subprocess.run(
+                [sys.executable, str(helper), "start-session", "--session-id", "s1", "--session-root", str(src), "--reset"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_reset.returncode, 0, p_reset.stderr)
+            self.assertTrue(json.loads(p_reset.stdout)["reset_performed"])
+            self.assertEqual(json.loads(clock_path.read_text(encoding="utf-8"))["session_id"], "s1")
+
 
 if __name__ == "__main__":
     unittest.main()

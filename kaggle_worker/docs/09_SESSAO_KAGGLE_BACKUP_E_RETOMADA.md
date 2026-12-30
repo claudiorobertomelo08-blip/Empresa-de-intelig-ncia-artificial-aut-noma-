@@ -59,7 +59,7 @@ Fluxo recomendado:
      - `block_authorization_required`: login/MFA/CAPTCHA/sessão expirada → retomada automática proibida.
      - `allow_resume_from_checkpoint`: retoma com **nova lease** emitida pelo Gateway e **nova sessão gráfica** (`reused_live_session=false`).
 
-> **Importante:** `start-session` e `maybe-backup` **não são agendamento em segundo plano**. O Kaggle pode encerrar a sessão a qualquer momento e não garante daemons ou `cron`; a chamada precisa ocorrer explicitamente dentro da célula/loop ativo da sessão.
+> **Importante:** `start-session` e `maybe-backup` **não são agendamento em segundo plano**. O Kaggle pode encerrar a sessão a qualquer momento e não garante daemons ou `cron`; a chamada precisa ocorrer explicitamente dentro da célula/loop ativo da sessão. Além disso, `start-session`, `status`, `maybe-backup` e `backup` operam em modo **fail-closed** para identidade: se `session_clock.json` pertencer a outro `session_id` (ou estiver corrompido), a execução é interrompida com `session_clock_identity_mismatch` sem alterar relógio, backups ou ledger; reinicialização exige `--reset` explícito.
 
 ## 5. Comandos simples (copiar e executar)
 
