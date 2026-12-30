@@ -22,6 +22,11 @@ if grep -q "NÃO É UM LOCKFILE VÁLIDO" "${REQ_LOCK}"; then
   exit 1
 fi
 
+if grep -q "WARNING: The following packages were not pinned" "${REQ_LOCK}"; then
+  echo "[erro] requirements.lock contém pacotes não fixados (aviso do pip-compile); regenere com generate_lock.sh (--allow-unsafe)." >&2
+  exit 1
+fi
+
 python3 - "${REQ_LOCK}" <<'PY'
 import re
 import sys
@@ -76,6 +81,15 @@ if missing_pins:
     print(f"[erro] Pins obrigatórios ausentes: {sorted(missing_pins)}", file=sys.stderr)
     sys.exit(1)
 
+found_names = {re.sub(r"[-_.]+", "-", p.split("==", 1)[0]).lower() for p, _ in pkgs}
+if "modelscope" in found_names and "setuptools" not in found_names:
+    print(
+        "[erro] modelscope está fixado no lockfile sem setuptools fixado com hashes "
+        "(regenere com scripts/generate_lock.sh usando --allow-unsafe).",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 print(f"[ok] {len(pkgs)} pacotes fixados com hashes SHA-256 sintaticamente válidos.")
 PY
 
@@ -94,8 +108,10 @@ PY
     echo "[erro] 'pip' indisponível neste ambiente; não é possível executar dry-run." >&2
     exit 1
   fi
-  echo "[lock] Executando dry-run do pip com --require-hashes..."
+  echo "[lock] Executando dry-run do pip com --require-hashes --no-deps..."
   python3 -m pip install --dry-run --require-hashes --no-deps -r "${REQ_LOCK}"
+  echo "[lock] Executando dry-run de resolução completa com --require-hashes (sem --no-deps)..."
+  python3 -m pip install --dry-run --require-hashes -r "${REQ_LOCK}"
   echo "[ok] Dry-run concluído."
 else
   echo "[info] Dry-run do pip não executado (defina RUN_PIP_DRY_RUN=1 em ambiente autorizado)."

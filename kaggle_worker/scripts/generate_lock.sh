@@ -46,7 +46,13 @@ echo "[lock] Python: $(python3 --version)"
 echo "[lock] pip:    $(python3 -m pip --version)"
 echo "[lock] Gerando ${REQ_LOCK} com --generate-hashes..."
 
+# `--allow-unsafe` é obrigatório aqui porque `modelscope==1.40.3` declara
+# dependência de runtime incondicional em `setuptools` (e `paddlepaddle==3.3.1`
+# declara `setuptools; python_version >= "3.12"`). Sem `--allow-unsafe`, o
+# pip-compile omite `setuptools` e emite aviso, quebrando instalações limpas
+# com `--require-hashes` sem pacotes pré-instalados por acidente.
 pip-compile \
+  --allow-unsafe \
   --generate-hashes \
   --strip-extras \
   --no-emit-index-url \

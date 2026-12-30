@@ -23,17 +23,34 @@ on:
       - main
     paths:
       - "kaggle_worker/requirements.in"
+      - "kaggle_worker/requirements.lock"
+      - "kaggle_worker/scripts/**"
+      - "kaggle_worker/tests/test_environment_integration.py"
+      - "kaggle_worker/tests/test_agent_s3_controlled_https.py"
+      - ".github/workflows/homologate_kaggle_worker_runtime.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "kaggle_worker/requirements.in"
+      - "kaggle_worker/requirements.lock"
       - "kaggle_worker/scripts/**"
       - "kaggle_worker/tests/test_environment_integration.py"
       - "kaggle_worker/tests/test_agent_s3_controlled_https.py"
       - ".github/workflows/homologate_kaggle_worker_runtime.yml"
   workflow_dispatch:
+    inputs:
+      regenerate_lock:
+        description: "Regenerar kaggle_worker/requirements.lock com pip-compile --allow-unsafe mesmo se já existir"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: homologate-kaggle-worker-runtime-main
+  group: homologate-kaggle-worker-runtime-${{ github.event.pull_request.number || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -49,10 +66,9 @@ jobs:
       EVIDENCE_DIR: "evidence_runtime"
 
     steps:
-      - name: Checkout official main (read-only, no persisted token)
+      - name: Checkout target commit (read-only, no persisted token)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: main
           fetch-depth: 1
           persist-credentials: false
 
@@ -69,13 +85,20 @@ jobs:
           bash -n kaggle_worker/scripts/*.sh
           echo "source_commit=$(git rev-parse HEAD)" | tee "${EVIDENCE_DIR}/source_commit.txt"
 
-      - name: H2 — Generate and verify requirements.lock with real SHA-256 hashes (PyPI)
+      - name: H2 — Verify committed requirements.lock or generate with real SHA-256 hashes (PyPI)
         id: h2_lock
+        env:
+          REGENERATE_LOCK: ${{ inputs.regenerate_lock || 'false' }}
         run: |
           set -euo pipefail
-          python3 -m venv .venv-lock
-          .venv-lock/bin/pip install --upgrade pip pip-tools
-          PATH="${PWD}/.venv-lock/bin:${PATH}" bash kaggle_worker/scripts/generate_lock.sh 2>&1 | tee "${EVIDENCE_DIR}/h2_lockfile_generation.log"
+          if [[ -f kaggle_worker/requirements.lock && "${REGENERATE_LOCK}" != "true" ]]; then
+            echo "[lock] Validando kaggle_worker/requirements.lock já commitado (sem sobrescrever)." | tee "${EVIDENCE_DIR}/h2_lockfile_generation.log"
+          else
+            python3 -m venv .venv-lock
+            .venv-lock/bin/pip install --upgrade pip pip-tools
+            PATH="${PWD}/.venv-lock/bin:${PATH}" bash kaggle_worker/scripts/generate_lock.sh 2>&1 | tee "${EVIDENCE_DIR}/h2_lockfile_generation.log"
+            rm -rf .venv-lock
+          fi
           RUN_PIP_DRY_RUN=1 bash kaggle_worker/scripts/verify_lock.sh 2>&1 | tee -a "${EVIDENCE_DIR}/h2_lockfile_generation.log"
           python3 - <<'PY' | tee "${EVIDENCE_DIR}/h2_lockfile_report.txt"
           import hashlib, pathlib
@@ -91,23 +114,32 @@ jobs:
           print(f"sha256_hash_entries={len(hashes)}")
           PY
           cp kaggle_worker/requirements.lock "${EVIDENCE_DIR}/requirements.lock"
-          rm -rf .venv-lock
 
-      - name: H2 — Install runtime venv strictly from verified requirements.lock (--require-hashes --no-deps)
+      - name: H2 — Install clean runtime venv strictly from requirements.lock, run pip check & verify imports
         id: h2_install
         run: |
           set -euo pipefail
           python3 -m venv .venv-runtime
-          .venv-runtime/bin/pip install --require-hashes --no-deps -r kaggle_worker/requirements.lock 2>&1 | tee "${EVIDENCE_DIR}/h2_pip_install_locked.log"
+          # Remove setuptools pré-instalado pelo venv para provar que o lockfile é autossuficiente
+          # (sem depender de pacotes já presentes por acidente no ambiente).
+          .venv-runtime/bin/pip uninstall -y setuptools wheel 2>&1 | tee "${EVIDENCE_DIR}/h2_pip_install_locked.log" || true
+          # Instala resolvendo toda a árvore com hashes obrigatórios (sem --no-deps).
+          .venv-runtime/bin/pip install --require-hashes -r kaggle_worker/requirements.lock 2>&1 | tee -a "${EVIDENCE_DIR}/h2_pip_install_locked.log"
+          .venv-runtime/bin/pip check 2>&1 | tee -a "${EVIDENCE_DIR}/h2_pip_install_locked.log"
           .venv-runtime/bin/python - <<'PY' | tee "${EVIDENCE_DIR}/h2_runtime_versions.txt"
-          import importlib.metadata as md, sys
+          import importlib, importlib.metadata as md, sys
           print(f"python={sys.version.split()[0]}")
-          for pkg in ("gui-agents", "playwright", "PyVirtualDisplay", "PyAutoGUI", "greenlet", "openai", "Pillow"):
+          for pkg in ("gui-agents", "playwright", "PyVirtualDisplay", "PyAutoGUI", "greenlet", "openai", "Pillow", "modelscope", "setuptools"):
               try:
                   print(f"{pkg}=={md.version(pkg)}")
               except md.PackageNotFoundError:
                   print(f"{pkg}=MISSING")
+          for mod in ("gui_agents", "playwright.sync_api", "pyvirtualdisplay", "modelscope", "setuptools"):
+              importlib.import_module(mod)
+              print(f"import_ok={mod}")
           PY
+          # Dry-run adicional explícito com --require-hashes --no-deps para paridade histórica.
+          .venv-runtime/bin/pip install --dry-run --require-hashes --no-deps -r kaggle_worker/requirements.lock 2>&1 | tee -a "${EVIDENCE_DIR}/h2_pip_install_locked.log"
 
       - name: H3 — Install real Xvfb, xauth and Chromium and validate display, screenshot & cleanup
         id: h3_gui
