@@ -29,10 +29,15 @@ class CircuitState(str, Enum):
 
 
 class DeliveryStatus(str, Enum):
-    DELIVERED_TO_PANEL = "delivered_to_panel"
+    EVENT_GENERATED = "event_generated"
+    RECEIVED_BY_INBOX = "received_by_inbox"
+    DELIVERED_TO_UI = "delivered_to_ui"
+    RENDERED_IN_UI = "rendered_in_ui"
+    ACKNOWLEDGED = "acknowledged"
     PENDING_PANEL = "pending_panel"
     DELIVERY_FAILED = "delivery_failed"
     SUPPRESSED_DUPLICATE = "suppressed_duplicate"
+    DELIVERED_TO_PANEL = "delivered_to_panel"
 
 
 @dataclass(frozen=True)
@@ -97,7 +102,16 @@ class HealthAlert:
     occurrence_count: int
     first_seen_epoch: float
     last_seen_epoch: float
-    delivery_status: str = DeliveryStatus.PENDING_PANEL.value
+    delivery_status: str = DeliveryStatus.EVENT_GENERATED.value
+    lifecycle_stage: str = DeliveryStatus.EVENT_GENERATED.value
+    event_generated: bool = True
+    inbox_received: bool = False
+    inbox_received_at_epoch: float | None = None
+    delivered_to_ui: bool = False
+    delivered_to_ui_at_epoch: float | None = None
+    rendered_in_ui: bool = False
+    rendered_in_ui_at_epoch: float | None = None
+    rendered_surface: str | None = None
     notification_delivered: bool = False
     delivery_error: str | None = None
     displayed_surface: str | None = None

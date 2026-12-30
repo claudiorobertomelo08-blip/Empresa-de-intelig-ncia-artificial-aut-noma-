@@ -960,7 +960,7 @@ const ALLOWED_MODULE_COMMANDS: Record<'brain.cli' | 'commerce.cli' | 'health_mon
     'record-event',
     'attempt-gate',
   ]),
-  'health_monitor.cli': new Set(['status', 'evaluate']),
+  'health_monitor.cli': new Set(['status', 'evaluate', 'serve']),
 };
 
 function safeHttpErrorStatus(rawStatus: unknown, fallback: number): number {
@@ -2075,54 +2075,210 @@ async function bootstrap() {
     }
   });
 
-  // Protected on-demand GX IA Health Monitor routes (in-memory only; zero continuous polling or auto-switch).
-  interface SovereignHealthState {
-    alerts: Map<string, Record<string, unknown>>;
-    order: string[];
-    circuitBreakers: Record<string, unknown>;
-    auditEntries: Array<Record<string, unknown>>;
-    lastEvaluatedAt: string | null;
-    receiptSeq: number;
-  }
-  const healthState: SovereignHealthState = {
-    alerts: new Map(),
-    order: [],
-    circuitBreakers: {},
-    auditEntries: [],
-    lastEvaluatedAt: null,
-    receiptSeq: 0,
-  };
+  // Protected on-demand GX IA Health Monitor routes backed by a single stateful
+  // Python worker (`health_monitor.cli serve`, stdio JSON-lines, in-memory only,
+  // zero background threads, zero polling, zero DB persistence, zero auto-switch).
+  type HealthMonitorServeCmd =
+    | 'overview'
+    | 'evaluate'
+    | 'mark_delivered_to_ui'
+    | 'confirm_rendered'
+    | 'acknowledge';
+
   const HEALTH_PANEL_SURFACE = 'painel_soberano_saude';
-  const MAX_HEALTH_ALERTS = 200;
+  const HEALTH_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+  const HEALTH_REQUEST_TIMEOUT_MS = 12_000;
+
+  interface PendingHealthCall {
+    resolve: (data: Record<string, unknown>) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }
+
+  class HealthMonitorSessionBridge {
+    private child: ChildProcess | null = null;
+    private stdoutBuffer = '';
+    private reqSeq = 0;
+    private pending = new Map<number, PendingHealthCall>();
+    private queue: Promise<unknown> = Promise.resolve();
+    private sessionStartedAt: string | null = null;
+    private restartCount = 0;
+
+    private failAllPending(reason: string): void {
+      for (const [, entry] of this.pending) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error(reason));
+      }
+      this.pending.clear();
+    }
+
+    private ensureStarted(): ChildProcess {
+      if (this.child && this.child.exitCode === null && !this.child.killed) {
+        return this.child;
+      }
+      if (this.sessionStartedAt !== null) {
+        this.restartCount += 1;
+      }
+      this.stdoutBuffer = '';
+      const proc = spawn('python3', ['-m', 'health_monitor.cli', 'serve'], {
+        cwd: __dirname,
+        shell: false,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: buildSanitizedChildEnv({}),
+      });
+      this.child = proc;
+      this.sessionStartedAt = new Date().toISOString();
+
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        if (this.stdoutBuffer.length > HEALTH_MAX_RESPONSE_BYTES) {
+          this.stdoutBuffer = '';
+          this.failAllPending('Resposta do Health Monitor excedeu limite seguro.');
+          return;
+        }
+        this.stdoutBuffer += chunk.toString('utf8');
+        let nlIdx = this.stdoutBuffer.indexOf('\n');
+        while (nlIdx !== -1) {
+          const line = this.stdoutBuffer.slice(0, nlIdx).trim();
+          this.stdoutBuffer = this.stdoutBuffer.slice(nlIdx + 1);
+          nlIdx = this.stdoutBuffer.indexOf('\n');
+          if (!line) continue;
+          try {
+            const parsed = JSON.parse(line) as {
+              id?: number;
+              ok?: boolean;
+              data?: Record<string, unknown>;
+              message?: string;
+            };
+            const id = typeof parsed.id === 'number' ? parsed.id : -1;
+            const waiter = this.pending.get(id);
+            if (!waiter) continue;
+            this.pending.delete(id);
+            clearTimeout(waiter.timer);
+            const payload =
+              parsed.data && typeof parsed.data === 'object'
+                ? parsed.data
+                : { ok: Boolean(parsed.ok), message: redactServerText(String(parsed.message || '')) };
+            waiter.resolve(payload);
+          } catch {
+            // Ignore malformed line without crashing server.
+          }
+        }
+      });
+
+      proc.stderr?.on('data', () => {
+        // Swallow raw stderr to prevent leaking unexpected tokens into logs.
+      });
+
+      proc.on('exit', () => {
+        if (this.child === proc) {
+          this.child = null;
+        }
+        this.failAllPending('Processo em memória do Health Monitor foi encerrado.');
+      });
+
+      proc.on('error', (err) => {
+        if (this.child === proc) {
+          this.child = null;
+        }
+        this.failAllPending(`Falha no processo do Health Monitor: ${redactServerText(err.message)}`);
+      });
+
+      return proc;
+    }
+
+    public call(cmd: HealthMonitorServeCmd, payload: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+      const run = () =>
+        new Promise<Record<string, unknown>>((resolve, reject) => {
+          const proc = this.ensureStarted();
+          if (!proc.stdin || !proc.stdin.writable) {
+            reject(new Error('Canal stdin do Health Monitor indisponível.'));
+            return;
+          }
+          this.reqSeq += 1;
+          const id = this.reqSeq;
+          const timer = setTimeout(() => {
+            const waiter = this.pending.get(id);
+            if (waiter) {
+              this.pending.delete(id);
+              waiter.reject(new Error(`Timeout ao executar comando '${cmd}' no Health Monitor.`));
+            }
+          }, HEALTH_REQUEST_TIMEOUT_MS);
+          this.pending.set(id, { resolve, reject, timer });
+          const wire = `${JSON.stringify({ id, cmd, payload })}\n`;
+          proc.stdin.write(wire, 'utf8', (err) => {
+            if (err) {
+              const waiter = this.pending.get(id);
+              if (waiter) {
+                this.pending.delete(id);
+                clearTimeout(waiter.timer);
+                waiter.reject(new Error('Falha ao enviar comando ao Health Monitor.'));
+              }
+            }
+          });
+        });
+
+      const next = this.queue.then(run, run);
+      this.queue = next.catch(() => undefined);
+      return next;
+    }
+
+    public sessionMeta(): { session_started_at: string | null; worker_restart_count: number; panel_surface: string } {
+      return {
+        session_started_at: this.sessionStartedAt,
+        worker_restart_count: this.restartCount,
+        panel_surface: HEALTH_PANEL_SURFACE,
+      };
+    }
+
+    public stop(): void {
+      const proc = this.child;
+      this.child = null;
+      this.failAllPending('Servidor encerrando.');
+      if (!proc) return;
+      try {
+        proc.stdin?.end();
+      } catch {
+        // Ignore already closed stdin.
+      }
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // Ignore already exited process.
+      }
+    }
+  }
+
+  const healthBridge = new HealthMonitorSessionBridge();
 
   app.use('/api/health-monitor', requireAdmin);
 
-  app.get('/api/health-monitor/overview', (_req: Request, res: Response) => {
-    const alerts = [...healthState.order]
-      .reverse()
-      .map((id) => healthState.alerts.get(id))
-      .filter((a): a is Record<string, unknown> => Boolean(a));
-    const unacknowledgedCount = alerts.filter((a) => !a.acknowledged).length;
-    res.json({
-      ok: true,
-      mode: 'on_demand_in_memory',
-      continuous_monitoring: false,
-      auto_provider_switch: false,
-      persistence: 'in_memory_session_only',
-      panel_surface: HEALTH_PANEL_SURFACE,
-      last_evaluated_at: healthState.lastEvaluatedAt,
-      unacknowledged_count: unacknowledgedCount,
-      alerts,
-      circuit_breakers: healthState.circuitBreakers,
-      audit_entries: healthState.auditEntries.slice(-50),
-    });
+  app.get('/api/health-monitor/overview', async (_req: Request, res: Response) => {
+    try {
+      // Serving this authenticated admin response proves delivery to the authenticated UI,
+      // NOT rendering inside the browser DOM (which requires POST /confirm-rendered).
+      const data = await healthBridge.call('overview', { mark_delivered_to_ui: true });
+      res.json({
+        ...data,
+        ...healthBridge.sessionMeta(),
+        last_evaluated_at:
+          typeof data.last_evaluated_at_epoch === 'number'
+            ? new Date(data.last_evaluated_at_epoch * 1000).toISOString()
+            : null,
+      });
+    } catch (err) {
+      res.status(503).json({
+        ok: false,
+        error_code: 'health_monitor_unavailable',
+        message: redactServerText(err instanceof Error ? err.message : 'Health Monitor indisponível.'),
+      });
+    }
   });
 
   app.post('/api/health-monitor/evaluate', async (req: Request, res: Response) => {
     const raw = asPlainObject(req.body);
     const simulateFailure = raw.simulate_delivery_failure === true;
     const payload: Record<string, unknown> = Array.isArray(raw.samples)
-      ? { samples: raw.samples.slice(0, 10) }
+      ? { samples: raw.samples.slice(0, 10), simulate_delivery_failure: simulateFailure }
       : {
           provider_id: typeof raw.provider_id === 'string' ? raw.provider_id.slice(0, 80) : 'ollama/qwen3-1.7b-32k',
           component: typeof raw.component === 'string' ? raw.component.slice(0, 80) : 'brain_runtime',
@@ -2134,89 +2290,18 @@ async function bootstrap() {
           cost_usd: raw.cost_usd ?? null,
           quality_score: raw.quality_score ?? null,
           note: typeof raw.note === 'string' ? raw.note.slice(0, 240) : '',
+          observed_at_epoch: typeof raw.observed_at_epoch === 'number' ? raw.observed_at_epoch : null,
+          simulate_delivery_failure: simulateFailure,
         };
     try {
-      const { exitCode, data } = await runModuleCliJson(
-        'health_monitor.cli',
-        'evaluate',
-        payload,
-        {},
-        15_000,
-      );
-      if (exitCode !== 0 || data.ok === false) {
+      const data = await healthBridge.call('evaluate', payload);
+      if (data.ok === false) {
         res.status(400).json(data);
         return;
       }
-
-      const rawAlerts = Array.isArray(data.alerts_emitted) ? (data.alerts_emitted as Array<Record<string, unknown>>) : [];
-      const deliveryFailures: string[] = [];
-      const deliveredAlerts: Array<Record<string, unknown>> = [];
-
-      for (const item of rawAlerts) {
-        const alertId = typeof item.alert_id === 'string' ? item.alert_id : '';
-        if (!alertId || simulateFailure) {
-          item.delivery_status = 'delivery_failed';
-          item.notification_delivered = false;
-          item.delivery_error = simulateFailure
-            ? 'simulated_panel_delivery_failure'
-            : 'missing_alert_id';
-          deliveryFailures.push(alertId || 'unknown');
-          deliveredAlerts.push(item);
-          continue;
-        }
-        healthState.receiptSeq += 1;
-        const receiptId = `srv-pnl-${String(healthState.receiptSeq).padStart(5, '0')}`;
-        const stored: Record<string, unknown> = {
-          ...item,
-          title: redactServerText(String(item.title || '')),
-          message: redactServerText(String(item.message || '')),
-          delivery_status: 'delivered_to_panel',
-          notification_delivered: true,
-          displayed_surface: HEALTH_PANEL_SURFACE,
-          receipt_id: receiptId,
-          delivery_error: null,
-          acknowledged: false,
-          acknowledged_at_epoch: null,
-        };
-        if (!healthState.alerts.has(alertId)) {
-          healthState.order.push(alertId);
-        }
-        healthState.alerts.set(alertId, stored);
-        while (healthState.order.length > MAX_HEALTH_ALERTS) {
-          const oldest = healthState.order.shift();
-          if (oldest) healthState.alerts.delete(oldest);
-        }
-        // Read-back verification: only mark delivered after confirming presence in Sovereign Panel inbox.
-        const readBack = healthState.alerts.get(alertId);
-        if (readBack && readBack.displayed_surface === HEALTH_PANEL_SURFACE && readBack.receipt_id === receiptId) {
-          deliveredAlerts.push(readBack);
-        } else {
-          item.delivery_status = 'delivery_failed';
-          item.notification_delivered = false;
-          item.delivery_error = 'panel_readback_verification_failed';
-          deliveryFailures.push(alertId);
-          deliveredAlerts.push(item);
-        }
-      }
-
-      if (data.circuit_breakers && typeof data.circuit_breakers === 'object') {
-        healthState.circuitBreakers = {
-          ...healthState.circuitBreakers,
-          ...(data.circuit_breakers as Record<string, unknown>),
-        };
-      }
-      if (Array.isArray(data.audit_entries)) {
-        const incoming = data.audit_entries as Array<Record<string, unknown>>;
-        healthState.auditEntries = [...healthState.auditEntries, ...incoming].slice(-200);
-      }
-      healthState.lastEvaluatedAt = new Date().toISOString();
-
       res.json({
         ...data,
-        panel_surface: HEALTH_PANEL_SURFACE,
-        alerts_emitted: deliveredAlerts,
-        delivery_failures: deliveryFailures,
-        all_notifications_delivered: deliveryFailures.length === 0,
+        ...healthBridge.sessionMeta(),
       });
     } catch (err) {
       res.status(500).json({
@@ -2227,17 +2312,71 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/health-monitor/acknowledge', (req: Request, res: Response) => {
+  app.post('/api/health-monitor/confirm-rendered', async (req: Request, res: Response) => {
     const raw = asPlainObject(req.body);
-    const alertId = typeof raw.alert_id === 'string' ? raw.alert_id.trim() : '';
-    const record = healthState.alerts.get(alertId);
-    if (!record) {
-      res.status(404).json({ ok: false, error_code: 'alert_not_found', message: 'Alerta não encontrado no Painel.' });
+    const alertsInput = Array.isArray(raw.alerts) ? raw.alerts.slice(0, 200) : [];
+    if (alertsInput.length === 0) {
+      res.status(400).json({
+        ok: false,
+        error_code: 'invalid_input',
+        message: 'Informe ao menos um item {alert_id, receipt_id} renderizado na interface.',
+      });
       return;
     }
-    record.acknowledged = true;
-    record.acknowledged_at_epoch = Math.round(Date.now() / 1000);
-    res.json({ ok: true, alert: record });
+    const sanitizedItems = alertsInput.map((item) => {
+      const obj = asPlainObject(item);
+      return {
+        alert_id: typeof obj.alert_id === 'string' ? obj.alert_id.trim().slice(0, 80) : '',
+        receipt_id: typeof obj.receipt_id === 'string' ? obj.receipt_id.trim().slice(0, 80) : '',
+      };
+    });
+    const surface = typeof raw.surface === 'string' ? raw.surface.trim().slice(0, 80) : HEALTH_PANEL_SURFACE;
+    try {
+      const data = await healthBridge.call('confirm_rendered', {
+        alerts: sanitizedItems,
+        surface,
+      });
+      if (data.ok === false) {
+        res.status(400).json(data);
+        return;
+      }
+      res.json({
+        ...data,
+        ...healthBridge.sessionMeta(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error_code: 'health_monitor_confirm_failed',
+        message: redactServerText(err instanceof Error ? err.message : 'Falha ao confirmar renderização.'),
+      });
+    }
+  });
+
+  app.post('/api/health-monitor/acknowledge', async (req: Request, res: Response) => {
+    const raw = asPlainObject(req.body);
+    const alertId = typeof raw.alert_id === 'string' ? raw.alert_id.trim().slice(0, 80) : '';
+    if (!alertId) {
+      res.status(400).json({ ok: false, error_code: 'invalid_input', message: 'Campo alert_id obrigatório.' });
+      return;
+    }
+    try {
+      const data = await healthBridge.call('acknowledge', { alert_id: alertId });
+      if (data.ok === false) {
+        res.status(data.error_code === 'alert_not_found' ? 404 : 400).json(data);
+        return;
+      }
+      res.json({
+        ...data,
+        ...healthBridge.sessionMeta(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error_code: 'health_monitor_ack_failed',
+        message: redactServerText(err instanceof Error ? err.message : 'Falha ao registrar ciência.'),
+      });
+    }
   });
 
   // Allowlisted read-only notebook downloads (zero secrets inside notebooks).
@@ -2279,6 +2418,7 @@ async function bootstrap() {
 
   const shutdown = async () => {
     server.close();
+    healthBridge.stop();
     await stopCloudflareTunnel();
     await stopPythonGateway();
     process.exit(0);

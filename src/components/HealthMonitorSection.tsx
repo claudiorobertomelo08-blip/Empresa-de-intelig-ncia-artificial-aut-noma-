@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle2, RefreshCw, ShieldAlert } from 'lucide-react';
 import { AuthGateCard, type AuthStatus } from './AuthGateCard';
 
@@ -16,6 +16,12 @@ interface HealthAlertItem {
   fallback_decision: string;
   occurrence_count: number;
   delivery_status: string;
+  lifecycle_stage: string;
+  event_generated: boolean;
+  inbox_received: boolean;
+  delivered_to_ui: boolean;
+  rendered_in_ui: boolean;
+  rendered_surface: string | null;
   notification_delivered: boolean;
   displayed_surface: string | null;
   receipt_id: string | null;
@@ -53,6 +59,12 @@ interface HealthOverviewResponse {
   panel_surface: string;
   last_evaluated_at: string | null;
   unacknowledged_count: number;
+  inbox_received_count: number;
+  delivered_to_ui_count: number;
+  rendered_in_ui_count: number;
+  render_pending_count: number;
+  delivery_failed_count: number;
+  active_incidents_count: number;
   alerts: HealthAlertItem[];
   circuit_breakers: Record<string, CircuitBreakerItem>;
   audit_entries: AuditEntryItem[];
@@ -88,6 +100,15 @@ const SEVERITY_STYLE: Record<string, { label: string; text: string; border: stri
   },
 };
 
+const STAGE_LABEL: Record<string, string> = {
+  event_generated: 'Evento gerado',
+  received_by_inbox: 'No inbox do servidor',
+  delivered_to_ui: 'Entregue à interface (aguardando renderização)',
+  rendered_in_ui: 'Renderizado na interface (aguardando ciência)',
+  acknowledged: 'Ciência registrada pelo fundador',
+  delivery_failed: 'Falha na entrega',
+};
+
 export function HealthMonitorSection({
   adminToken,
   authStatus,
@@ -100,6 +121,8 @@ export function HealthMonitorSection({
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const renderAckSentRef = useRef<Set<string>>(new Set());
 
   const authHeaders = useCallback(
     (includeJson = false): Record<string, string> => {
@@ -136,6 +159,79 @@ export function HealthMonitorSection({
     }
   }, [adminToken, loadOverview]);
 
+  // Explicit browser render confirmation: ONLY fires after React paints the alert DOM node
+  // with matching data-health-alert-id and data-receipt-id attributes.
+  useEffect(() => {
+    if (!adminToken || !overview || !listContainerRef.current) return;
+    const container = listContainerRef.current;
+    const pendingToConfirm: Array<{ alert_id: string; receipt_id: string }> = [];
+
+    for (const alert of overview.alerts) {
+      if (!alert.inbox_received || !alert.delivered_to_ui || alert.rendered_in_ui || !alert.receipt_id) {
+        continue;
+      }
+      const ackKey = `${alert.alert_id}:${alert.receipt_id}`;
+      if (renderAckSentRef.current.has(ackKey)) continue;
+
+      const node = container.querySelector(
+        `[data-health-alert-id="${CSS.escape(alert.alert_id)}"][data-receipt-id="${CSS.escape(alert.receipt_id)}"]`,
+      );
+      if (node) {
+        renderAckSentRef.current.add(ackKey);
+        pendingToConfirm.push({ alert_id: alert.alert_id, receipt_id: alert.receipt_id });
+      }
+    }
+
+    if (pendingToConfirm.length === 0) return;
+
+    void fetch('/api/health-monitor/confirm-rendered', {
+      method: 'POST',
+      headers: authHeaders(true),
+      body: JSON.stringify({
+        alerts: pendingToConfirm,
+        surface: overview.panel_surface || 'painel_soberano_saude',
+      }),
+    })
+      .then(async (res) => {
+        if (res.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        if (!res.ok) {
+          for (const item of pendingToConfirm) {
+            renderAckSentRef.current.delete(`${item.alert_id}:${item.receipt_id}`);
+          }
+          return;
+        }
+        const data = (await res.json()) as {
+          confirmed?: HealthAlertItem[];
+          unacknowledged_count?: number;
+          rendered_in_ui_count?: number;
+          render_pending_count?: number;
+        };
+        const confirmedMap = new Map((data.confirmed ?? []).map((item) => [item.alert_id, item]));
+        if (confirmedMap.size === 0) return;
+        setOverview((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            unacknowledged_count: data.unacknowledged_count ?? prev.unacknowledged_count,
+            rendered_in_ui_count: data.rendered_in_ui_count ?? prev.rendered_in_ui_count,
+            render_pending_count: data.render_pending_count ?? prev.render_pending_count,
+            alerts: prev.alerts.map((a) => confirmedMap.get(a.alert_id) ?? a),
+          };
+        });
+        if (typeof data.unacknowledged_count === 'number') {
+          onUnackCountChange?.(data.unacknowledged_count);
+        }
+      })
+      .catch(() => {
+        for (const item of pendingToConfirm) {
+          renderAckSentRef.current.delete(`${item.alert_id}:${item.receipt_id}`);
+        }
+      });
+  }, [adminToken, overview, authHeaders, onUnauthorized, onUnackCountChange]);
+
   if (!adminToken) {
     return (
       <AuthGateCard
@@ -165,12 +261,18 @@ export function HealthMonitorSection({
         setFeedback(`Falha na avaliação (${label}): ${data.message || 'erro desconhecido'}.`);
       } else {
         const emitted = Array.isArray(data.alerts_emitted) ? data.alerts_emitted.length : 0;
+        const deduped = Array.isArray(data.suppressed_duplicates) ? data.suppressed_duplicates.length : 0;
+        const recovered = Array.isArray(data.recoveries) ? data.recoveries.length : 0;
         const failed = Array.isArray(data.delivery_failures) ? data.delivery_failures.length : 0;
-        setFeedback(
-          failed > 0
-            ? `${label}: ${emitted} evento(s) gerado(s), ${failed} falha(s) de entrega (não declarado como entregue).`
-            : `${label}: ${emitted} aviso(s) entregue(s) e confirmado(s) no Painel Soberano.`,
-        );
+        if (failed > 0) {
+          setFeedback(
+            `${label}: ${emitted} evento(s) gerado(s), ${failed} falha(s) de entrega (não declarado como entregue).`,
+          );
+        } else {
+          setFeedback(
+            `${label}: ${emitted} novo(s) no inbox, ${deduped} duplicado(s) suprimido(s), ${recovered} recuperação(ões). Aguardando confirmação de renderização da interface.`,
+          );
+        }
       }
       await loadOverview();
     } finally {
@@ -202,14 +304,15 @@ export function HealthMonitorSection({
       <section className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6 pb-6 border-b border-slate-200">
         <div className="space-y-2 max-w-2xl">
           <p className="text-xs font-medium text-slate-500">
-            GX IA Health Monitor · Sob demanda · Somente memória de sessão · Zero troca automática de provedor
+            GX IA Health Monitor · Sob demanda · Estado em sessão · Zero troca automática de provedor
           </p>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">
             Saúde Operacional e Avisos ao Fundador
           </h1>
           <p className="text-sm leading-relaxed text-slate-600">
             Avalia disponibilidade, cota, latência, erros recorrentes, custo e qualidade sob demanda.
-            Um aviso só é marcado como entregue após confirmação de leitura no inbox do Painel Soberano.
+            Cada aviso percorre cinco estados separados: gerado, no inbox, entregue à interface,
+            renderizado no navegador e ciência do fundador.
           </p>
         </div>
 
@@ -303,6 +406,29 @@ export function HealthMonitorSection({
               void runSimulation(
                 {
                   provider_id: 'external_llm_sim',
+                  component: 'brain_runtime',
+                  available: true,
+                  quota_used_ratio: 0.2,
+                  latency_ms: 420,
+                  consecutive_errors: 0,
+                  error_rate: 0,
+                  cost_usd: 0,
+                  quality_score: 0.95,
+                },
+                'Recuperação de provedor simulado',
+              )
+            }
+            className="px-3 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md hover:bg-emerald-100 disabled:opacity-50 cursor-pointer"
+          >
+            Simular recuperação
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              void runSimulation(
+                {
+                  provider_id: 'external_llm_sim',
                   component: 'gateway',
                   available: false,
                   simulate_delivery_failure: true,
@@ -323,16 +449,18 @@ export function HealthMonitorSection({
       </section>
 
       <section className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
           <div className="flex items-center gap-2">
             <ShieldAlert className="w-4 h-4 text-[#0f4c5c]" />
             <h2 className="text-base font-semibold text-slate-900">
-              Avisos exibidos no Painel Soberano ({alerts.length})
+              Avisos no Painel Soberano ({alerts.length})
             </h2>
           </div>
-          <span className="text-xs text-slate-500 tabular-nums">
-            Pendentes de ciência: {overview?.unacknowledged_count ?? 0}
-          </span>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500 tabular-nums">
+            <span>Renderizados: {overview?.rendered_in_ui_count ?? 0}</span>
+            <span>Aguardando renderização: {overview?.render_pending_count ?? 0}</span>
+            <span>Pendentes de ciência: {overview?.unacknowledged_count ?? 0}</span>
+          </div>
         </div>
 
         {alerts.length === 0 ? (
@@ -343,13 +471,17 @@ export function HealthMonitorSection({
             </span>
           </div>
         ) : (
-          <div className="space-y-3">
+          <div ref={listContainerRef} className="space-y-3">
             {alerts.map((alert) => {
               const sev = SEVERITY_STYLE[alert.severity] ?? SEVERITY_STYLE.info;
+              const stageLabel = STAGE_LABEL[alert.lifecycle_stage] ?? alert.lifecycle_stage;
               return (
                 <article
                   key={alert.alert_id}
                   data-testid="sovereign-health-alert"
+                  data-health-alert-id={alert.alert_id}
+                  data-receipt-id={alert.receipt_id ?? ''}
+                  data-lifecycle-stage={alert.lifecycle_stage}
                   className={`border rounded-md p-4 space-y-2 ${sev.border} ${sev.bg}`}
                 >
                   <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
@@ -379,10 +511,13 @@ export function HealthMonitorSection({
                   <div className="text-[11px] font-mono text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
                     <span>componente={alert.component}</span>
                     <span>dimensão={alert.dimension}</span>
+                    <span>ocorrências={alert.occurrence_count}</span>
                     <span>cb={alert.circuit_state}</span>
                     <span>fallback={alert.fallback_decision}</span>
                     <span>
-                      entrega={alert.notification_delivered ? `confirmado (${alert.receipt_id})` : `falha (${alert.delivery_error || 'não entregue'})`}
+                      estado={stageLabel}
+                      {alert.receipt_id ? ` (${alert.receipt_id})` : ''}
+                      {alert.delivery_error ? ` — ${alert.delivery_error}` : ''}
                     </span>
                   </div>
                 </article>

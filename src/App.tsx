@@ -139,7 +139,9 @@ export default function App() {
                   : 'text-slate-600 hover:bg-slate-100'
               }`}
             >
-              {item.label}
+              {item.id === 'health' && healthUnackCount > 0
+                ? `${item.label} (${healthUnackCount})`
+                : item.label}
             </button>
           ))}
         </nav>
