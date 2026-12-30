@@ -950,7 +950,7 @@ async function runPythonCliJson(
   return JSON.parse(res.stdout);
 }
 
-const ALLOWED_MODULE_COMMANDS: Record<'brain.cli' | 'commerce.cli', ReadonlySet<string>> = {
+const ALLOWED_MODULE_COMMANDS: Record<'brain.cli' | 'commerce.cli' | 'health_monitor.cli', ReadonlySet<string>> = {
   'brain.cli': new Set(['status', 'diagnose', 'chat', 'list-episodes', 'add-episode']),
   'commerce.cli': new Set([
     'overview',
@@ -960,6 +960,7 @@ const ALLOWED_MODULE_COMMANDS: Record<'brain.cli' | 'commerce.cli', ReadonlySet<
     'record-event',
     'attempt-gate',
   ]),
+  'health_monitor.cli': new Set(['status', 'evaluate']),
 };
 
 function safeHttpErrorStatus(rawStatus: unknown, fallback: number): number {
@@ -976,7 +977,7 @@ function asPlainObject(body: unknown): Record<string, unknown> {
 }
 
 function runModuleCliJson(
-  moduleName: 'brain.cli' | 'commerce.cli',
+  moduleName: 'brain.cli' | 'commerce.cli' | 'health_monitor.cli',
   command: string,
   payload: Record<string, unknown> | null,
   extraEnv: Record<string, string>,
@@ -2072,6 +2073,171 @@ async function bootstrap() {
         message: redactServerText(err instanceof Error ? err.message : 'Bloqueado por segurança (fail-closed).'),
       });
     }
+  });
+
+  // Protected on-demand GX IA Health Monitor routes (in-memory only; zero continuous polling or auto-switch).
+  interface SovereignHealthState {
+    alerts: Map<string, Record<string, unknown>>;
+    order: string[];
+    circuitBreakers: Record<string, unknown>;
+    auditEntries: Array<Record<string, unknown>>;
+    lastEvaluatedAt: string | null;
+    receiptSeq: number;
+  }
+  const healthState: SovereignHealthState = {
+    alerts: new Map(),
+    order: [],
+    circuitBreakers: {},
+    auditEntries: [],
+    lastEvaluatedAt: null,
+    receiptSeq: 0,
+  };
+  const HEALTH_PANEL_SURFACE = 'painel_soberano_saude';
+  const MAX_HEALTH_ALERTS = 200;
+
+  app.use('/api/health-monitor', requireAdmin);
+
+  app.get('/api/health-monitor/overview', (_req: Request, res: Response) => {
+    const alerts = [...healthState.order]
+      .reverse()
+      .map((id) => healthState.alerts.get(id))
+      .filter((a): a is Record<string, unknown> => Boolean(a));
+    const unacknowledgedCount = alerts.filter((a) => !a.acknowledged).length;
+    res.json({
+      ok: true,
+      mode: 'on_demand_in_memory',
+      continuous_monitoring: false,
+      auto_provider_switch: false,
+      persistence: 'in_memory_session_only',
+      panel_surface: HEALTH_PANEL_SURFACE,
+      last_evaluated_at: healthState.lastEvaluatedAt,
+      unacknowledged_count: unacknowledgedCount,
+      alerts,
+      circuit_breakers: healthState.circuitBreakers,
+      audit_entries: healthState.auditEntries.slice(-50),
+    });
+  });
+
+  app.post('/api/health-monitor/evaluate', async (req: Request, res: Response) => {
+    const raw = asPlainObject(req.body);
+    const simulateFailure = raw.simulate_delivery_failure === true;
+    const payload: Record<string, unknown> = Array.isArray(raw.samples)
+      ? { samples: raw.samples.slice(0, 10) }
+      : {
+          provider_id: typeof raw.provider_id === 'string' ? raw.provider_id.slice(0, 80) : 'ollama/qwen3-1.7b-32k',
+          component: typeof raw.component === 'string' ? raw.component.slice(0, 80) : 'brain_runtime',
+          available: raw.available !== false,
+          quota_used_ratio: raw.quota_used_ratio ?? null,
+          latency_ms: raw.latency_ms ?? null,
+          consecutive_errors: raw.consecutive_errors ?? 0,
+          error_rate: raw.error_rate ?? null,
+          cost_usd: raw.cost_usd ?? null,
+          quality_score: raw.quality_score ?? null,
+          note: typeof raw.note === 'string' ? raw.note.slice(0, 240) : '',
+        };
+    try {
+      const { exitCode, data } = await runModuleCliJson(
+        'health_monitor.cli',
+        'evaluate',
+        payload,
+        {},
+        15_000,
+      );
+      if (exitCode !== 0 || data.ok === false) {
+        res.status(400).json(data);
+        return;
+      }
+
+      const rawAlerts = Array.isArray(data.alerts_emitted) ? (data.alerts_emitted as Array<Record<string, unknown>>) : [];
+      const deliveryFailures: string[] = [];
+      const deliveredAlerts: Array<Record<string, unknown>> = [];
+
+      for (const item of rawAlerts) {
+        const alertId = typeof item.alert_id === 'string' ? item.alert_id : '';
+        if (!alertId || simulateFailure) {
+          item.delivery_status = 'delivery_failed';
+          item.notification_delivered = false;
+          item.delivery_error = simulateFailure
+            ? 'simulated_panel_delivery_failure'
+            : 'missing_alert_id';
+          deliveryFailures.push(alertId || 'unknown');
+          deliveredAlerts.push(item);
+          continue;
+        }
+        healthState.receiptSeq += 1;
+        const receiptId = `srv-pnl-${String(healthState.receiptSeq).padStart(5, '0')}`;
+        const stored: Record<string, unknown> = {
+          ...item,
+          title: redactServerText(String(item.title || '')),
+          message: redactServerText(String(item.message || '')),
+          delivery_status: 'delivered_to_panel',
+          notification_delivered: true,
+          displayed_surface: HEALTH_PANEL_SURFACE,
+          receipt_id: receiptId,
+          delivery_error: null,
+          acknowledged: false,
+          acknowledged_at_epoch: null,
+        };
+        if (!healthState.alerts.has(alertId)) {
+          healthState.order.push(alertId);
+        }
+        healthState.alerts.set(alertId, stored);
+        while (healthState.order.length > MAX_HEALTH_ALERTS) {
+          const oldest = healthState.order.shift();
+          if (oldest) healthState.alerts.delete(oldest);
+        }
+        // Read-back verification: only mark delivered after confirming presence in Sovereign Panel inbox.
+        const readBack = healthState.alerts.get(alertId);
+        if (readBack && readBack.displayed_surface === HEALTH_PANEL_SURFACE && readBack.receipt_id === receiptId) {
+          deliveredAlerts.push(readBack);
+        } else {
+          item.delivery_status = 'delivery_failed';
+          item.notification_delivered = false;
+          item.delivery_error = 'panel_readback_verification_failed';
+          deliveryFailures.push(alertId);
+          deliveredAlerts.push(item);
+        }
+      }
+
+      if (data.circuit_breakers && typeof data.circuit_breakers === 'object') {
+        healthState.circuitBreakers = {
+          ...healthState.circuitBreakers,
+          ...(data.circuit_breakers as Record<string, unknown>),
+        };
+      }
+      if (Array.isArray(data.audit_entries)) {
+        const incoming = data.audit_entries as Array<Record<string, unknown>>;
+        healthState.auditEntries = [...healthState.auditEntries, ...incoming].slice(-200);
+      }
+      healthState.lastEvaluatedAt = new Date().toISOString();
+
+      res.json({
+        ...data,
+        panel_surface: HEALTH_PANEL_SURFACE,
+        alerts_emitted: deliveredAlerts,
+        delivery_failures: deliveryFailures,
+        all_notifications_delivered: deliveryFailures.length === 0,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error_code: 'health_monitor_failed',
+        message: redactServerText(err instanceof Error ? err.message : 'Falha ao avaliar saúde operacional.'),
+      });
+    }
+  });
+
+  app.post('/api/health-monitor/acknowledge', (req: Request, res: Response) => {
+    const raw = asPlainObject(req.body);
+    const alertId = typeof raw.alert_id === 'string' ? raw.alert_id.trim() : '';
+    const record = healthState.alerts.get(alertId);
+    if (!record) {
+      res.status(404).json({ ok: false, error_code: 'alert_not_found', message: 'Alerta não encontrado no Painel.' });
+      return;
+    }
+    record.acknowledged = true;
+    record.acknowledged_at_epoch = Math.round(Date.now() / 1000);
+    res.json({ ok: true, alert: record });
   });
 
   // Allowlisted read-only notebook downloads (zero secrets inside notebooks).

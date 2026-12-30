@@ -3,16 +3,18 @@ import { Download } from 'lucide-react';
 import { PACKAGE_FILES } from './data/packageBundle';
 import { buildPackageZipBlob, triggerDownload } from './utils/zipBuilder';
 import { BrainSection } from './components/BrainSection';
+import { HealthMonitorSection } from './components/HealthMonitorSection';
 import { CommerceSection } from './components/CommerceSection';
 import { LiveConsoleSection } from './components/LiveConsoleSection';
 import { GoogleEnvsSection } from './components/GoogleEnvsSection';
 import { FilesHubSection } from './components/FilesHubSection';
 import type { AuthStatus } from './components/AuthGateCard';
 
-type TabId = 'brain' | 'commerce' | 'live' | 'envs' | 'files';
+type TabId = 'brain' | 'health' | 'commerce' | 'live' | 'envs' | 'files';
 
 const NAV_ITEMS: { id: TabId; label: string }[] = [
   { id: 'brain', label: 'Cérebro' },
+  { id: 'health', label: 'Saúde' },
   { id: 'commerce', label: 'Comercial' },
   { id: 'live', label: 'Execução' },
   { id: 'envs', label: 'Ambientes' },
@@ -27,6 +29,7 @@ export default function App() {
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [healthUnackCount, setHealthUnackCount] = useState(0);
 
   const checkAuthStatus = useCallback(async (tokenOverride?: string | null) => {
     const active = tokenOverride === undefined ? adminToken : tokenOverride;
@@ -104,7 +107,9 @@ export default function App() {
                     : 'text-slate-600 border-transparent hover:text-slate-900'
                 }`}
               >
-                {item.label}
+                {item.id === 'health' && healthUnackCount > 0
+                  ? `${item.label} (${healthUnackCount})`
+                  : item.label}
               </button>
             ))}
           </nav>
@@ -149,6 +154,16 @@ export default function App() {
             onAuthenticated={handleAuthenticated}
             onUnauthorized={handleUnauthorized}
             onLogout={handleLogout}
+          />
+        )}
+        {activeTab === 'health' && (
+          <HealthMonitorSection
+            adminToken={adminToken}
+            authStatus={authStatus}
+            authLoading={authLoading}
+            onAuthenticated={handleAuthenticated}
+            onUnauthorized={handleUnauthorized}
+            onUnackCountChange={setHealthUnackCount}
           />
         )}
         {activeTab === 'commerce' && (

@@ -22,8 +22,11 @@ on:
       - "scripts/ci/**"
       - "brain/**"
       - "commerce/**"
+      - "health_monitor/**"
       - "opencode.json"
+      - "src/App.tsx"
       - "src/components/BrainSection.tsx"
+      - "src/components/HealthMonitorSection.tsx"
       - "src/components/CommerceSection.tsx"
       - "server.ts"
       - "package.json"
@@ -39,8 +42,11 @@ on:
       - "scripts/ci/**"
       - "brain/**"
       - "commerce/**"
+      - "health_monitor/**"
       - "opencode.json"
+      - "src/App.tsx"
       - "src/components/BrainSection.tsx"
+      - "src/components/HealthMonitorSection.tsx"
       - "src/components/CommerceSection.tsx"
       - "server.ts"
       - "package.json"
@@ -168,6 +174,12 @@ jobs:
           set -euo pipefail
           python3 -m unittest discover -s commerce/tests -p 'test_*.py' -v 2>&1 | tee "${EVIDENCE_DIR}/regression_commerce.log"
 
+      - name: Run regression suite — health_monitor
+        id: reg_health
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s health_monitor/tests -p 'test_*.py' -v 2>&1 | tee "${EVIDENCE_DIR}/regression_health_monitor.log"
+
       - name: Publish regression summary table (no secrets)
         if: always()
         env:
@@ -176,6 +188,7 @@ jobs:
           OUT_KW: ${{ steps.reg_worker.outcome }}
           OUT_BRAIN: ${{ steps.reg_brain.outcome }}
           OUT_COMMERCE: ${{ steps.reg_commerce.outcome }}
+          OUT_HEALTH: ${{ steps.reg_health.outcome }}
         run: |
           set -euo pipefail
           {
@@ -188,6 +201,7 @@ jobs:
             echo "| \`kaggle_worker/tests\` | \`${OUT_KW}\` |"
             echo "| \`brain/tests\` | \`${OUT_BRAIN}\` |"
             echo "| \`commerce/tests\` | \`${OUT_COMMERCE}\` |"
+            echo "| \`health_monitor/tests\` | \`${OUT_HEALTH}\` |"
             echo ""
             echo "- Execução remota no Kaggle: \`false\` | Internet no Kaggle: \`false\` | Secrets utilizados: \`none\`"
           } | tee -a "${GITHUB_STEP_SUMMARY}"
