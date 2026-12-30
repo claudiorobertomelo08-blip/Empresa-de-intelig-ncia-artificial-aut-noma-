@@ -20,10 +20,7 @@ on:
         required: false
         default: ""
 
-permissions:
-  actions: read
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: promote-requirements-lock
@@ -32,6 +29,15 @@ concurrency:
 jobs:
   promote:
     name: Open PR with exact verified requirements.lock
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    outputs:
+      status: ${{ steps.create_pr.outputs.status }}
+      branch: ${{ steps.create_pr.outputs.branch }}
+      head_sha: ${{ steps.create_pr.outputs.head_sha }}
+      pr_number: ${{ steps.create_pr.outputs.pr_number }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     env:
@@ -123,6 +129,32 @@ jobs:
           REPO: ${{ github.repository }}
           BASE_BRANCH: main
           TARGET_PATH: kaggle_worker/requirements.lock
+        id: create_pr
         run: |
           set -euo pipefail
           bash scripts/ci/promote_requirements_lock.sh
+
+  # Homologação automática do commit exato confirmado da PR, na mesma execução.
+  # Só executa quando uma PR foi efetivamente criada ou reutilizada com headRefOid
+  # confirmado igual ao SHA da branch remota (nunca em already_on_base).
+  # Permissões mínimas (contents: read), sem secrets e sem aprovação/merge automático.
+  homologate_pr_offline:
+    name: Auto homologation (offline) on PR head
+    needs: promote
+    if: (needs.promote.outputs.status == 'pr_created' || needs.promote.outputs.status == 'pr_reused') && needs.promote.outputs.head_sha != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/homologate_kaggle_worker.yml
+    with:
+      checkout_ref: ${{ needs.promote.outputs.head_sha }}
+
+  homologate_pr_runtime:
+    name: Auto homologation (runtime H2/H3/H4) on PR head
+    needs: promote
+    if: (needs.promote.outputs.status == 'pr_created' || needs.promote.outputs.status == 'pr_reused') && needs.promote.outputs.head_sha != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/homologate_kaggle_worker_runtime.yml
+    with:
+      checkout_ref: ${{ needs.promote.outputs.head_sha }}
+      regenerate_lock: false
