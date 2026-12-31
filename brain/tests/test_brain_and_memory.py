@@ -402,62 +402,64 @@ class TestOpenCodeAndOllamaIntegration(unittest.TestCase):
             ol = OllamaClient(base_url=ol_url, target_model="qwen3-1.7b-32k")
             oc = OpenCodeBrainClient(base_url=oc_url)
 
-            # Modelo ausente no Ollama com OpenCode saudavel
-            d_missing = run_brain_diagnostics(include_live_chat=False, opencode_client=oc, ollama_client=ol)
-            self.assertEqual(d_missing["overall_state"], "opencode_only_model_missing")
-            self.assertFalse(d_missing["qwen_confirmed_in_ollama"])
+            # Simula maquina com >= 8192 MB para exercitar a matriz HTTP pos-gate (o bloqueio < 8192 MB e testado em TestRev223HardwareGateFailClosed).
+            with mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=16_384):
+                # Modelo ausente no Ollama com OpenCode saudavel
+                d_missing = run_brain_diagnostics(include_live_chat=False, opencode_client=oc, ollama_client=ol)
+                self.assertEqual(d_missing["overall_state"], "opencode_only_model_missing")
+                self.assertFalse(d_missing["qwen_confirmed_in_ollama"])
 
-            # Somente Ollama disponivel (OpenCode indisponivel)
-            state["models"] = [{"name": "qwen3-1.7b-32k:latest"}]
-            state["oc_healthy"] = False
-            d_oc_down = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
-            self.assertEqual(d_oc_down["overall_state"], "communication_failed")
-            self.assertFalse(d_oc_down["end_to_end_verified"])
+                # Somente Ollama disponivel (OpenCode indisponivel)
+                state["models"] = [{"name": "qwen3-1.7b-32k:latest"}]
+                state["oc_healthy"] = False
+                d_oc_down = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
+                self.assertEqual(d_oc_down["overall_state"], "communication_failed")
+                self.assertFalse(d_oc_down["end_to_end_verified"])
 
-            d_ol_only = run_brain_diagnostics(include_live_chat=False, opencode_client=oc, ollama_client=ol)
-            self.assertEqual(d_ol_only["overall_state"], "ollama_only_opencode_offline")
+                d_ol_only = run_brain_diagnostics(include_live_chat=False, opencode_client=oc, ollama_client=ol)
+                self.assertEqual(d_ol_only["overall_state"], "ollama_only_opencode_offline")
 
-            # Ambos disponiveis sem chat ao vivo -> nao pode declarar conversa concluida
-            state["oc_healthy"] = True
-            d_sep = run_brain_diagnostics(include_live_chat=False, opencode_client=oc, ollama_client=ol)
-            self.assertEqual(d_sep["overall_state"], "services_available_unverified")
-            self.assertTrue(d_sep["qwen_confirmed_in_ollama"])
-            self.assertFalse(d_sep["end_to_end_verified"])
+                # Ambos disponiveis sem chat ao vivo -> nao pode declarar conversa concluida
+                state["oc_healthy"] = True
+                d_sep = run_brain_diagnostics(include_live_chat=False, opencode_client=oc, ollama_client=ol)
+                self.assertEqual(d_sep["overall_state"], "services_available_unverified")
+                self.assertTrue(d_sep["qwen_confirmed_in_ollama"])
+                self.assertFalse(d_sep["end_to_end_verified"])
 
-            # Metadados insuficientes
-            state["reply_mode"] = "missing_meta"
-            d_ins = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
-            self.assertEqual(d_ins["overall_state"], "opencode_responded_model_unverified")
-            self.assertTrue(d_ins["end_to_end_verified"])
-            self.assertFalse(d_ins["model_verified"])
-            self.assertEqual(d_ins["probe"]["model_check_outcome"], "insufficient_metadata")
+                # Metadados insuficientes
+                state["reply_mode"] = "missing_meta"
+                d_ins = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
+                self.assertEqual(d_ins["overall_state"], "opencode_responded_model_unverified")
+                self.assertTrue(d_ins["end_to_end_verified"])
+                self.assertFalse(d_ins["model_verified"])
+                self.assertEqual(d_ins["probe"]["model_check_outcome"], "insufficient_metadata")
 
-            # Modelo diferente do esperado
-            state["reply_mode"] = "different_model"
-            d_diff = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
-            self.assertEqual(d_diff["overall_state"], "opencode_responded_model_unverified")
-            self.assertFalse(d_diff["model_verified"])
-            self.assertEqual(d_diff["probe"]["model_check_outcome"], "different_model")
+                # Modelo diferente do esperado
+                state["reply_mode"] = "different_model"
+                d_diff = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
+                self.assertEqual(d_diff["overall_state"], "opencode_responded_model_unverified")
+                self.assertFalse(d_diff["model_verified"])
+                self.assertEqual(d_diff["probe"]["model_check_outcome"], "different_model")
 
-            # Resposta vazia / invalida e falha HTTP 500
-            for bad_mode, expected_err in [
-                ("bad_session", "invalid_response"),
-                ("empty_reply", "invalid_response"),
-                ("http_500", "http_error"),
-            ]:
-                state["reply_mode"] = bad_mode
-                d_bad = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
-                self.assertEqual(d_bad["overall_state"], "communication_failed")
-                self.assertFalse(d_bad["end_to_end_verified"])
-                self.assertEqual(d_bad["probe"]["error_code"], expected_err)
+                # Resposta vazia / invalida e falha HTTP 500
+                for bad_mode, expected_err in [
+                    ("bad_session", "invalid_response"),
+                    ("empty_reply", "invalid_response"),
+                    ("http_500", "http_error"),
+                ]:
+                    state["reply_mode"] = bad_mode
+                    d_bad = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
+                    self.assertEqual(d_bad["overall_state"], "communication_failed")
+                    self.assertFalse(d_bad["end_to_end_verified"])
+                    self.assertEqual(d_bad["probe"]["error_code"], expected_err)
 
-            # Conversa real confirmada com Ollama + Qwen3-1.7B
-            state["reply_mode"] = "confirmed"
-            d_ok = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
-            self.assertEqual(d_ok["overall_state"], "conversation_verified_qwen")
-            self.assertTrue(d_ok["end_to_end_verified"])
-            self.assertTrue(d_ok["model_verified"])
-            self.assertEqual(d_ok["probe"]["model_check_outcome"], "confirmed_qwen")
+                # Conversa real confirmada com Ollama + Qwen3-1.7B
+                state["reply_mode"] = "confirmed"
+                d_ok = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
+                self.assertEqual(d_ok["overall_state"], "conversation_verified_qwen")
+                self.assertTrue(d_ok["end_to_end_verified"])
+                self.assertTrue(d_ok["model_verified"])
+                self.assertEqual(d_ok["probe"]["model_check_outcome"], "confirmed_qwen")
         finally:
             oc_srv.shutdown()
             oc_srv.server_close()
@@ -754,7 +756,8 @@ class TestRev21RuntimePreparationAndHardening(unittest.TestCase):
         try:
             oc_auth = OpenCodeBrainClient(base_url=url)
             ol_off = OllamaClient(base_url="http://127.0.0.1:1")
-            diag = run_brain_diagnostics(include_live_chat=True, opencode_client=oc_auth, ollama_client=ol_off)
+            with mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=16_384):
+                diag = run_brain_diagnostics(include_live_chat=True, opencode_client=oc_auth, ollama_client=ol_off)
             self.assertEqual(diag["overall_state"], "communication_failed")
             self.assertEqual(diag["probe"]["error_code"], "unauthorized")
             self.assertEqual(len(diag["component_readiness"]), 10)
@@ -918,7 +921,8 @@ class TestRev22PreparationAssistantAndEvidence(unittest.TestCase):
         try:
             oc = OpenCodeBrainClient(base_url=url)
             ol = OllamaClient(base_url="http://127.0.0.1:1")
-            diag = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
+            with mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=16_384):
+                diag = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
             self.assertEqual(diag["overall_state"], "conversation_verified_qwen")
             self.assertIsInstance(diag["probe"]["latency_ms"], float)
             self.assertGreaterEqual(diag["probe"]["latency_ms"], 0.0)
@@ -1245,6 +1249,139 @@ class TestRev221AssistantFixes(unittest.TestCase):
         self.assertFalse(at_8192["experimental_profile_ready"])
         self.assertTrue(at_8192["official_opencode_model_match"])
         self.assertFalse(at_8192["declared_context_proves_ollama_runtime"])
+
+
+class TestRev223HardwareGateFailClosed(unittest.TestCase):
+    def _make_spy_clients(self) -> tuple[mock.Mock, mock.Mock]:
+        spy_oc = mock.Mock()
+        spy_oc.base_url = "http://127.0.0.1:4096"
+        spy_oc.check_health.return_value = {
+            "url": "http://127.0.0.1:4096",
+            "reachable": True,
+            "healthy": True,
+            "version": "1.2.3",
+            "auth_configured": False,
+            "error_code": None,
+            "detail": "spy healthy",
+        }
+        spy_oc.create_session.return_value = "sess-should-never-exist"
+        spy_oc.send_message.side_effect = AssertionError("send_message() NUNCA deveria ser chamado com safe_for_32k=False")
+
+        spy_ol = mock.Mock()
+        spy_ol.base_url = "http://127.0.0.1:11434"
+        spy_ol.check_availability.return_value = {
+            "url": "http://127.0.0.1:11434",
+            "reachable": True,
+            "models": ["qwen3-1.7b-32k:latest"],
+            "target_model": "qwen3-1.7b-32k",
+            "fallback_model": "qwen3:1.7b",
+            "model_available": True,
+            "fallback_model_available": True,
+            "error_code": None,
+            "detail": "spy ollama",
+        }
+        return spy_oc, spy_ol
+
+    def test_live_chat_blocked_before_any_side_effect_when_hardware_not_ready(self) -> None:
+        from brain.opencode_bridge import (
+            READINESS_UNPROVEN,
+            build_sanitized_h3_evidence,
+            classify_hardware_profile,
+        )
+
+        # Cobre perfil nao detectado (None), RAM insuficiente (2048) e perfil experimental 8K (3500, 4096, 8191)
+        for ram_mb in (None, 2048, 3500, 4096, 8191):
+            spy_oc, spy_ol = self._make_spy_clients()
+            profile = classify_hardware_profile(ram_mb, 20_000)
+            self.assertFalse(profile["safe_for_32k"])
+            self.assertFalse(profile["safe_for_8k_experimental"])
+            self.assertFalse(profile["live_chat_authorized"])
+            self.assertEqual(profile["profile_status"], "NÃO PRONTO")
+
+            with mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=ram_mb):
+                diag = run_brain_diagnostics(
+                    include_live_chat=True,
+                    opencode_client=spy_oc,
+                    ollama_client=spy_ol,
+                )
+
+            # ZERO efeitos colaterais: nenhum healthcheck, nenhuma sessao, nenhuma mensagem
+            spy_oc.send_message.assert_not_called()
+            spy_oc.create_session.assert_not_called()
+            spy_oc.check_health.assert_not_called()
+            spy_ol.check_availability.assert_not_called()
+
+            self.assertTrue(diag["ok"])
+            self.assertEqual(diag["overall_state"], "hardware_not_ready")
+            self.assertFalse(diag["end_to_end_verified"])
+            self.assertFalse(diag["model_verified"])
+            self.assertFalse(diag["qwen_confirmed_in_ollama"])
+            self.assertFalse(diag["probe"]["attempted"])
+            self.assertFalse(diag["probe"]["ok"])
+            self.assertEqual(diag["probe"]["error_code"], "hardware_not_ready")
+            self.assertEqual(diag["probe"]["verification_status"], "hardware_not_ready")
+            self.assertIn("hardware_not_ready", diag["probe"]["detail"])
+            self.assertIn("hardware_not_ready", diag["diagnostic_summary"])
+
+            by_id = {item["id"]: item for item in diag["component_readiness"]}
+            self.assertEqual(by_id["opencode_to_ollama_link"]["status"], READINESS_UNPROVEN)
+            self.assertIn("hardware_not_ready", by_id["opencode_to_ollama_link"]["detail"])
+
+            ev = build_sanitized_h3_evidence(diag)
+            self.assertFalse(ev["probe"]["attempted"])
+            self.assertEqual(ev["probe"]["error_code"], "hardware_not_ready")
+            self.assertFalse(ev["secrets_included"])
+
+    def test_low_disk_also_blocks_live_chat_fail_closed(self) -> None:
+        spy_oc, spy_ol = self._make_spy_clients()
+        fake_usage = mock.Mock(total=10_000 * 1024 * 1024, used=9_500 * 1024 * 1024, free=500 * 1024 * 1024)
+        with (
+            mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=16_384),
+            mock.patch("brain.opencode_bridge.shutil.disk_usage", return_value=fake_usage),
+        ):
+            diag = run_brain_diagnostics(
+                include_live_chat=True,
+                opencode_client=spy_oc,
+                ollama_client=spy_ol,
+            )
+        spy_oc.send_message.assert_not_called()
+        spy_oc.create_session.assert_not_called()
+        spy_oc.check_health.assert_not_called()
+        spy_ol.check_availability.assert_not_called()
+        self.assertFalse(diag["probe"]["attempted"])
+        self.assertEqual(diag["probe"]["error_code"], "hardware_not_ready")
+        self.assertEqual(diag["overall_state"], "hardware_not_ready")
+
+    def test_8192mb_is_preparation_candidate_not_live_chat_authorization(self) -> None:
+        from brain.opencode_bridge import classify_hardware_profile
+        from brain.scripts import prepare_local_brain as assistant
+
+        at_8192 = classify_hardware_profile(8192, 20_000)
+        self.assertEqual(at_8192["profile_id"], "recommended_32k_ready")
+        self.assertEqual(at_8192["profile_status"], "RECOMENDADO PARA PREPARAÇÃO (NÃO COMPROVADO)")
+        self.assertTrue(at_8192["safe_for_32k"])
+        self.assertFalse(at_8192["safe_for_8k_experimental"])
+        self.assertFalse(at_8192["experimental_profile_ready"])
+        self.assertFalse(at_8192["live_chat_authorized"])
+        self.assertFalse(at_8192["declared_context_proves_ollama_runtime"])
+
+        spy_oc, spy_ol = self._make_spy_clients()
+        with mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=8192):
+            diag = run_brain_diagnostics(
+                include_live_chat=False,
+                opencode_client=spy_oc,
+                ollama_client=spy_ol,
+            )
+            plan = assistant.build_preparation_plan()
+
+        spy_oc.create_session.assert_not_called()
+        spy_oc.send_message.assert_not_called()
+        self.assertFalse(diag["probe"]["attempted"])
+        self.assertFalse(diag["end_to_end_verified"])
+        self.assertFalse(diag["model_verified"])
+        self.assertIn("autorizacao expressa", "\n".join(diag["next_steps"]).lower())
+        self.assertFalse(plan["live_chat_executed"])
+        self.assertFalse(plan["hardware_profile"]["live_chat_authorized"])
 
 
 if __name__ == "__main__":

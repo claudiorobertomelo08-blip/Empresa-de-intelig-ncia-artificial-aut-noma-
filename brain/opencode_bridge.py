@@ -486,6 +486,7 @@ def classify_hardware_profile(ram_total_mb: int | None, disk_free_mb: int | None
             "profile_status": "NÃO PRONTO",
             "safe_for_32k": False,
             "safe_for_8k_experimental": False,
+            "live_chat_authorized": False,
             "official_opencode_model_match": False,
             "experimental_profile_ready": False,
             "declared_context_proves_ollama_runtime": False,
@@ -503,6 +504,7 @@ def classify_hardware_profile(ram_total_mb: int | None, disk_free_mb: int | None
             "profile_status": "NÃO PRONTO",
             "safe_for_32k": False,
             "safe_for_8k_experimental": False,
+            "live_chat_authorized": False,
             "official_opencode_model_match": False,
             "experimental_profile_ready": False,
             "declared_context_proves_ollama_runtime": False,
@@ -520,6 +522,7 @@ def classify_hardware_profile(ram_total_mb: int | None, disk_free_mb: int | None
             "profile_status": "NÃO PRONTO",
             "safe_for_32k": False,
             "safe_for_8k_experimental": False,
+            "live_chat_authorized": False,
             "official_opencode_model_match": False,
             "experimental_profile_ready": False,
             "declared_context_proves_ollama_runtime": False,
@@ -536,6 +539,7 @@ def classify_hardware_profile(ram_total_mb: int | None, disk_free_mb: int | None
             "profile_status": "NÃO PRONTO",
             "safe_for_32k": False,
             "safe_for_8k_experimental": False,
+            "live_chat_authorized": False,
             "official_opencode_model_match": False,
             "experimental_profile_ready": False,
             "declared_context_proves_ollama_runtime": False,
@@ -554,6 +558,7 @@ def classify_hardware_profile(ram_total_mb: int | None, disk_free_mb: int | None
         "profile_status": "RECOMENDADO PARA PREPARAÇÃO (NÃO COMPROVADO)",
         "safe_for_32k": True,
         "safe_for_8k_experimental": False,
+        "live_chat_authorized": False,
         "official_opencode_model_match": True,
         "experimental_profile_ready": False,
         "declared_context_proves_ollama_runtime": False,
@@ -1032,6 +1037,12 @@ def build_component_readiness(
     if end_to_end_verified and model_verified and not probe.get("tool_calls_detected"):
         link_state = READINESS_READY
         link_detail = "Conversa real verificada ponta a ponta confirmando provedor Ollama e modelo Qwen esperado sem ferramentas acionadas."
+    elif probe_err == "hardware_not_ready":
+        link_state = READINESS_UNPROVEN
+        link_detail = (
+            "Comunicacao real bloqueada antes de iniciar sessao ou enviar mensagem (hardware_not_ready): "
+            "hardware abaixo do minimo ou perfil experimental nao pronto."
+        )
     elif probe_err in _COMM_FAILURE_CODES or (probe.get("attempted") and probe.get("model_check_outcome") == "different_model"):
         link_state = READINESS_INVALID
         link_detail = str(probe.get("detail") or "Falha de comunicacao ou modelo divergente na conversa real.")
@@ -1262,6 +1273,111 @@ def run_brain_diagnostics(
     prerequisites = inspect_system_prerequisites()
     opencode_config = inspect_opencode_config()
     gateway_readiness = inspect_gateway_readiness()
+    hw_profile = prerequisites.get("hardware_profile") if isinstance(prerequisites.get("hardware_profile"), dict) else {}
+    block_reason = str(
+        hw_profile.get("guidance")
+        or "Hardware abaixo dos 8192 MB recomendados ou perfil experimental nao pronto: NAO prossiga com o opencode.json oficial nesta maquina."
+    )
+
+    # Gate fail-closed (REV22.3): se include_live_chat=True e safe_for_32k!=True,
+    # bloquear ANTES de qualquer healthcheck, criacao de sessao, send_message() ou comunicacao real.
+    if include_live_chat and not hw_profile.get("safe_for_32k"):
+        oc_url = (
+            getattr(opencode_client, "base_url", None)
+            or redact_text(os.environ.get("OPENCODE_SERVER_URL") or DEFAULT_OPENCODE_URL)
+        )
+        ol_url = (
+            getattr(ollama_client, "base_url", None)
+            or redact_text(os.environ.get("OLLAMA_BASE_URL") or DEFAULT_OLLAMA_URL)
+        )
+        blocked_detail = f"Live-chat bloqueado antes de qualquer comunicacao (hardware_not_ready): {block_reason}"
+        status: dict[str, Any] = {
+            "orchestrator": "opencode",
+            "config_file": "opencode.json",
+            "modelfile": "brain/ollama/Modelfile.qwen3-1.7b-32k",
+            "connection_state": "hardware_not_ready",
+            "real_connection": False,
+            "end_to_end_verified": False,
+            "model_verified": False,
+            "qwen_confirmed_in_ollama": False,
+            "verification_detail": blocked_detail,
+            "paid_external_provider_required": False,
+            "simulated_replies_enabled": False,
+            "opencode": {
+                "url": oc_url,
+                "reachable": False,
+                "healthy": False,
+                "version": None,
+                "auth_configured": bool(os.environ.get("OPENCODE_SERVER_PASSWORD", "").strip()),
+                "error_code": "hardware_not_ready",
+                "detail": blocked_detail,
+            },
+            "ollama": {
+                "url": ol_url,
+                "reachable": False,
+                "models": [],
+                "target_model": (os.environ.get("OLLAMA_MODEL") or DEFAULT_TARGET_MODEL).strip(),
+                "fallback_model": DEFAULT_FALLBACK_MODEL,
+                "model_available": False,
+                "fallback_model_available": False,
+                "error_code": "hardware_not_ready",
+                "detail": blocked_detail,
+            },
+            "modes": [
+                {"id": "conversation", "label": "Conversa", "executes_actions": False},
+                {"id": "planning", "label": "Planejamento", "executes_actions": False},
+                {"id": "execution_proposal", "label": "Proposta de execução", "executes_actions": False},
+            ],
+        }
+        next_steps: list[str] = []
+        if not opencode_config["valid"]:
+            next_steps.append("Revise opencode.json e Modelfile.qwen3-1.7b-32k (sem ampliar permissoes).")
+        next_steps.append(block_reason)
+        probe_result: dict[str, Any] = {
+            "attempted": False,
+            "ok": False,
+            "error_code": "hardware_not_ready",
+            "verification_status": "hardware_not_ready",
+            "model_check_outcome": "not_attempted",
+            "provider_reported": None,
+            "model_reported": None,
+            "reply_preview": None,
+            "detail": blocked_detail,
+        }
+        component_readiness = build_component_readiness(
+            prerequisites=prerequisites,
+            status=status,
+            opencode_config=opencode_config,
+            gateway_readiness=gateway_readiness,
+            end_to_end_verified=False,
+            model_verified=False,
+            probe=probe_result,
+            memory_overview=memory_overview,
+        )
+        return {
+            "ok": True,
+            "overall_state": "hardware_not_ready",
+            "end_to_end_verified": False,
+            "model_verified": False,
+            "qwen_confirmed_in_ollama": False,
+            "simulated_replies_enabled": False,
+            "diagnostic_summary": blocked_detail,
+            "prerequisites": prerequisites,
+            "opencode_config_check": opencode_config,
+            "gateway_readiness": gateway_readiness,
+            "timeouts": {
+                "healthcheck_seconds": 3.0,
+                "session_create_seconds": 10.0,
+                "chat_seconds": 30.0,
+                "server_chat_timeout_seconds": 35.0,
+                "server_diagnose_live_timeout_seconds": 40.0,
+            },
+            "component_readiness": component_readiness,
+            "status": status,
+            "probe": probe_result,
+            "next_steps": next_steps,
+        }
+
     status = build_brain_status(opencode_client=opencode_client, ollama_client=ollama_client)
 
     oc_healthy = bool(status["opencode"]["healthy"])
@@ -1269,20 +1385,14 @@ def run_brain_diagnostics(
     ol_reachable = bool(status["ollama"]["reachable"])
     qwen_in_ollama = bool(status["qwen_confirmed_in_ollama"])
 
-    next_steps: list[str] = []
-    hw_profile = prerequisites.get("hardware_profile") if isinstance(prerequisites.get("hardware_profile"), dict) else {}
+    next_steps = []
     ol_target_ok = bool(status["ollama"].get("model_available"))
     ol_fallback_ok = bool(status["ollama"].get("fallback_model_available"))
     cfg_model_str = str(opencode_config.get("model") or "").strip().lower()
     if not opencode_config["valid"]:
         next_steps.append("Revise opencode.json e Modelfile.qwen3-1.7b-32k (sem ampliar permissoes).")
     if not hw_profile.get("safe_for_32k"):
-        next_steps.append(
-            str(
-                hw_profile.get("guidance")
-                or "Hardware abaixo dos 8192 MB recomendados: NAO prossiga com o opencode.json oficial nesta maquina."
-            )
-        )
+        next_steps.append(block_reason)
     else:
         if not ol_reachable:
             next_steps.append(
@@ -1302,7 +1412,7 @@ def run_brain_diagnostics(
         if not oc_healthy:
             next_steps.append("Inicie o OpenCode server localmente ('opencode serve --hostname 127.0.0.1 --port 4096').")
 
-    probe_result: dict[str, Any] = {
+    probe_result = {
         "attempted": False,
         "ok": False,
         "error_code": None,
