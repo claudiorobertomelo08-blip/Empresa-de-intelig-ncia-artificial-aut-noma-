@@ -428,7 +428,7 @@ export function HealthMonitorSection({
             onClick={() =>
               void runSimulation(
                 {
-                  provider_id: 'external_llm_sim',
+                  provider_id: 'delivery_fail_sim',
                   component: 'gateway',
                   available: false,
                   simulate_delivery_failure: true,
@@ -482,6 +482,7 @@ export function HealthMonitorSection({
                   data-health-alert-id={alert.alert_id}
                   data-receipt-id={alert.receipt_id ?? ''}
                   data-lifecycle-stage={alert.lifecycle_stage}
+                  data-acknowledged={alert.acknowledged ? 'true' : 'false'}
                   className={`border rounded-md p-4 space-y-2 ${sev.border} ${sev.bg}`}
                 >
                   <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">

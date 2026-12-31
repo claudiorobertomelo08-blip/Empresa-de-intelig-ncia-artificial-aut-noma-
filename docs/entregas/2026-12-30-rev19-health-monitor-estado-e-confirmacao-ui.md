@@ -32,7 +32,21 @@ Os 5 estados foram separados explicitamente em `health_monitor/models.py`, `heal
 4. **`rendered_in_ui`:** atribuído **apenas** quando `POST /api/health-monitor/confirm-rendered` recebe `{ alert_id, receipt_id }` correspondentes ao registro no servidor (rejeita `receipt_id` divergente, alertas ainda não entregues à UI e alertas com `delivery_failed`). Na interface React (`HealthMonitorSection.tsx`), um `useEffect` pós-commit verifica a presença real no DOM de `[data-health-alert-id][data-receipt-id]` (usando `CSS.escape`) antes de enviar a confirmação — mantendo `acknowledged: false`.
 5. **`acknowledged`:** atribuído apenas quando o fundador clica em **Dar ciência** (`POST /api/health-monitor/acknowledge`), preservando os timestamps `delivered_to_ui_at_epoch` e `rendered_in_ui_at_epoch`.
 
-**Nota de transparência:** neste sandbox **não há Chromium nem Playwright instalados** (`NO_SYSTEM_CHROMIUM`, `PY_PLAYWRIGHT=no`, `NO_PW_CACHE`). Portanto, a comprovação automatizada executada aqui validou o servidor HTTP real (`tsx server.ts`), o worker persistente Python, a transição real de todos os 5 estados, a rejeição de confirmações inválidas e o contrato de confirmação DOM/badge no código-fonte React compilado; a verificação visual interativa em navegador real permanece recomendada no navegador do fundador ou em runner com Chromium.
+**Validação em navegador real (Chromium headless via `playwright-core`):** após localizar `chrome-headless-shell` (`chromium_headless_shell-1247`) e `playwright-core` em `/usr/local/share/bun-global/node_modules/playwright-core`, o fluxo completo foi executado em navegador real servindo o build de produção (`dist/` + `tsx server.ts` + worker `health_monitor.cli serve`). Esse teste real detectou e motivou **duas melhorias aplicadas e revalidadas no mesmo ciclo**:
+- o botão **Simular falha de entrega** passou a usar `provider_id: 'delivery_fail_sim'` para não recuperar implicitamente os incidentes simulados de `external_llm_sim` no componente `gateway`;
+- os cards de alerta passaram a expor `data-acknowledged="true|false"` para distinguir explicitamente ciência do fundador em alertas `delivery_failed` sem apagar o status honesto de falha de entrega.
+
+Resultados comprovados no Chromium headless (desktop `1280×800` e mobile `390×844`):
+- **Passo 1 (`Simular indisponibilidade`):** 3 alertas gerados (`availability`, `latency`, `error_rate`), confirmação automática do navegador via `POST /api/health-monitor/confirm-rendered` (`200`, `count: 3`, `rejected: []`), todos em `rendered_in_ui` (`acknowledged=false`), badge desktop `Saúde (3)`.
+- **Passo 2 (deduplicação):** 2º clique manteve os mesmos 3 cards com `ocorrências=2`.
+- **Passo 3 (viewport mobile `390×844`):** badge mobile exibiu `Saúde (3)`, idêntico ao desktop.
+- **Passo 4 (`Simular cota/custo/qualidade`):** 3 novas dimensões distintas adicionadas (total `6`, todos `rendered_in_ui`), badge mobile `Saúde (6)`.
+- **Passo 5 (`Simular falha de entrega`):** 7 cards totais sem limpar os 6 anteriores; falha permaneceu `delivery_failed` (`inbox_received=false`, `rendered_in_ui=false`, `notification_delivered=false`), badge mobile `Saúde (7)`.
+- **Passo 6a (`Dar ciência` em `rendered_in_ui`):** card mudou para `acknowledged` e badge caiu de `7` para `6`.
+- **Passo 6b (`Dar ciência` em `delivery_failed`):** status `delivery_failed` preservado, `data-acknowledged="true"` e badge caiu de `6` para `5`.
+- **Passo 7 (sem loop):** contagem de `confirm-rendered` permaneceu estável (`2` chamadas totais).
+- **Passo 8 (`Simular recuperação`):** 3 cards de recuperação gerados e confirmados como `rendered_in_ui`, badge final desktop e mobile `Saúde (8)`.
+- **Erros no navegador:** `CONSOLE_ERRORS: 0`, `PAGE_ERRORS: 0`.
 
 ---
 
@@ -98,7 +112,7 @@ Nova suíte `health_monitor/tests/test_health_monitor_integration.py` (executada
 | `health_monitor/tests/test_health_monitor_integration.py` | criado | `39d73b4860da698a64720e12b6708d2a5d852ef470bec4e1e2d9f2269da00d1a` |
 | `server.ts` | modificado | `84cbed08fa47cbadf2017aa135cd27f4cdd45849a1afd6f1e7ab846bdb9ee497` |
 | `src/App.tsx` | modificado | `8fa3b18d729fab9eb3a04a3f42a13bf30cdd97bc22e458a60f01823d2e5c0059` |
-| `src/components/HealthMonitorSection.tsx` | modificado | `04a65fbccb2addf23e63241115c584d4bfb67a4262e2ebab066525ac564e54c5` |
+| `src/components/HealthMonitorSection.tsx` | modificado | `7bb8a8af39921e0a2ce1a229eff5652df8242052bfc61911e1e22d4c16ce6315` |
 | `opencode.json` | **intocado** | `ae8ed5ca471d20849d019e69e70ad3fa2908304e18ce0943b0e4ff7bd3d085b9` |
 | `kaggle_worker/config/kaggle_sync_manifest.json` | **intocado** | `9f3c60dcd9c1c51594209cdc6bdd631e6c79d257ac5a181fb29a484605ff2043` |
 | `kaggle_worker/notebooks/kaggle_worker_live_demo.ipynb` | **intocado** | `e627d364f10746178958b914793a82e46920fb9d94bf2c28ab3181db61e9e4c1` |
@@ -110,4 +124,4 @@ Nova suíte `health_monitor/tests/test_health_monitor_integration.py` (executada
 - Estritamente sob demanda (zero polling contínuo, zero monitoramento autônomo em background, zero push/notificações externas, zero persistência durável, zero troca automática real de provedor, zero custos externos, zero publicação/ações comerciais).
 - `opencode.json`, manifesto e notebook Kaggle preservados sem alteração; sem `--live-chat`, sem execução remota Kaggle, `enable_internet: false`, `enable_gpu: false`, `--no-run`.
 - Nenhum commit, push, merge, aprovação de PR ou publicação executado.
-- Pendência objetiva de ambiente: verificação visual interativa em navegador real (Chromium/Playwright ausentes neste sandbox) e sincronização manual pelo fundador para acionar o CI no GitHub Actions.
+- Pendência objetiva externa: sincronização manual pelo fundador para acionar o CI no GitHub Actions. (A verificação E2E em navegador Chromium headless foi concluída localmente neste ciclo com `0` erros de console/página.)
