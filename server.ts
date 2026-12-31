@@ -1885,10 +1885,11 @@ async function bootstrap() {
 
   app.post('/api/brain/chat', async (req: Request, res: Response) => {
     const raw = asPlainObject(req.body);
+    const rawSessionId = typeof raw.session_id === 'string' ? raw.session_id.trim().slice(0, 128) : '';
     const payload = {
       message: typeof raw.message === 'string' ? raw.message : '',
       mode: typeof raw.mode === 'string' ? raw.mode : 'conversation',
-      session_id: typeof raw.session_id === 'string' ? raw.session_id : undefined,
+      session_id: rawSessionId || undefined,
     };
     try {
       const { exitCode, data } = await runModuleCliJson('brain.cli', 'chat', payload, buildBrainChildEnv(), 35_000);
@@ -1904,11 +1905,12 @@ async function bootstrap() {
 
   app.get('/api/brain/memory/episodes', async (req: Request, res: Response) => {
     const query = typeof req.query.q === 'string' ? req.query.q.slice(0, 120) : '';
+    const sessionId = typeof req.query.session_id === 'string' ? req.query.session_id.trim().slice(0, 64) : '';
     try {
       const { exitCode, data } = await runModuleCliJson(
         'brain.cli',
         'list-episodes',
-        { query, limit: 30 },
+        { query, limit: 30, session_id: sessionId || undefined },
         buildBrainChildEnv(),
         15_000,
       );
@@ -1923,10 +1925,12 @@ async function bootstrap() {
 
   app.post('/api/brain/memory/episodes', async (req: Request, res: Response) => {
     const raw = asPlainObject(req.body);
+    const rawSessionId = typeof raw.session_id === 'string' ? raw.session_id.trim().slice(0, 64) : '';
     const payload = {
       title: typeof raw.title === 'string' ? raw.title : '',
       content: typeof raw.content === 'string' ? raw.content : '',
       mode: typeof raw.mode === 'string' ? raw.mode : 'conversation',
+      session_id: rawSessionId || undefined,
       tags: Array.isArray(raw.tags) ? raw.tags.slice(0, 8).map(String) : [],
     };
     try {

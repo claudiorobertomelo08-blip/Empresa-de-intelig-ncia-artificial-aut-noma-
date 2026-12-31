@@ -43,6 +43,21 @@ class TestSafetyAndAuth(unittest.TestCase):
         self.assertEqual(mapping["cookie"], "[REDACTED]")
         self.assertNotIn("secret_tok", mapping["nested"]["url"])
 
+    def test_redacts_prefixed_env_secrets_and_bare_sk_keys(self) -> None:
+        sample = (
+            "OPENAI_API_KEY=sk-1234567890abcdef1234 "
+            "DB_PASSWORD=topsecretpw99 "
+            "HOTMART_CLIENT_SECRET=hmsecret777 "
+            "bare=sk-abcdef1234567890 "
+            "max_tokens=100"
+        )
+        cleaned = redact_text(sample)
+        self.assertNotIn("sk-1234567890abcdef1234", cleaned)
+        self.assertNotIn("topsecretpw99", cleaned)
+        self.assertNotIn("hmsecret777", cleaned)
+        self.assertNotIn("sk-abcdef1234567890", cleaned)
+        self.assertIn("max_tokens=100", cleaned)
+
     def test_secret_handle_repr_is_redacted(self) -> None:
         handle = SecretHandle(name="KW_GATEWAY_WORKER_TOKEN", _resolver=lambda: "ultra-secret")
         self.assertNotIn("ultra-secret", repr(handle))

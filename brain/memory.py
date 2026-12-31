@@ -101,6 +101,24 @@ def _has_python_module(name: str) -> bool:
     return importlib.util.find_spec(name) is not None
 
 
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+
+
+def _clean_single_line(text: str, *, max_len: int) -> str:
+    return re.sub(r"[\r\n\t]+", " ", text).strip()[:max_len]
+
+
+def _normalize_session_id(session_id: str | None) -> str | None:
+    if session_id is None:
+        return None
+    cleaned = session_id.strip()
+    if not cleaned:
+        return None
+    if not _SAFE_SESSION_RE.match(cleaned):
+        raise ValueError("session_id contem caracteres invalidos ou excede 64 caracteres.")
+    return cleaned
+
+
 class EpisodicMarkdownStore:
     """Armazenamento episodico provisorio em Markdown (source of truth compativel com MemSearch).
 
@@ -117,6 +135,55 @@ class EpisodicMarkdownStore:
             raise ValueError("Caminho de episodio fora do diretorio autorizado.")
         return resolved
 
+    def _parse_episode_file(self, path: Path) -> dict[str, Any]:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        title = path.stem
+        stored_sha256: str | None = None
+        mode = "conversation"
+        tags: list[str] = []
+        session_id: str | None = None
+        body = raw
+        if raw.startswith("---\n"):
+            parts = raw.split("\n---\n", 1)
+            if len(parts) == 2:
+                meta_block, body = parts[0][4:], parts[1].strip()
+                for line in meta_block.splitlines():
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        k = k.strip().lower()
+                        v = v.strip()
+                        if k == "title" and v:
+                            title = v
+                        elif k == "sha256" and v:
+                            stored_sha256 = v
+                        elif k == "mode" and v:
+                            mode = v
+                        elif k == "session_id" and v and v != "unscoped":
+                            session_id = v
+                        elif k == "tags" and v:
+                            tags = [t.strip() for t in v.split(",") if t.strip()]
+        computed_sha256 = hashlib.sha256(f"{title}\n{body}".encode("utf-8")).hexdigest()
+        integrity_ok = stored_sha256 == computed_sha256 if stored_sha256 else False
+        return {
+            "filename": path.name,
+            "title": title,
+            "mode": mode,
+            "session_id": session_id,
+            "tags": tags,
+            "sha256": stored_sha256 or computed_sha256,
+            "integrity_ok": integrity_ok,
+            "preview": body[:280],
+            "_full_body": body,
+            "index_mode": "markdown_only_no_vector_index",
+        }
+
+    def _find_existing_by_digest(self, digest: str, session_id: str | None) -> str | None:
+        for path in sorted(self.base_dir.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True):
+            parsed = self._parse_episode_file(path)
+            if parsed["sha256"] == digest and parsed["session_id"] == session_id:
+                return path.name
+        return None
+
     def append_episode(
         self,
         *,
@@ -124,9 +191,12 @@ class EpisodicMarkdownStore:
         content: str,
         tags: list[str] | None = None,
         mode: str = "conversation",
+        session_id: str | None = None,
     ) -> dict[str, Any]:
-        safe_title = redact_text(title.strip())[:120]
+        safe_title = _clean_single_line(redact_text(title.strip()), max_len=120)
         safe_content = redact_text(content.strip())[:8_000]
+        safe_mode = _clean_single_line(redact_text(mode), max_len=40) or "conversation"
+        safe_session = _normalize_session_id(session_id)
         if not safe_title or not safe_content:
             raise ValueError("Titulo e conteudo do episodio sao obrigatorios.")
         safe_tags = [
@@ -135,16 +205,31 @@ class EpisodicMarkdownStore:
             if str(t).strip()
         ][:8]
         digest = hashlib.sha256(f"{safe_title}\n{safe_content}".encode("utf-8")).hexdigest()
+        existing_filename = self._find_existing_by_digest(digest, safe_session)
+        if existing_filename is not None:
+            return {
+                "filename": existing_filename,
+                "sha256": digest,
+                "title": safe_title,
+                "mode": safe_mode,
+                "session_id": safe_session,
+                "tags": safe_tags,
+                "deduplicated": True,
+                "index_mode": "markdown_only_no_vector_index",
+            }
+
         slug = _SAFE_SLUG_RE.sub("-", safe_title.lower()).strip("-")[:48] or "episodio"
         date_prefix = time.strftime("%Y-%m-%d", time.gmtime())
-        filename = f"{date_prefix}-{slug}-{digest[:10]}.md"
+        session_part = f"-{safe_session[:16].lower()}" if safe_session else ""
+        filename = f"{date_prefix}-{slug}{session_part}-{digest[:10]}.md"
         target = self._safe_target(filename)
 
         markdown = "\n".join(
             [
                 "---",
                 f"title: {safe_title}",
-                f"mode: {redact_text(mode)[:40]}",
+                f"mode: {safe_mode}",
+                f"session_id: {safe_session or 'unscoped'}",
                 f"tags: {', '.join(safe_tags) if safe_tags else 'geral'}",
                 f"sha256: {digest}",
                 f"created_at_utc: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
@@ -155,74 +240,54 @@ class EpisodicMarkdownStore:
                 "",
             ]
         )
-        deduplicated = target.exists()
-        if not deduplicated:
-            target.write_text(markdown, encoding="utf-8")
-            try:
-                target.chmod(0o600)
-            except OSError:
-                pass
+        target.write_text(markdown, encoding="utf-8")
+        try:
+            target.chmod(0o600)
+        except OSError:
+            pass
         return {
             "filename": filename,
             "sha256": digest,
             "title": safe_title,
-            "mode": mode,
+            "mode": safe_mode,
+            "session_id": safe_session,
             "tags": safe_tags,
-            "deduplicated": deduplicated,
+            "deduplicated": False,
             "index_mode": "markdown_only_no_vector_index",
         }
 
-    def list_episodes(self, *, limit: int = 30) -> list[dict[str, Any]]:
+    def list_episodes(self, *, limit: int = 30, session_id: str | None = None) -> list[dict[str, Any]]:
         safe_limit = max(1, min(int(limit), 100))
+        safe_session = _normalize_session_id(session_id)
         files = sorted(self.base_dir.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
         out: list[dict[str, Any]] = []
-        for path in files[:safe_limit]:
-            raw = path.read_text(encoding="utf-8", errors="replace")
-            title = path.stem
-            sha256 = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-            mode = "conversation"
-            tags: list[str] = []
-            body = raw
-            if raw.startswith("---\n"):
-                parts = raw.split("\n---\n", 1)
-                if len(parts) == 2:
-                    meta_block, body = parts[0][4:], parts[1].strip()
-                    for line in meta_block.splitlines():
-                        if ":" in line:
-                            k, v = line.split(":", 1)
-                            k = k.strip().lower()
-                            v = v.strip()
-                            if k == "title" and v:
-                                title = v
-                            elif k == "sha256" and v:
-                                sha256 = v
-                            elif k == "mode" and v:
-                                mode = v
-                            elif k == "tags" and v:
-                                tags = [t.strip() for t in v.split(",") if t.strip()]
-            out.append(
-                {
-                    "filename": path.name,
-                    "title": title,
-                    "mode": mode,
-                    "tags": tags,
-                    "sha256": sha256,
-                    "preview": body[:280],
-                    "index_mode": "markdown_only_no_vector_index",
-                }
-            )
+        for path in files:
+            parsed = self._parse_episode_file(path)
+            if safe_session is not None and parsed["session_id"] != safe_session:
+                continue
+            parsed.pop("_full_body", None)
+            out.append(parsed)
+            if len(out) >= safe_limit:
+                break
         return out
 
-    def search_episodes(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
+    def search_episodes(self, query: str, *, limit: int = 10, session_id: str | None = None) -> list[dict[str, Any]]:
         q = (query or "").strip().lower()
         if not q:
-            return self.list_episodes(limit=limit)
+            return self.list_episodes(limit=limit, session_id=session_id)
+        safe_limit = max(1, min(int(limit), 50))
+        safe_session = _normalize_session_id(session_id)
+        files = sorted(self.base_dir.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
         matches: list[dict[str, Any]] = []
-        for item in self.list_episodes(limit=100):
-            haystack = f"{item['title']} {item['preview']} {' '.join(item['tags'])}".lower()
+        for path in files:
+            parsed = self._parse_episode_file(path)
+            if safe_session is not None and parsed["session_id"] != safe_session:
+                continue
+            haystack = f"{parsed['title']} {parsed['_full_body']} {' '.join(parsed['tags'])}".lower()
             if q in haystack:
-                matches.append(item)
-                if len(matches) >= max(1, min(int(limit), 50)):
+                parsed.pop("_full_body", None)
+                matches.append(parsed)
+                if len(matches) >= safe_limit:
                     break
         return matches
 
@@ -280,6 +345,8 @@ def build_memory_overview(episodes_dir: str | Path | None = None) -> dict[str, A
     return {
         "persistent_memory_operational": False,
         "durable_production_backend_ready": False,
+        "brain_chat_auto_memory_integrated": False,
+        "cross_session_live_verified": False,
         "markdown_episodes_count": episode_count,
         "backends": [memsearch.to_dict(), graphiti.to_dict(), durable_exec.to_dict()],
         "graph_backend_comparison": GRAPH_BACKEND_COMPARISON,

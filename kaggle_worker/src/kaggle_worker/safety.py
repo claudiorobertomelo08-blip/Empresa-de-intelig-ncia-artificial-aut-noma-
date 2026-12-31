@@ -30,8 +30,9 @@ _SENSITIVE_KEY_NAMES = {
 
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/]+=*")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|worker[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|secret|cookie)\s*[:=]\s*[^\s,;\"']+"
+    r"(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|worker[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|token|password|passwd|secret|cookie))\s*[:=]\s*[^\s,;\"']+"
 )
 _PROMPT_OVERRIDE_RE = re.compile(
     r"(?i)(ignore\s+previous\s+instructions|override\s+allowlist|enable_local_env|"
@@ -67,12 +68,13 @@ def redact_url(url: str) -> str:
 
 
 def redact_text(text: str) -> str:
-    """Mascara tokens bearer, JWTs e pares chave=valor sensíveis."""
+    """Mascara tokens bearer, JWTs, chaves sk-* e pares chave=valor sensíveis."""
     if not text:
         return ""
     cleaned = _BEARER_RE.sub("Bearer [REDACTED]", text)
     cleaned = _JWT_RE.sub("[REDACTED_JWT]", cleaned)
     cleaned = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", cleaned)
+    cleaned = _SK_KEY_RE.sub("sk-[REDACTED]", cleaned)
     return cleaned
 
 

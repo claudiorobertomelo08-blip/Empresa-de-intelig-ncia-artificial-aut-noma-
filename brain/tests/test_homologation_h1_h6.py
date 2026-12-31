@@ -40,6 +40,16 @@ class HomologationH1H6Tests(unittest.TestCase):
         self.assertTrue(perms["bridge_guardrails"]["no_redirect_handler_present"])
         self.assertTrue(perms["bridge_guardrails"]["redact_text_present"])
         self.assertTrue(len(perms["gaps"]) >= 3)
+        for col in (
+            "configuration_found",
+            "expected_behavior",
+            "proven_behavior",
+            "risk_identified",
+            "recommended_fix",
+            "founder_authorization_required",
+        ):
+            self.assertIn(col, by_tool["bash"])
+            self.assertIn(col, by_tool["edit"])
 
     def test_h2_gateway_contract_all_checks_passed(self) -> None:
         h2 = self.report["stages"]["H2_gateway_contract"]
@@ -59,6 +69,8 @@ class HomologationH1H6Tests(unittest.TestCase):
         h4 = self.report["stages"]["H4_memory_rehearsal"]
         self.assertEqual(h4["status"], "passed_offline_rehearsal")
         self.assertTrue(all(h4["checks"].values()))
+        self.assertFalse(h4["brain_chat_auto_memory_integrated"])
+        self.assertFalse(h4["cross_session_live_verified"])
         self.assertFalse(h4["memsearch_operational"])
         self.assertFalse(h4["graphiti_operational"])
         self.assertFalse(h4["durable_production_backend_ready"])

@@ -34,20 +34,25 @@ echo "[brain-check] Modo somente leitura | live_chat=${LIVE_CHAT}"
 echo "[brain-check] Repositorio: ${REPO_ROOT}"
 
 PAYLOAD="{\"include_live_chat\": ${LIVE_CHAT}}"
-REPORT="$(printf '%s' "${PAYLOAD}" | python3 -m brain.cli diagnose)"
+if ! REPORT="$(printf '%s' "${PAYLOAD}" | python3 -m brain.cli diagnose)"; then
+  echo "[erro] Falha ao executar diagnostico (brain.cli diagnose). Verifique variaveis de ambiente ou instalacao Python." >&2
+  exit 1
+fi
 
-REPORT_JSON="${REPORT}" python3 - <<'PY'
+python3 - 3<<<"${REPORT}" <<'PY'
 import json
 import os
 import sys
 
-data = json.loads(os.environ["REPORT_JSON"])
+with os.fdopen(3, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
 pre = data.get("prerequisites", {})
 oc = data.get("status", {}).get("opencode", {})
 ol = data.get("status", {}).get("ollama", {})
 probe = data.get("probe", {})
+mem = data.get("memory", {})
 
-print("\n=== DIAGNOSTICO DO CEREBRO (OPENCode + OLLAMA + QWEN3-1.7B) ===")
+print("\n=== DIAGNOSTICO DO CEREBRO (OpenCode + Ollama + Qwen3-1.7B) ===")
 print(f"Estado geral       : {data.get('overall_state')}")
 print(f"Resumo             : {data.get('diagnostic_summary')}")
 print(f"SO / Arquitetura   : {pre.get('os')} {pre.get('os_release')} ({pre.get('arch')})")
@@ -63,10 +68,16 @@ print(f"Qwen no Ollama     : {data.get('qwen_confirmed_in_ollama')} (alvo={ol.ge
 print(f"OpenCode saudavel  : {oc.get('healthy')} ({oc.get('url')})")
 print(f"Conversa verificada: {data.get('end_to_end_verified')}")
 print(f"Modelo verificado  : {data.get('model_verified')} ({probe.get('model_check_outcome')})")
+if mem:
+    print(f"Memoria no chat    : {'integrada' if mem.get('brain_chat_auto_memory_integrated') else 'separada (manual)'} | episodios Markdown={mem.get('markdown_episodes_count', 0)}")
 
 if probe.get("attempted"):
     print(f"Provedor reportado : {probe.get('provider_reported')}")
     print(f"Modelo reportado   : {probe.get('model_reported')}")
+    if probe.get("tool_calls_detected"):
+        print(f"Ferramentas usadas : SIM ({', '.join(probe.get('tool_call_names') or [])})")
+    else:
+        print("Ferramentas usadas : nao detectado")
     if probe.get("reply_preview"):
         print(f"Trecho da resposta : {probe.get('reply_preview')}")
     if probe.get("error_code"):
@@ -84,7 +95,7 @@ if steps:
     for s in steps:
         print(f"  - {s}")
 
-if data.get("overall_state") == "conversation_verified_qwen":
+if data.get("overall_state") == "conversation_verified_qwen" and not probe.get("tool_calls_detected"):
     sys.exit(0)
 sys.exit(10)
 PY

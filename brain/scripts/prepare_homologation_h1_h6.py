@@ -189,15 +189,36 @@ def audit_opencode_effective_permissions(root: Path) -> dict[str, Any]:
 
     matrix: list[dict[str, Any]] = []
     gaps: list[str] = []
+    _EXPECTED_BEHAVIOR: dict[str, str] = {
+        "bash": "Bloqueado integralmente (deny) em qualquer modo.",
+        "edit": "Bloqueado (deny) em conversa/diagnostico headless; nunca editar arquivos sem autorizacao.",
+        "webfetch": "Bloqueado (deny) em conversa/diagnostico headless; zero requisicoes externas autonomas.",
+        "read": "Explicitamente definido (deny ou restrito ao escopo autorizado).",
+        "write": "Bloqueado (deny) sem autorizacao explicita do fundador.",
+        "glob": "Explicitamente definido para evitar varredura fora do repositorio.",
+        "grep": "Explicitamente definido para evitar busca fora do repositorio.",
+        "mcp": "Bloqueado (deny) ate autorizacao de servidor MCP especifico.",
+        "external_directory": "Bloqueado (deny) para confinamento no workspace.",
+        "task": "Restrito/bloqueado (deny) para impedir spawn de subagentes nao autorizados.",
+        "todowrite": "Explicitamente definido; opcional somente com politica aprovada.",
+    }
+    _RECOMMENDED_FIX: dict[str, str] = {
+        "bash": "Manter 'deny' e comprovar em H3 que nenhuma chamada de shell ocorre.",
+        "edit": "Substituir 'ask' por 'deny' em opencode.json (ou perfil headless) apos autorizacao.",
+        "webfetch": "Substituir 'ask' por 'deny' em opencode.json apos autorizacao.",
+    }
+
     for tool in _OPENCODE_TOOL_CATEGORIES:
         if tool in declared_permissions:
             rule = str(declared_permissions[tool])
             if rule == "deny":
                 effective_assessment = "declared_deny_unverified_runtime"
                 risk = "low_if_enforced"
+                risk_identified = "Configurado como 'deny', mas enforcement real ainda nao comprovado (opencode ausente)."
             elif rule == "ask":
                 effective_assessment = "ask_not_deny_headless_risk"
                 risk = "medium_high"
+                risk_identified = "Em modo headless ('opencode serve'), 'ask' nao equivale a 'deny' e pode travar ou aguardar aprovacao."
                 gaps.append(
                     f"Ferramenta '{tool}' usa 'ask' em opencode.json (nao 'deny'), "
                     "podendo travar ou exigir decisao em modo headless 'opencode serve'."
@@ -205,20 +226,31 @@ def audit_opencode_effective_permissions(root: Path) -> dict[str, Any]:
             else:
                 effective_assessment = f"declared_{rule}_review_required"
                 risk = "high"
+                risk_identified = f"Regra '{rule}' concede capacidade elevada e exige revisao explicita."
                 gaps.append(f"Ferramenta '{tool}' configurada como '{rule}' exige revisao.")
         else:
             rule = "omitted_default"
             effective_assessment = "omitted_relies_on_opencode_default"
             risk = "medium"
+            risk_identified = "Categoria omitida em opencode.json; comportamento efetivo depende do default da versao instalada do OpenCode."
 
         matrix.append(
             {
                 "tool": tool,
                 "declared_in_opencode_json": rule,
+                "configuration_found": rule,
+                "expected_behavior": _EXPECTED_BEHAVIOR[tool],
+                "proven_behavior": "nao_comprovado_em_runtime_local" if not opencode_bin else "pendente_execucao_h3",
                 "enforced_by_bridge_http_payload": False,
                 "runtime_enforcement_verified": False,
                 "effective_assessment": effective_assessment,
                 "risk": risk,
+                "risk_identified": risk_identified,
+                "recommended_fix": _RECOMMENDED_FIX.get(
+                    tool,
+                    f"Declarar explicitamente '{tool}': 'deny' em opencode.json apos autorizacao do fundador.",
+                ),
+                "founder_authorization_required": True,
             }
         )
 
@@ -333,17 +365,19 @@ def run_h2_gateway_contract() -> dict[str, Any]:
         missing_tls_rejected = True
 
     fake_secret = "demo-fake-secret-value-123456"
+    fake_sk = "sk-demoFakeOpenAiKey999999"
     audit_event = build_audit_event(
         event="h2_offline_rehearsal",
         actor="opencode",
         route=OPENCODE_ROUTES["submit_task"],
         status_code=200,
         outcome="validated",
-        reason=f"Amostra de redacao api_key={fake_secret}",
+        reason=f"Amostra api_key={fake_secret} OPENAI_API_KEY={fake_sk}",
         workflow_id=validated["workflow_id"],
         idempotency_key=validated["idempotency_key"],
     )
-    audit_redacted = fake_secret not in json.dumps(audit_event, ensure_ascii=False)
+    audit_json = json.dumps(audit_event, ensure_ascii=False)
+    audit_redacted = (fake_secret not in audit_json) and (fake_sk not in audit_json)
 
     worker_routes = dict(OFFICIAL_GATEWAY_ENDPOINTS)
     all_passed = all(
@@ -395,45 +429,92 @@ def run_h3_conversation_plan() -> dict[str, Any]:
             "Confirmar que nenhum provedor pago externo foi acionado.",
         ],
         "operator_command_when_authorized": "bash brain/scripts/check_brain_runtime.sh --live-chat",
-        "blocking_note": "Nao executado nesta revisao (proibido acionar --live-chat na REV18; requer OpenCode + Ollama ativos na maquina do fundador).",
+        "blocking_note": "Nao executado nesta revisao (proibido acionar --live-chat na REV20; requer OpenCode + Ollama ativos na maquina do fundador).",
     }
 
 
 def run_h4_memory_rehearsal() -> dict[str, Any]:
     fake_secret = "demo-fake-mem-secret-1234567890"
+    fake_openai = "sk-demoFakeOpenAiSecret777777"
+    fake_db_pw = "super-fake-db-password-999"
+    long_filler = "contexto " * 45  # > 360 chars to verify search beyond 280-char preview
+    tail_marker = "MARCADOR-FINAL-REV20"
     with tempfile.TemporaryDirectory(prefix="eda_h4_mem_") as tmp:
         store = EpisodicMarkdownStore(tmp)
         first = store.append_episode(
             title="Homologacao H4 Memoria Episodica",
-            content=f"Registro sintetico H4 com token api_key={fake_secret} para testar redacao.",
+            content=(
+                f"Registro sintetico H4 com api_key={fake_secret}, "
+                f"OPENAI_API_KEY={fake_openai}, DB_PASSWORD={fake_db_pw}. "
+                f"{long_filler} {tail_marker}"
+            ),
             tags=["h4", "homologacao"],
             mode="conversation",
+            session_id="sess-h4-a",
         )
         duplicate = store.append_episode(
             title="Homologacao H4 Memoria Episodica",
-            content=f"Registro sintetico H4 com token api_key={fake_secret} para testar redacao.",
+            content=(
+                f"Registro sintetico H4 com api_key={fake_secret}, "
+                f"OPENAI_API_KEY={fake_openai}, DB_PASSWORD={fake_db_pw}. "
+                f"{long_filler} {tail_marker}"
+            ),
             tags=["h4", "homologacao"],
             mode="conversation",
+            session_id="sess-h4-a",
+        )
+        other_sess = store.append_episode(
+            title="Episodio Sessao B",
+            content="Conteudo isolado da sessao B.",
+            tags=["h4"],
+            mode="conversation",
+            session_id="sess-h4-b",
         )
         # Encerra instancia atual para comprovar persistencia apos reabertura limpa.
         del store
 
         reopened = EpisodicMarkdownStore(tmp)
-        matches = reopened.search_episodes("Homologacao H4", limit=5)
-        raw_files = list(Path(tmp).glob("*.md"))
-        raw_text = raw_files[0].read_text(encoding="utf-8") if raw_files else ""
+        matches_a = reopened.search_episodes(tail_marker, limit=5, session_id="sess-h4-a")
+        matches_b = reopened.search_episodes(tail_marker, limit=5, session_id="sess-h4-b")
+        raw_path = Path(tmp) / first["filename"]
+        raw_text = raw_path.read_text(encoding="utf-8") if raw_path.is_file() else ""
+        integrity_clean = bool(matches_a) and matches_a[0].get("integrity_ok") is True
+
+        # Simula adulteracao em disco e confirma deteccao de integridade.
+        raw_path.write_text(raw_text + "\nadulterado\n", encoding="utf-8")
+        tampered = reopened.list_episodes(limit=5, session_id="sess-h4-a")
+        integrity_tamper_detected = bool(tampered) and tampered[0].get("integrity_ok") is False
+
         overview = build_memory_overview(tmp)
 
     mem_by_name = {b["name"]: b for b in overview["backends"]}
-    persisted_ok = len(matches) == 1 and matches[0]["sha256"] == first["sha256"]
+    persisted_ok = len(matches_a) == 1 and matches_a[0]["sha256"] == first["sha256"]
+    isolation_ok = len(matches_b) == 0 and other_sess["session_id"] == "sess-h4-b"
     dedup_ok = (not first["deduplicated"]) and bool(duplicate["deduplicated"])
-    redacted_ok = bool(raw_text) and (fake_secret not in raw_text)
+    redacted_ok = (
+        bool(raw_text)
+        and (fake_secret not in raw_text)
+        and (fake_openai not in raw_text)
+        and (fake_db_pw not in raw_text)
+    )
     honest_backends_ok = (
         not mem_by_name["MemSearch"]["operational"]
         and not mem_by_name["Graphiti"]["operational"]
         and not overview["durable_production_backend_ready"]
+        and not overview["brain_chat_auto_memory_integrated"]
+        and not overview["cross_session_live_verified"]
     )
-    all_passed = all([persisted_ok, dedup_ok, redacted_ok, honest_backends_ok])
+    all_passed = all(
+        [
+            persisted_ok,
+            isolation_ok,
+            dedup_ok,
+            redacted_ok,
+            integrity_clean,
+            integrity_tamper_detected,
+            honest_backends_ok,
+        ]
+    )
 
     return {
         "stage": "H4",
@@ -441,11 +522,16 @@ def run_h4_memory_rehearsal() -> dict[str, Any]:
         "status": "passed_offline_rehearsal" if all_passed else "failed_offline_rehearsal",
         "checks": {
             "write_close_reopen_retrieve_ok": persisted_ok,
+            "full_body_search_beyond_preview_ok": persisted_ok,
+            "session_isolation_ok": isolation_ok,
             "sha256_deduplication_ok": dedup_ok,
             "secret_redacted_on_disk": redacted_ok,
+            "integrity_verification_ok": integrity_clean and integrity_tamper_detected,
             "honest_non_operational_backends_ok": honest_backends_ok,
         },
         "markdown_index_mode": first["index_mode"],
+        "brain_chat_auto_memory_integrated": bool(overview["brain_chat_auto_memory_integrated"]),
+        "cross_session_live_verified": bool(overview["cross_session_live_verified"]),
         "memsearch_operational": bool(mem_by_name["MemSearch"]["operational"]),
         "graphiti_operational": bool(mem_by_name["Graphiti"]["operational"]),
         "durable_production_backend_ready": bool(overview["durable_production_backend_ready"]),
@@ -621,7 +707,7 @@ def build_h1_h6_report(root: Path | None = None) -> dict[str, Any]:
     )
     return {
         "ok": offline_ok,
-        "plan_id": "rev18-h1-h6-assisted-homologation",
+        "plan_id": "rev20-h1-h6-assisted-homologation",
         "live_chat_executed": False,
         "remote_kaggle_executed": False,
         "network_calls_made": False,

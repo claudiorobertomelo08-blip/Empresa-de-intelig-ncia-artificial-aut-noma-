@@ -539,5 +539,179 @@ class TestMemoryContractsAndStore(unittest.TestCase):
                 self.assertFalse(diag["end_to_end_verified"])
 
 
+class TestRev20BrainAndMemoryHardening(unittest.TestCase):
+    def test_tool_call_detection_and_provider_error_and_session_validation(self) -> None:
+        mode_box = {"mode": "tool_part"}
+
+        class StubRev20OpenCode(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/global/health":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/session":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"id": "sess-rev20"}).encode("utf-8"))
+                    return
+                if self.path == "/session/missing-sess/message":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if self.path == "/session/sess-rev20/message":
+                    if mode_box["mode"] == "tool_part":
+                        payload = {
+                            "info": {"providerID": "ollama", "modelID": "qwen3-1.7b-32k"},
+                            "parts": [
+                                {"type": "tool", "tool": "webfetch"},
+                                {"type": "text", "text": "Concluido"},
+                            ],
+                        }
+                    else:
+                        payload = {
+                            "info": {
+                                "error": {
+                                    "name": "ProviderAuthError",
+                                    "data": {"message": "Falha OPENAI_API_KEY=sk-secret999999999999"},
+                                }
+                            },
+                            "parts": [],
+                        }
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(payload).encode("utf-8"))
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv, url = _start_stub_server(StubRev20OpenCode)
+        try:
+            oc = OpenCodeBrainClient(base_url=url)
+
+            # 401 no healthcheck deve classificar como communication_failed, nao configured_offline.
+            offline_ol = OllamaClient(base_url="http://127.0.0.1:1")
+            st = build_brain_status(opencode_client=oc, ollama_client=offline_ol)
+            self.assertEqual(st["connection_state"], "communication_failed")
+            self.assertEqual(st["opencode"]["error_code"], "unauthorized")
+
+            # Ferramenta na resposta nunca pode declarar executed_actions=False.
+            mode_box["mode"] = "tool_part"
+            res = oc.send_message(message="Teste ferramenta", mode="conversation")
+            self.assertTrue(res["tool_calls_detected"])
+            self.assertEqual(res["tool_call_names"], ["webfetch"])
+            self.assertTrue(res["executed_actions"])
+
+            # Erro estruturado em HTTP 200 deve virar opencode_provider_error sanitizado.
+            mode_box["mode"] = "provider_error"
+            with self.assertRaises(OpenCodeBrainError) as err_ctx:
+                oc.send_message(message="Teste erro provedor", mode="conversation")
+            self.assertEqual(err_ctx.exception.error_code, "opencode_provider_error")
+            self.assertNotIn("sk-secret999999999999", str(err_ctx.exception))
+
+            # session_id invalido e sessao expirada (404).
+            with self.assertRaises(OpenCodeBrainError) as sid_ctx:
+                oc.send_message(message="Teste sid", mode="conversation", session_id="bad\nsid")
+            self.assertEqual(sid_ctx.exception.error_code, "invalid_session_id")
+
+            with self.assertRaises(OpenCodeBrainError) as nf_ctx:
+                oc.send_message(message="Retomar", mode="conversation", session_id="missing-sess")
+            self.assertEqual(nf_ctx.exception.error_code, "session_not_found")
+            self.assertEqual(nf_ctx.exception.status_code, 404)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_urlerror_wrapping_timeout_and_invalid_env_url_in_diagnostics(self) -> None:
+        from urllib.error import URLError
+
+        with mock.patch("brain.opencode_bridge.build_opener") as m_opener:
+            m_opener.return_value.open.side_effect = URLError(TimeoutError("timed out"))
+            oc = OpenCodeBrainClient(base_url="http://127.0.0.1:4096")
+            with self.assertRaises(OpenCodeBrainError) as ctx:
+                oc.send_message(message="oi", mode="conversation")
+            self.assertEqual(ctx.exception.error_code, "timeout")
+            self.assertEqual(ctx.exception.status_code, 504)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OPENCODE_ALLOW_REMOTE": "1",
+                "OPENCODE_SERVER_URL": "http://remote.example:4096",
+                "OLLAMA_BASE_URL": "http://127.0.0.1:1",
+            },
+            clear=False,
+        ):
+            diag = run_brain_diagnostics(include_live_chat=False)
+            self.assertEqual(diag["overall_state"], "communication_failed")
+            self.assertEqual(diag["status"]["opencode"]["error_code"], "insecure_remote_scheme")
+
+    def test_memory_cross_day_dedup_full_body_search_isolation_integrity_and_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EpisodicMarkdownStore(tmp)
+            filler = "trecho " * 50  # > 350 chars
+            tail_key = "PALAVRA-CHAVE-PROFUNDA"
+            with mock.patch("brain.memory.time.strftime", return_value="2026-12-30"):
+                first = store.append_episode(
+                    title="Titulo\nsha256: fake",
+                    content=f"OPENAI_API_KEY=sk-memSecret999999999999 {filler} {tail_key}",
+                    tags=["rev20"],
+                    session_id="sess-A",
+                )
+            with mock.patch("brain.memory.time.strftime", return_value="2026-12-31"):
+                dup_next_day = store.append_episode(
+                    title="Titulo\nsha256: fake",
+                    content=f"OPENAI_API_KEY=sk-memSecret999999999999 {filler} {tail_key}",
+                    tags=["rev20"],
+                    session_id="sess-A",
+                )
+            self.assertFalse(first["deduplicated"])
+            self.assertTrue(dup_next_day["deduplicated"])
+            self.assertEqual(first["filename"], dup_next_day["filename"])
+            self.assertNotIn("\n", first["title"])
+
+            other = store.append_episode(
+                title="Nota Sessao B",
+                content=f"Outro contexto {tail_key}",
+                tags=["rev20"],
+                session_id="sess-B",
+            )
+            self.assertEqual(other["session_id"], "sess-B")
+
+            # Fecha e reabre instancia
+            del store
+            reopened = EpisodicMarkdownStore(tmp)
+            hits_a = reopened.search_episodes(tail_key, session_id="sess-A")
+            hits_b = reopened.search_episodes(tail_key, session_id="sess-B")
+            self.assertEqual(len(hits_a), 1)
+            self.assertEqual(len(hits_b), 1)
+            self.assertEqual(hits_a[0]["filename"], first["filename"])
+            self.assertTrue(hits_a[0]["integrity_ok"])
+
+            path_a = Path(tmp) / first["filename"]
+            raw_a = path_a.read_text(encoding="utf-8")
+            self.assertNotIn("sk-memSecret999999999999", raw_a)
+            self.assertNotIn("\nsha256: fake", raw_a)
+
+            # Verifica deteccao de adulteracao
+            path_a.write_text(raw_a + "\nalteracao externa\n", encoding="utf-8")
+            after_tamper = reopened.list_episodes(session_id="sess-A")
+            self.assertFalse(after_tamper[0]["integrity_ok"])
+
+            overview = build_memory_overview(tmp)
+            self.assertFalse(overview["brain_chat_auto_memory_integrated"])
+            self.assertFalse(overview["cross_session_live_verified"])
+
+
 if __name__ == "__main__":
     unittest.main()

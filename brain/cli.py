@@ -87,14 +87,24 @@ def main(argv: list[str] | None = None) -> int:
 
         if cmd == "list-episodes":
             body = _read_stdin_json()
-            limit = int(body.get("limit", 30)) if body else 30
+            raw_limit = body.get("limit", 30) if body else 30
+            if isinstance(raw_limit, bool):
+                raise ValueError("Campo limit deve ser inteiro.")
+            limit = int(raw_limit)
             query = str(body.get("query", "")).strip() if body else ""
+            raw_sid = body.get("session_id") if body else None
+            session_id = str(raw_sid).strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
             store = EpisodicMarkdownStore(_episodes_dir())
-            episodes = store.search_episodes(query, limit=limit) if query else store.list_episodes(limit=limit)
+            episodes = (
+                store.search_episodes(query, limit=limit, session_id=session_id)
+                if query
+                else store.list_episodes(limit=limit, session_id=session_id)
+            )
             return _emit(
                 {
                     "ok": True,
                     "storage_mode": "markdown_only_no_vector_index",
+                    "session_id_filter": session_id,
                     "episodes": episodes,
                     "overview": build_memory_overview(_episodes_dir()),
                 },
@@ -106,10 +116,18 @@ def main(argv: list[str] | None = None) -> int:
             title = str(body.get("title", ""))
             content = str(body.get("content", ""))
             mode = str(body.get("mode", "conversation"))
+            raw_sid = body.get("session_id")
+            session_id = str(raw_sid).strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
             raw_tags = body.get("tags", [])
             tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
             store = EpisodicMarkdownStore(_episodes_dir())
-            saved = store.append_episode(title=title, content=content, tags=tags, mode=mode)
+            saved = store.append_episode(
+                title=title,
+                content=content,
+                tags=tags,
+                mode=mode,
+                session_id=session_id,
+            )
             return _emit({"ok": True, "episode": saved}, 0)
 
         return _emit(

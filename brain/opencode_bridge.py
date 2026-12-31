@@ -184,6 +184,8 @@ def _http_json(
     except json.JSONDecodeError as exc:
         raise OpenCodeBrainError("invalid_response", "Resposta nao esta em JSON valido.", status_code=502) from exc
     except (URLError, OSError) as exc:
+        if isinstance(exc, URLError) and isinstance(getattr(exc, "reason", None), TimeoutError):
+            raise OpenCodeBrainError("timeout", "Tempo esgotado ao aguardar resposta.", status_code=504) from exc
         raise OpenCodeBrainError(
             "service_offline",
             f"Servico indisponivel: {redact_text(str(exc))}",
@@ -257,7 +259,66 @@ class OllamaClient:
             }
 
 
+_TOOL_PART_TYPES: frozenset[str] = frozenset(
+    {"tool", "tool_use", "tool_call", "tool-invocation", "tool-result", "tool_result"}
+)
+
+
+def _extract_opencode_error(data: Any) -> str | None:
+    """Extrai mensagem sanitizada quando OpenCode retorna erro estruturado em JSON."""
+    if not isinstance(data, dict):
+        return None
+    for candidate in (data.get("error"), (data.get("info") or {}).get("error") if isinstance(data.get("info"), dict) else None):
+        if isinstance(candidate, str) and candidate.strip():
+            return redact_text(candidate.strip())[:240]
+        if isinstance(candidate, dict):
+            name = str(candidate.get("name") or candidate.get("code") or "").strip()
+            msg = str(candidate.get("message") or "").strip()
+            if not msg and isinstance(candidate.get("data"), dict):
+                msg = str(candidate["data"].get("message") or "").strip()
+            combined = f"{name}: {msg}".strip(": ") if (name or msg) else ""
+            if combined:
+                return redact_text(combined)[:240]
+    return None
+
+
+def _detect_opencode_tool_calls(data: Any) -> list[str]:
+    """Identifica honestamente partes de execucao de ferramentas na resposta do OpenCode."""
+    found: list[str] = []
+    if not isinstance(data, dict):
+        return found
+    containers: list[dict[str, Any]] = [data]
+    msg = data.get("message")
+    if isinstance(msg, dict):
+        containers.append(msg)
+    for obj in containers:
+        parts = obj.get("parts")
+        if isinstance(parts, list):
+            for p in parts:
+                if not isinstance(p, dict):
+                    continue
+                ptype = str(p.get("type") or "").strip().lower()
+                if ptype in _TOOL_PART_TYPES:
+                    tname = str(p.get("tool") or p.get("name") or ptype).strip()
+                    found.append(redact_text(tname)[:48])
+        tool_calls = obj.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc in tool_calls:
+                if isinstance(tc, dict):
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    tname = str(tc.get("name") or fn.get("name") or "tool_call").strip()
+                    found.append(redact_text(tname)[:48])
+    return found[:12]
+
+
 def _extract_opencode_reply(data: Any) -> str:
+    err_detail = _extract_opencode_error(data)
+    if err_detail:
+        raise OpenCodeBrainError(
+            "opencode_provider_error",
+            f"OpenCode retornou erro interno/provedor: {err_detail}",
+            status_code=502,
+        )
     if isinstance(data, dict):
         parts = data.get("parts")
         if isinstance(parts, list):
@@ -520,8 +581,19 @@ class OpenCodeBrainClient:
                 status_code=400,
             )
 
+        explicit_session: str | None = None
+        if isinstance(session_id, str) and session_id.strip():
+            candidate_sid = session_id.strip()
+            if len(candidate_sid) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate_sid):
+                raise OpenCodeBrainError(
+                    "invalid_session_id",
+                    "Identificador de sessao invalido.",
+                    status_code=400,
+                )
+            explicit_session = candidate_sid
+
         try:
-            active_session = session_id.strip() if isinstance(session_id, str) and session_id.strip() else self.create_session()
+            active_session = explicit_session if explicit_session is not None else self.create_session()
             safe_sid = quote(active_session, safe="")
             composed = _MODE_PREFIXES[mode] + text
             payload: dict[str, Any] = {
@@ -534,8 +606,12 @@ class OpenCodeBrainClient:
                 headers=self._auth_headers(),
                 timeout_seconds=self.timeout_seconds,
             )
+            tool_call_names = _detect_opencode_tool_calls(data)
+            tool_calls_detected = bool(tool_call_names)
             reply_text = redact_text(_extract_opencode_reply(data))
-            provider_reported, model_reported = _extract_opencode_model_metadata(data)
+            raw_provider, raw_model = _extract_opencode_model_metadata(data)
+            provider_reported = redact_text(raw_provider)[:80] if raw_provider else None
+            model_reported = redact_text(raw_model)[:120] if raw_model else None
             expected_target = os.environ.get("OLLAMA_MODEL") or DEFAULT_TARGET_MODEL
             model_verified, model_check_outcome = _classify_ollama_qwen_model(
                 provider_reported,
@@ -561,6 +637,10 @@ class OpenCodeBrainClient:
                     "OpenCode respondeu, mas os metadados retornados sao insuficientes para confirmar "
                     "o provedor Ollama e o modelo Qwen esperado."
                 )
+            if tool_calls_detected:
+                verification_detail += (
+                    f" ATENCAO: resposta incluiu chamada(s) de ferramenta ({', '.join(tool_call_names)})."
+                )
             return {
                 "ok": True,
                 "source": "opencode_live",
@@ -574,7 +654,9 @@ class OpenCodeBrainClient:
                 "model_check_outcome": model_check_outcome,
                 "verification_status": verification_status,
                 "verification_detail": verification_detail,
-                "executed_actions": False,
+                "tool_calls_detected": tool_calls_detected,
+                "tool_call_names": tool_call_names,
+                "executed_actions": tool_calls_detected,
             }
         except OpenCodeBrainError as exc:
             if exc.error_code == "service_offline":
@@ -583,7 +665,62 @@ class OpenCodeBrainClient:
                     "Servidor OpenCode indisponivel no momento. Inicie 'opencode serve' com Ollama local.",
                     status_code=503,
                 ) from exc
+            if explicit_session is not None and exc.error_code == "http_error" and "HTTP 404" in str(exc):
+                raise OpenCodeBrainError(
+                    "session_not_found",
+                    "Sessao OpenCode anterior nao foi encontrada ou expirou. Inicie uma nova sessao.",
+                    status_code=404,
+                ) from exc
             raise
+
+
+_COMM_FAILURE_CODES: frozenset[str] = frozenset(
+    {
+        "unauthorized",
+        "redirect_blocked",
+        "insecure_remote_scheme",
+        "invalid_config",
+        "invalid_response",
+        "response_too_large",
+        "timeout",
+    }
+)
+
+
+def _safe_opencode_health(opencode_client: OpenCodeBrainClient | None) -> dict[str, Any]:
+    if opencode_client is not None:
+        return opencode_client.check_health()
+    try:
+        return OpenCodeBrainClient().check_health()
+    except OpenCodeBrainError as exc:
+        return {
+            "url": redact_text(os.environ.get("OPENCODE_SERVER_URL") or DEFAULT_OPENCODE_URL),
+            "reachable": False,
+            "healthy": False,
+            "version": None,
+            "auth_configured": bool(os.environ.get("OPENCODE_SERVER_PASSWORD", "").strip()),
+            "error_code": exc.error_code,
+            "detail": str(exc),
+        }
+
+
+def _safe_ollama_status(ollama_client: OllamaClient | None) -> dict[str, Any]:
+    if ollama_client is not None:
+        return ollama_client.check_availability()
+    try:
+        return OllamaClient().check_availability()
+    except OpenCodeBrainError as exc:
+        return {
+            "url": redact_text(os.environ.get("OLLAMA_BASE_URL") or DEFAULT_OLLAMA_URL),
+            "reachable": False,
+            "models": [],
+            "target_model": (os.environ.get("OLLAMA_MODEL") or DEFAULT_TARGET_MODEL).strip(),
+            "fallback_model": DEFAULT_FALLBACK_MODEL,
+            "model_available": False,
+            "fallback_model_available": False,
+            "error_code": exc.error_code,
+            "detail": str(exc),
+        }
 
 
 def build_brain_status(
@@ -591,11 +728,11 @@ def build_brain_status(
     opencode_client: OpenCodeBrainClient | None = None,
     ollama_client: OllamaClient | None = None,
 ) -> dict[str, Any]:
-    oc = opencode_client or OpenCodeBrainClient()
-    ol = ollama_client or OllamaClient()
-    oc_health = oc.check_health()
-    ol_status = ol.check_availability()
+    oc_health = _safe_opencode_health(opencode_client)
+    ol_status = _safe_ollama_status(ollama_client)
     has_model = bool(ol_status["model_available"] or ol_status["fallback_model_available"])
+    oc_err = str(oc_health.get("error_code") or "")
+    ol_err = str(ol_status.get("error_code") or "")
 
     if oc_health["healthy"] and ol_status["reachable"] and has_model:
         # Servicos acessiveis separadamente NAO comprovam que o OpenCode usou Ollama/Qwen.
@@ -604,6 +741,14 @@ def build_brain_status(
             "OpenCode e Ollama estao acessiveis separadamente e o modelo Qwen foi confirmado no Ollama, "
             "mas a conversa ponta a ponta OpenCode -> Ollama -> Qwen ainda nao foi verificada."
         )
+    elif oc_err in _COMM_FAILURE_CODES or (not ol_status["reachable"] and ol_err in _COMM_FAILURE_CODES):
+        connection_state = "communication_failed"
+        failed_parts: list[str] = []
+        if oc_err in _COMM_FAILURE_CODES:
+            failed_parts.append(f"OpenCode ({oc_err}): {oc_health.get('detail')}")
+        if not ol_status["reachable"] and ol_err in _COMM_FAILURE_CODES:
+            failed_parts.append(f"Ollama ({ol_err}): {ol_status.get('detail')}")
+        verification_detail = "Falha de comunicacao ou configuracao: " + " | ".join(failed_parts)
     elif oc_health["healthy"] and not has_model:
         connection_state = "opencode_only_model_missing"
         verification_detail = (
@@ -724,10 +869,16 @@ def run_brain_diagnostics(
                         "model_check_outcome": live["model_check_outcome"],
                         "provider_reported": live["provider_reported"],
                         "model_reported": live["model_reported"],
+                        "tool_calls_detected": bool(live.get("tool_calls_detected")),
+                        "tool_call_names": list(live.get("tool_call_names") or []),
                         "reply_preview": str(live["reply"])[:240],
                         "detail": live["verification_detail"],
                     }
                 )
+                if live.get("tool_calls_detected"):
+                    next_steps.append(
+                        "ATENCAO: o OpenCode acionou ferramenta(s) durante o teste somente leitura. Revise permissoes em opencode.json antes de prosseguir."
+                    )
                 if not model_verified:
                     next_steps.append(
                         "Verifique em opencode.json se o provedor ativo e 'ollama' e o modelo e 'ollama/qwen3-1.7b-32k'."
