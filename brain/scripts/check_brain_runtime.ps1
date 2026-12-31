@@ -17,6 +17,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+$env:PYTHONUTF8 = "1"
+$env:PYTHONDONTWRITEBYTECODE = "1"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Resolve-Path (Join-Path $scriptDir "..\..")
@@ -63,6 +66,10 @@ Write-Host ""
 Write-Host "=== DIAGNOSTICO DO CEREBRO (OpenCode + Ollama + Qwen3-1.7B) ==="
 Write-Host "Estado geral        : $($data.overall_state)"
 Write-Host "Resumo              : $($data.diagnostic_summary)"
+Write-Host "SO / Arquitetura    : $($pre.os) $($pre.os_release) ($($pre.arch))"
+Write-Host "Python              : $($pre.python_version)"
+Write-Host "RAM total (MB)      : $($pre.ram_total_mb) (recomendado >= $($pre.ram_recommended_mb))"
+Write-Host "Disco livre (MB)    : $($pre.disk_free_mb) (recomendado >= $($pre.disk_recommended_mb))"
 Write-Host "Binario ollama      : $(if ($pre.ollama_binary_found) { 'encontrado' } else { 'ausente' })"
 Write-Host "Binario opencode    : $(if ($pre.opencode_binary_found) { 'encontrado' } else { 'ausente' })"
 Write-Host "opencode.json       : $(if ($pre.opencode_config_exists) { 'ok' } else { 'ausente' })"
@@ -91,6 +98,14 @@ if ($probe.attempted) {
     }
     if ($probe.error_code) {
         Write-Host "Codigo de erro      : $($probe.error_code)"
+    }
+}
+
+if ($data.component_readiness -and $data.component_readiness.Count -gt 0) {
+    Write-Host ""
+    Write-Host "Prontidao por componente (5 estados oficiais):"
+    foreach ($item in $data.component_readiness) {
+        Write-Host "  - [$($item.status)] $($item.component): $($item.detail)"
     }
 }
 

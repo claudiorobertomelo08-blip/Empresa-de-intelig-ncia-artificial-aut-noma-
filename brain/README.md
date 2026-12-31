@@ -41,7 +41,7 @@ powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1
 powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1 -LiveChat
 ```
 
-Código de saída `0` indica conversa real verificada ponta a ponta confirmando `ollama` + modelo Qwen esperado. Código `10` indica serviço offline, modelo ausente ou modelo não verificado.
+Código de saída `0` indica conversa real verificada ponta a ponta confirmando `ollama` + modelo Qwen esperado **e** zero ferramentas acionadas. Código `10` indica serviço offline, modelo ausente, ferramenta acionada ou modelo não verificado. Use `--help` no script Linux para ver o resumo de uso.
 
 ## 2. Preparação manual na máquina do fundador (quando autorizado)
 
@@ -92,4 +92,19 @@ powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1 -
 - **Qwen confirmado**: Ollama e OpenCode responderam e o modelo Qwen existe no Ollama, mas a conversa ponta a ponta ainda **não** foi comprovada.
 - **Modelo não verificado**: o OpenCode respondeu de verdade, mas os metadados não confirmam `ollama` + Qwen esperado (ou reportam outro provedor/modelo).
 - **Conversa real concluída**: o OpenCode respondeu de verdade confirmando provedor `ollama` e modelo Qwen esperado.
-- **Falha de comunicação**: erro de rede, timeout, `401/403`, redirecionamento bloqueado, HTTP remoto recusado ou resposta inválida.
+- **Falha de comunicação**: erro de rede, timeout, erro TLS, `401/403`, redirecionamento bloqueado, HTTP remoto recusado ou resposta inválida.
+
+## 4. Os 5 estados oficiais de prontidão por componente
+
+O diagnóstico (`check_brain_runtime.sh` / `check_brain_runtime.ps1` / `POST /api/brain/diagnose`) classifica cada um dos 10 requisitos do runtime estritamente em:
+
+- **`PRONTO`**: verificado diretamente neste ambiente.
+- **`AUSENTE`**: binário, arquivo ou modelo obrigatório não encontrado.
+- **`INDISPONÍVEL`**: serviço local ou endpoint não respondeu neste momento.
+- **`CONFIGURAÇÃO INVÁLIDA`**: erro de URL/porta/HTTPS, falha TLS/autenticação, `opencode.json` inválido, hardware abaixo do mínimo ou modelo divergente.
+- **`NÃO COMPROVADO`**: contrato ou arquivos presentes, porém sem prova real ponta a ponta (por exemplo, `OpenCode → Ollama`, Gateway HTTPS ou memória integrada).
+
+## 5. Desativar memória provisória e encerrar serviços com segurança
+
+- A memória episódica Markdown já é **separada do chat** (manual). Para bloquear também gravações manuais via CLI/API, defina `EDA_MEMORY_DISABLED=1` no ambiente privado.
+- Para encerrar os serviços locais após a verificação, pressione `Ctrl+C` no terminal do `opencode serve` e no terminal do `ollama serve`. Nenhum endpoint público ou serviço pago é aberto.

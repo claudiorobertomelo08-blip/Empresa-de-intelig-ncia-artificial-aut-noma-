@@ -21,10 +21,14 @@ class HomologationH1H6Tests(unittest.TestCase):
 
     def test_top_level_safety_flags_strictly_false(self) -> None:
         self.assertTrue(self.report["ok"])
+        self.assertEqual(self.report["plan_id"], "rev21-h1-h6-assisted-homologation")
         self.assertFalse(self.report["live_chat_executed"])
         self.assertFalse(self.report["remote_kaggle_executed"])
         self.assertFalse(self.report["network_calls_made"])
         self.assertFalse(self.report["enable_local_env"])
+        h1 = self.report["stages"]["H1_diagnostics"]
+        self.assertTrue(h1["opencode_config_check"]["valid"])
+        self.assertTrue(h1["gateway_readiness"]["files_present"])
 
     def test_opencode_effective_permissions_honest_gaps(self) -> None:
         perms = self.report["opencode_effective_permissions"]
@@ -64,6 +68,7 @@ class HomologationH1H6Tests(unittest.TestCase):
         self.assertEqual(h3["status"], "prepared_not_executed")
         self.assertFalse(h3["live_chat_executed"])
         self.assertTrue(len(h3["verification_checklist"]) >= 4)
+        self.assertIn("check_brain_runtime.ps1 -LiveChat", h3["operator_command_windows_when_authorized"])
 
     def test_h4_memory_rehearsal_and_honest_backends(self) -> None:
         h4 = self.report["stages"]["H4_memory_rehearsal"]

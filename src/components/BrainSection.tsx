@@ -757,7 +757,7 @@ export function BrainSection({
               <p className="text-xs text-slate-500">Nenhum episódio salvo ainda.</p>
             ) : (
               episodes.map((ep) => (
-                <div key={ep.sha256} className="p-2.5 border border-slate-200 rounded-md space-y-1">
+                <div key={ep.filename} className="p-2.5 border border-slate-200 rounded-md space-y-1">
                   <div className="text-xs font-medium text-slate-900">{ep.title}</div>
                   <div className="text-[11px] font-mono text-slate-500 truncate">
                     {ep.filename} · {ep.sha256.slice(0, 12)}

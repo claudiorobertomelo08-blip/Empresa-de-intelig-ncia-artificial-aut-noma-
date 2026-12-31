@@ -6,6 +6,10 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+cd "${REPO_ROOT}"
+
 DRY_RUN="${DRY_RUN:-1}"
 BASE_MODEL="${OLLAMA_BASE_MODEL:-qwen3:1.7b}"
 TARGET_MODEL="${OLLAMA_MODEL:-qwen3-1.7b-32k}"
@@ -47,7 +51,7 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   echo "  2) ollama pull ${BASE_MODEL}"
   echo "  3) ollama create ${TARGET_MODEL} -f ${MODELFILE}"
   echo "  4) opencode serve --hostname 127.0.0.1 --port 4096"
-  echo "  5) Conferir com: curl -sS ${OLLAMA_URL}/api/tags && curl -sS ${OPENCODE_URL}/global/health"
+  echo "  5) Conferir com: bash brain/scripts/check_brain_runtime.sh (sem enviar conversa; se usar senha no OpenCode, configure OPENCODE_SERVER_PASSWORD no ambiente privado)"
   exit 0
 fi
 

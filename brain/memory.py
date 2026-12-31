@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 import re
 import sys
 import time
@@ -25,9 +26,14 @@ _WORKER_SRC = _REPO_ROOT / "kaggle_worker" / "src"
 if str(_WORKER_SRC) not in sys.path:
     sys.path.insert(0, str(_WORKER_SRC))
 
-from kaggle_worker.safety import redact_text  # noqa: E402
+from kaggle_worker.safety import detect_policy_override_attempt, redact_text  # noqa: E402
 
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9-]+")
+
+
+def is_memory_enabled() -> bool:
+    """Permite desativar gravacao de episodios Markdown via EDA_MEMORY_DISABLED=1."""
+    return os.environ.get("EDA_MEMORY_DISABLED", "").strip() != "1"
 
 
 @dataclass(frozen=True)
@@ -131,12 +137,16 @@ class EpisodicMarkdownStore:
 
     def _safe_target(self, filename: str) -> Path:
         resolved = (self.base_dir / filename).resolve()
-        if not str(resolved).startswith(str(self.base_dir) + "/"):
+        try:
+            resolved.relative_to(self.base_dir)
+        except ValueError as exc:
+            raise ValueError("Caminho de episodio fora do diretorio autorizado.") from exc
+        if resolved == self.base_dir:
             raise ValueError("Caminho de episodio fora do diretorio autorizado.")
         return resolved
 
     def _parse_episode_file(self, path: Path) -> dict[str, Any]:
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        raw = path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
         title = path.stem
         stored_sha256: str | None = None
         mode = "conversation"
@@ -172,6 +182,7 @@ class EpisodicMarkdownStore:
             "tags": tags,
             "sha256": stored_sha256 or computed_sha256,
             "integrity_ok": integrity_ok,
+            "prompt_injection_flagged": detect_policy_override_attempt(f"{title}\n{body}"),
             "preview": body[:280],
             "_full_body": body,
             "index_mode": "markdown_only_no_vector_index",
@@ -200,9 +211,11 @@ class EpisodicMarkdownStore:
         if not safe_title or not safe_content:
             raise ValueError("Titulo e conteudo do episodio sao obrigatorios.")
         safe_tags = [
-            _SAFE_SLUG_RE.sub("-", str(t).strip().lower()).strip("-")[:32]
+            slug
             for t in (tags or [])
             if str(t).strip()
+            for slug in [_SAFE_SLUG_RE.sub("-", str(t).strip().lower()).strip("-")[:32]]
+            if slug
         ][:8]
         digest = hashlib.sha256(f"{safe_title}\n{safe_content}".encode("utf-8")).hexdigest()
         existing_filename = self._find_existing_by_digest(digest, safe_session)
@@ -342,7 +355,10 @@ def build_memory_overview(episodes_dir: str | Path | None = None) -> dict[str, A
     if episodes_dir is not None and Path(episodes_dir).exists():
         episode_count = len(list(Path(episodes_dir).glob("*.md")))
 
+    enabled = is_memory_enabled()
     return {
+        "memory_enabled": enabled,
+        "memory_disabled_by_env": not enabled,
         "persistent_memory_operational": False,
         "durable_production_backend_ready": False,
         "brain_chat_auto_memory_integrated": False,

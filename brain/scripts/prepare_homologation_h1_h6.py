@@ -32,6 +32,8 @@ for _p in (str(WORKER_SRC), str(REPO_ROOT)):
 from brain.memory import EpisodicMarkdownStore, build_memory_overview  # noqa: E402
 from brain.opencode_bridge import (  # noqa: E402
     _DEFAULT_PROBE_PROMPT,
+    inspect_gateway_readiness,
+    inspect_opencode_config,
     inspect_system_prerequisites,
 )
 from gateway_bridge.protocol import (  # noqa: E402
@@ -299,6 +301,8 @@ def audit_opencode_effective_permissions(root: Path) -> dict[str, Any]:
 
 def run_h1_diagnostics(root: Path) -> dict[str, Any]:
     prerequisites = inspect_system_prerequisites(root)
+    opencode_config = inspect_opencode_config(root)
+    gateway_readiness = inspect_gateway_readiness(root)
     permissions = audit_opencode_effective_permissions(root)
     return {
         "stage": "H1",
@@ -307,6 +311,8 @@ def run_h1_diagnostics(root: Path) -> dict[str, Any]:
         "live_chat_executed": False,
         "network_calls_made": False,
         "prerequisites": prerequisites,
+        "opencode_config_check": opencode_config,
+        "gateway_readiness": gateway_readiness,
         "opencode_effective_permissions": permissions,
     }
 
@@ -429,7 +435,8 @@ def run_h3_conversation_plan() -> dict[str, Any]:
             "Confirmar que nenhum provedor pago externo foi acionado.",
         ],
         "operator_command_when_authorized": "bash brain/scripts/check_brain_runtime.sh --live-chat",
-        "blocking_note": "Nao executado nesta revisao (proibido acionar --live-chat na REV20; requer OpenCode + Ollama ativos na maquina do fundador).",
+        "operator_command_windows_when_authorized": "powershell -ExecutionPolicy Bypass -File brain\\scripts\\check_brain_runtime.ps1 -LiveChat",
+        "blocking_note": "Nao executado nesta revisao (proibido acionar --live-chat na REV21; requer OpenCode + Ollama ativos na maquina do fundador).",
     }
 
 
@@ -707,7 +714,7 @@ def build_h1_h6_report(root: Path | None = None) -> dict[str, Any]:
     )
     return {
         "ok": offline_ok,
-        "plan_id": "rev20-h1-h6-assisted-homologation",
+        "plan_id": "rev21-h1-h6-assisted-homologation",
         "live_chat_executed": False,
         "remote_kaggle_executed": False,
         "network_calls_made": False,

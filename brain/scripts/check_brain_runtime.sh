@@ -14,10 +14,22 @@
 set -euo pipefail
 
 LIVE_CHAT="false"
-if [[ "${1:-}" == "--live-chat" ]]; then
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  cat <<'HELP'
+Uso seguro (somente leitura):
+  bash brain/scripts/check_brain_runtime.sh             # diagnostico sem enviar conversa
+  bash brain/scripts/check_brain_runtime.sh --live-chat # futura homologacao H3 (1 mensagem segura)
+
+Codigos de saida:
+  0  = conversa real verificada com Ollama + Qwen e sem ferramentas acionadas
+  10 = pendencia, servico offline, modelo nao verificado ou falha de comunicacao
+  2  = argumento invalido
+HELP
+  exit 0
+elif [[ "${1:-}" == "--live-chat" ]]; then
   LIVE_CHAT="true"
 elif [[ -n "${1:-}" ]]; then
-  echo "[uso] bash brain/scripts/check_brain_runtime.sh [--live-chat]" >&2
+  echo "[uso] bash brain/scripts/check_brain_runtime.sh [--live-chat|--help]" >&2
   exit 2
 fi
 
@@ -82,6 +94,12 @@ if probe.get("attempted"):
         print(f"Trecho da resposta : {probe.get('reply_preview')}")
     if probe.get("error_code"):
         print(f"Codigo de erro     : {probe.get('error_code')}")
+
+readiness = data.get("component_readiness") or []
+if readiness:
+    print("\nProntidao por componente (5 estados oficiais):")
+    for item in readiness:
+        print(f"  - [{item.get('status')}] {item.get('component')}: {item.get('detail')}")
 
 warnings = pre.get("warnings") or []
 if warnings:

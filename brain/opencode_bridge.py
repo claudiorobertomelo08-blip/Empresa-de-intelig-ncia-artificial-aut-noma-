@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import shutil
+import ssl
 import sys
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,14 @@ def validate_service_url(raw_url: str, *, service_name: str, allow_non_loopback:
             f"URL de {service_name} invalida (use http:// ou https://).",
             status_code=400,
         )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise OpenCodeBrainError(
+            "invalid_config",
+            f"Porta invalida na URL de {service_name}.",
+            status_code=400,
+        ) from exc
     if parsed.username is not None or parsed.password is not None:
         raise OpenCodeBrainError(
             "invalid_config",
@@ -184,7 +193,14 @@ def _http_json(
     except json.JSONDecodeError as exc:
         raise OpenCodeBrainError("invalid_response", "Resposta nao esta em JSON valido.", status_code=502) from exc
     except (URLError, OSError) as exc:
-        if isinstance(exc, URLError) and isinstance(getattr(exc, "reason", None), TimeoutError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(exc, ssl.SSLError) or isinstance(reason, ssl.SSLError):
+            raise OpenCodeBrainError(
+                "tls_error",
+                f"Erro TLS/certificado ao conectar: {redact_text(str(exc))}",
+                status_code=502,
+            ) from exc
+        if isinstance(exc, URLError) and isinstance(reason, TimeoutError):
             raise OpenCodeBrainError("timeout", "Tempo esgotado ao aguardar resposta.", status_code=504) from exc
         raise OpenCodeBrainError(
             "service_offline",
@@ -683,8 +699,301 @@ _COMM_FAILURE_CODES: frozenset[str] = frozenset(
         "invalid_response",
         "response_too_large",
         "timeout",
+        "tls_error",
     }
 )
+
+READINESS_READY = "PRONTO"
+READINESS_MISSING = "AUSENTE"
+READINESS_UNAVAILABLE = "INDISPONÍVEL"
+READINESS_INVALID = "CONFIGURAÇÃO INVÁLIDA"
+READINESS_UNPROVEN = "NÃO COMPROVADO"
+
+ALLOWED_READINESS_STATES: frozenset[str] = frozenset(
+    {
+        READINESS_READY,
+        READINESS_MISSING,
+        READINESS_UNAVAILABLE,
+        READINESS_INVALID,
+        READINESS_UNPROVEN,
+    }
+)
+
+
+def inspect_opencode_config(base_dir: str | Path | None = None) -> dict[str, Any]:
+    """Valida opencode.json e Modelfile em modo somente leitura (sem alterar arquivos)."""
+    root = Path(base_dir).resolve() if base_dir else _REPO_ROOT
+    config_path = root / "opencode.json"
+    modelfile_path = root / "brain" / "ollama" / "Modelfile.qwen3-1.7b-32k"
+    issues: list[str] = []
+    if not config_path.is_file():
+        return {
+            "exists": False,
+            "valid": False,
+            "status": READINESS_MISSING,
+            "model": None,
+            "provider_ollama_present": False,
+            "ollama_base_url": None,
+            "context_limit": None,
+            "modelfile_exists": modelfile_path.is_file(),
+            "modelfile_num_ctx": None,
+            "issues": ["Arquivo opencode.json nao encontrado na raiz do repositorio."],
+        }
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "exists": True,
+            "valid": False,
+            "status": READINESS_INVALID,
+            "model": None,
+            "provider_ollama_present": False,
+            "ollama_base_url": None,
+            "context_limit": None,
+            "modelfile_exists": modelfile_path.is_file(),
+            "modelfile_num_ctx": None,
+            "issues": [f"opencode.json invalido: {redact_text(str(exc))[:160]}"],
+        }
+    if not isinstance(raw, dict):
+        issues.append("Raiz de opencode.json deve ser um objeto JSON.")
+        raw = {}
+    model = raw.get("model") if isinstance(raw.get("model"), str) else None
+    if not model or not model.startswith("ollama/"):
+        issues.append("Campo 'model' em opencode.json deve apontar para o provedor 'ollama/...'")
+    provider_map = raw.get("provider") if isinstance(raw.get("provider"), dict) else {}
+    ollama_cfg = provider_map.get("ollama") if isinstance(provider_map.get("ollama"), dict) else None
+    provider_ollama_present = ollama_cfg is not None
+    ollama_base_url: str | None = None
+    context_limit: int | None = None
+    if ollama_cfg is None:
+        issues.append("Provedor 'ollama' ausente em opencode.json.")
+    else:
+        opts = ollama_cfg.get("options") if isinstance(ollama_cfg.get("options"), dict) else {}
+        base_url = opts.get("baseURL") if isinstance(opts.get("baseURL"), str) else None
+        ollama_base_url = base_url
+        if not base_url:
+            issues.append("provider.ollama.options.baseURL ausente em opencode.json.")
+        else:
+            try:
+                validate_service_url(base_url, service_name="Ollama(opencode.json)", allow_non_loopback=False)
+            except OpenCodeBrainError as exc:
+                issues.append(f"baseURL em opencode.json invalido: {exc}")
+        models_map = ollama_cfg.get("models") if isinstance(ollama_cfg.get("models"), dict) else {}
+        target_key = model.split("/", 1)[1] if model and "/" in model else DEFAULT_TARGET_MODEL
+        target_cfg = models_map.get(target_key) if isinstance(models_map.get(target_key), dict) else None
+        if target_cfg is None:
+            issues.append(f"Modelo alvo '{target_key}' nao declarado em provider.ollama.models.")
+        else:
+            limit_cfg = target_cfg.get("limit") if isinstance(target_cfg.get("limit"), dict) else {}
+            if isinstance(limit_cfg.get("context"), int) and not isinstance(limit_cfg.get("context"), bool):
+                context_limit = int(limit_cfg["context"])
+
+    modelfile_num_ctx: int | None = None
+    if not modelfile_path.is_file():
+        issues.append("Modelfile brain/ollama/Modelfile.qwen3-1.7b-32k ausente.")
+    else:
+        try:
+            for line in modelfile_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = line.strip()
+                if stripped.upper().startswith("PARAMETER NUM_CTX "):
+                    parts = stripped.split()
+                    if len(parts) >= 3 and parts[2].isdigit():
+                        modelfile_num_ctx = int(parts[2])
+                        break
+        except OSError:
+            issues.append("Nao foi possivel ler Modelfile.qwen3-1.7b-32k.")
+
+    return {
+        "exists": True,
+        "valid": not issues,
+        "status": READINESS_READY if not issues else READINESS_INVALID,
+        "model": model,
+        "provider_ollama_present": provider_ollama_present,
+        "ollama_base_url": ollama_base_url,
+        "context_limit": context_limit,
+        "modelfile_exists": modelfile_path.is_file(),
+        "modelfile_num_ctx": modelfile_num_ctx,
+        "issues": issues,
+    }
+
+
+def inspect_gateway_readiness(base_dir: str | Path | None = None) -> dict[str, Any]:
+    """Verifica integridade local de gateway_bridge sem abrir rede nem ler segredos."""
+    root = Path(base_dir).resolve() if base_dir else _REPO_ROOT
+    expected_files = (
+        "gateway_bridge/protocol.py",
+        "gateway_bridge/server.py",
+        "gateway_bridge/opencode_client.py",
+        "gateway_bridge/sqlite_store.py",
+        "gateway_bridge/cli.py",
+    )
+    missing = [rel for rel in expected_files if not (root / rel).is_file()]
+    return {
+        "files_present": not missing,
+        "missing_files": missing,
+        "auto_coupled_to_brain_chat": False,
+        "live_gateway_verified": False,
+        "status": READINESS_INVALID if missing else READINESS_UNPROVEN,
+        "detail": (
+            f"Arquivos ausentes em gateway_bridge/: {', '.join(missing)}"
+            if missing
+            else "Arquivos do Gateway presentes e desacoplados do chat do cerebro; disponibilidade HTTPS real nao comprovada nesta verificacao."
+        ),
+    }
+
+
+def build_component_readiness(
+    *,
+    prerequisites: dict[str, Any],
+    status: dict[str, Any],
+    opencode_config: dict[str, Any],
+    gateway_readiness: dict[str, Any],
+    end_to_end_verified: bool,
+    model_verified: bool,
+    probe: dict[str, Any],
+    memory_overview: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Classifica os 10 requisitos do runtime estritamente nos 5 estados oficiais."""
+    oc = status.get("opencode", {})
+    ol = status.get("ollama", {})
+    oc_err = str(oc.get("error_code") or "")
+    ol_err = str(ol.get("error_code") or "")
+    has_qwen = bool(status.get("qwen_confirmed_in_ollama"))
+    py_ver = str(prerequisites.get("python_version") or "")
+    py_ok = False
+    try:
+        major_minor = tuple(int(p) for p in py_ver.split(".")[:2])
+        py_ok = major_minor >= (3, 11)
+    except (ValueError, IndexError):
+        py_ok = False
+
+    if not ol.get("reachable"):
+        if ol_err in _COMM_FAILURE_CODES:
+            ol_state = READINESS_INVALID
+        elif not prerequisites.get("ollama_binary_found"):
+            ol_state = READINESS_MISSING
+        else:
+            ol_state = READINESS_UNAVAILABLE
+    else:
+        ol_state = READINESS_READY
+
+    if ol_err in _COMM_FAILURE_CODES:
+        qwen_state = READINESS_INVALID
+    elif not ol.get("reachable"):
+        qwen_state = READINESS_UNAVAILABLE
+    elif has_qwen:
+        qwen_state = READINESS_READY
+    else:
+        qwen_state = READINESS_MISSING
+
+    probe_err = str(probe.get("error_code") or "")
+    if end_to_end_verified and model_verified and not probe.get("tool_calls_detected"):
+        link_state = READINESS_READY
+        link_detail = "Conversa real verificada ponta a ponta confirmando provedor Ollama e modelo Qwen esperado sem ferramentas acionadas."
+    elif probe_err in _COMM_FAILURE_CODES or (probe.get("attempted") and probe.get("model_check_outcome") == "different_model"):
+        link_state = READINESS_INVALID
+        link_detail = str(probe.get("detail") or "Falha de comunicacao ou modelo divergente na conversa real.")
+    elif probe.get("attempted") and probe.get("tool_calls_detected"):
+        link_state = READINESS_INVALID
+        link_detail = "Conversa respondeu, mas acionou ferramenta(s); revise opencode.json antes de aprovar."
+    else:
+        link_state = READINESS_UNPROVEN
+        link_detail = "Conversa real OpenCode -> Ollama -> Qwen ainda nao foi comprovada ponta a ponta."
+
+    if oc_err in _COMM_FAILURE_CODES or ol_err in _COMM_FAILURE_CODES:
+        endpoints_state = READINESS_INVALID
+    elif oc.get("healthy") and ol.get("reachable"):
+        endpoints_state = READINESS_READY
+    else:
+        endpoints_state = READINESS_UNAVAILABLE
+
+    ram_mb = prerequisites.get("ram_total_mb")
+    disk_mb = prerequisites.get("disk_free_mb")
+    ram_rec = int(prerequisites.get("ram_recommended_mb") or 8192)
+    disk_rec = int(prerequisites.get("disk_recommended_mb") or 4096)
+    if (disk_mb is not None and disk_mb < disk_rec) or (ram_mb is not None and ram_mb < 3500):
+        hw_state = READINESS_INVALID
+        hw_detail = f"Recursos abaixo do minimo (RAM={ram_mb} MB, disco livre={disk_mb} MB)."
+    elif ram_mb is None or disk_mb is None:
+        hw_state = READINESS_UNPROVEN
+        hw_detail = f"Leitura incompleta de hardware (RAM={ram_mb} MB, disco livre={disk_mb} MB)."
+    elif ram_mb >= ram_rec and disk_mb >= disk_rec:
+        hw_state = READINESS_READY
+        hw_detail = f"RAM {ram_mb} MB (>= {ram_rec} MB) e disco livre {disk_mb} MB (>= {disk_rec} MB) atendem contexto 32k."
+    else:
+        hw_state = READINESS_UNPROVEN
+        hw_detail = (
+            f"RAM {ram_mb} MB abaixo dos {ram_rec} MB recomendados para num_ctx=32768 "
+            f"(disco livre {disk_mb} MB ok; 8K experimental pode operar)."
+        )
+
+    mem_mode = "desabilitada por env" if (memory_overview and not memory_overview.get("memory_enabled", True)) else "Markdown local manual (separada do chat)"
+    return [
+        {
+            "id": "python_and_dependencies",
+            "component": "Python e dependências",
+            "status": READINESS_READY if py_ok else READINESS_INVALID,
+            "detail": f"Python {py_ver or 'desconhecido'} (minimo recomendado 3.11+); apenas biblioteca padrao.",
+        },
+        {
+            "id": "opencode_cli",
+            "component": "OpenCode CLI",
+            "status": READINESS_READY if prerequisites.get("opencode_binary_found") else READINESS_MISSING,
+            "detail": "Binario 'opencode' encontrado no PATH." if prerequisites.get("opencode_binary_found") else "Binario 'opencode' nao encontrado no PATH.",
+        },
+        {
+            "id": "ollama_service",
+            "component": "Ollama",
+            "status": ol_state,
+            "detail": str(ol.get("detail") or ""),
+        },
+        {
+            "id": "qwen_model",
+            "component": "Modelo Qwen3-1.7B",
+            "status": qwen_state,
+            "detail": str(ol.get("detail") or ""),
+        },
+        {
+            "id": "opencode_to_ollama_link",
+            "component": "Comunicação OpenCode → Ollama",
+            "status": link_state,
+            "detail": link_detail,
+        },
+        {
+            "id": "local_endpoints_and_ports",
+            "component": "Endpoints e portas locais",
+            "status": endpoints_state,
+            "detail": f"OpenCode={oc.get('url')} ({oc.get('error_code') or 'ok'}) | Ollama={ol.get('url')} ({ol.get('error_code') or 'ok'})",
+        },
+        {
+            "id": "provider_configuration",
+            "component": "Configuração do provedor",
+            "status": str(opencode_config.get("status") or READINESS_UNPROVEN),
+            "detail": (
+                f"opencode.json valido ({opencode_config.get('model')}, num_ctx={opencode_config.get('modelfile_num_ctx')})."
+                if opencode_config.get("valid")
+                else "; ".join(opencode_config.get("issues") or ["Configuracao nao validada."])
+            ),
+        },
+        {
+            "id": "memory_and_gateway",
+            "component": "Memória e integração com o Gateway",
+            "status": str(gateway_readiness.get("status") or READINESS_UNPROVEN),
+            "detail": f"Memoria: {mem_mode}. {gateway_readiness.get('detail')}",
+        },
+        {
+            "id": "timeouts_and_error_handling",
+            "component": "Timeouts e tratamento de falhas",
+            "status": READINESS_READY,
+            "detail": "Healthcheck 3s, sessao 10s, chat 30s (CLI) / 35-40s (servidor); bloqueio de redirecionamento, TLS, timeout e erros estruturados ativos.",
+        },
+        {
+            "id": "hardware_and_context",
+            "component": "Requisitos de RAM, disco e contexto",
+            "status": hw_state,
+            "detail": hw_detail,
+        },
+    ]
 
 
 def _safe_opencode_health(opencode_client: OpenCodeBrainClient | None) -> dict[str, Any]:
@@ -799,16 +1108,22 @@ def run_brain_diagnostics(
     probe_prompt: str = _DEFAULT_PROBE_PROMPT,
     opencode_client: OpenCodeBrainClient | None = None,
     ollama_client: OllamaClient | None = None,
+    memory_overview: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Executa diagnostico completo e nao destrutivo do runtime OpenCode + Ollama + Qwen3-1.7B."""
     prerequisites = inspect_system_prerequisites()
+    opencode_config = inspect_opencode_config()
+    gateway_readiness = inspect_gateway_readiness()
     status = build_brain_status(opencode_client=opencode_client, ollama_client=ollama_client)
 
     oc_healthy = bool(status["opencode"]["healthy"])
+    oc_err = str(status["opencode"].get("error_code") or "")
     ol_reachable = bool(status["ollama"]["reachable"])
     qwen_in_ollama = bool(status["qwen_confirmed_in_ollama"])
 
     next_steps: list[str] = []
+    if not opencode_config["valid"]:
+        next_steps.append("Revise opencode.json e Modelfile.qwen3-1.7b-32k (sem ampliar permissoes).")
     if not ol_reachable:
         next_steps.append("Inicie o Ollama localmente ('ollama serve') e confira http://127.0.0.1:11434/api/tags.")
     elif not qwen_in_ollama:
@@ -841,12 +1156,16 @@ def run_brain_diagnostics(
             probe_result.update(
                 {
                     "attempted": False,
-                    "error_code": status["opencode"]["error_code"] or "opencode_offline",
+                    "error_code": oc_err or "opencode_offline",
                     "verification_status": "communication_failed",
                     "detail": "OpenCode indisponivel; nao foi possivel enviar o teste ponta a ponta.",
                 }
             )
-            overall_state = "communication_failed" if ol_reachable else "configured_offline"
+            overall_state = (
+                "communication_failed"
+                if (ol_reachable or oc_err in _COMM_FAILURE_CODES)
+                else "configured_offline"
+            )
             diagnostic_summary = probe_result["detail"]
         else:
             oc = opencode_client or OpenCodeBrainClient(timeout_seconds=30.0)
@@ -908,6 +1227,17 @@ def run_brain_diagnostics(
             "Execute o diagnostico com teste de conversa real (--live-chat) para comprovar comunicacao ponta a ponta."
         )
 
+    component_readiness = build_component_readiness(
+        prerequisites=prerequisites,
+        status=status,
+        opencode_config=opencode_config,
+        gateway_readiness=gateway_readiness,
+        end_to_end_verified=end_to_end_verified,
+        model_verified=model_verified,
+        probe=probe_result,
+        memory_overview=memory_overview,
+    )
+
     return {
         "ok": True,
         "overall_state": overall_state,
@@ -917,6 +1247,16 @@ def run_brain_diagnostics(
         "simulated_replies_enabled": False,
         "diagnostic_summary": diagnostic_summary,
         "prerequisites": prerequisites,
+        "opencode_config_check": opencode_config,
+        "gateway_readiness": gateway_readiness,
+        "timeouts": {
+            "healthcheck_seconds": 3.0,
+            "session_create_seconds": 10.0,
+            "chat_seconds": 30.0,
+            "server_chat_timeout_seconds": 35.0,
+            "server_diagnose_live_timeout_seconds": 40.0,
+        },
+        "component_readiness": component_readiness,
         "status": status,
         "probe": probe_result,
         "next_steps": next_steps,

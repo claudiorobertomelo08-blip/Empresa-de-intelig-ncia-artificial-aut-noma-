@@ -142,6 +142,7 @@ function buildBrainChildEnv(): Record<string, string> {
     'OLLAMA_BASE_URL',
     'OLLAMA_MODEL',
     'OLLAMA_ALLOW_REMOTE',
+    'EDA_MEMORY_DISABLED',
   ]) {
     const val = process.env[key]?.trim();
     if (val) env[key] = val;

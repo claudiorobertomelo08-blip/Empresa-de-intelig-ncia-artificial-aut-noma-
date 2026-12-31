@@ -19,7 +19,7 @@ _WORKER_SRC = _REPO_ROOT / "kaggle_worker" / "src"
 if str(_WORKER_SRC) not in sys.path:
     sys.path.insert(0, str(_WORKER_SRC))
 
-from brain.memory import EpisodicMarkdownStore, build_memory_overview  # noqa: E402
+from brain.memory import EpisodicMarkdownStore, build_memory_overview, is_memory_enabled  # noqa: E402
 from brain.opencode_bridge import (  # noqa: E402
     OpenCodeBrainClient,
     OpenCodeBrainError,
@@ -68,8 +68,9 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "diagnose":
             body = _read_stdin_json()
             include_live_chat = bool(body.get("include_live_chat") is True)
-            report = run_brain_diagnostics(include_live_chat=include_live_chat)
-            report["memory"] = build_memory_overview(_episodes_dir())
+            mem_overview = build_memory_overview(_episodes_dir())
+            report = run_brain_diagnostics(include_live_chat=include_live_chat, memory_overview=mem_overview)
+            report["memory"] = mem_overview
             return _emit(report, 0)
 
         if cmd == "chat":
@@ -112,6 +113,16 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if cmd == "add-episode":
+            if not is_memory_enabled():
+                return _emit(
+                    {
+                        "ok": False,
+                        "error_code": "memory_disabled",
+                        "status_code": 403,
+                        "message": "Gravacao de episodios desabilitada por EDA_MEMORY_DISABLED=1.",
+                    },
+                    1,
+                )
             body = _read_stdin_json()
             title = str(body.get("title", ""))
             content = str(body.get("content", ""))
