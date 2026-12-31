@@ -254,10 +254,12 @@ class OllamaClient:
                 "fallback_model_available": fallback_ok,
                 "error_code": None if (target_ok or fallback_ok) else "model_missing",
                 "detail": (
-                    f"Modelo '{self.target_model}' pronto."
+                    f"Modelo '{self.target_model}' encontrado no Ollama (num_ctx real em execucao ainda nao comprovado)."
                     if target_ok
                     else (
-                        f"Modelo base '{self.fallback_model}' disponivel; recomenda-se criar '{self.target_model}' com num_ctx=32768."
+                        f"Modelo base '{self.fallback_model}' instalado, mas '{self.target_model}' nao esta disponivel. "
+                        "ATENCAO: opencode.json seleciona 'ollama/qwen3-1.7b-32k' globalmente; instalar apenas o modelo base "
+                        "nao garante que o OpenCode o selecione nem comprova num_ctx=32768."
                         if fallback_ok
                         else f"Ollama ativo, mas '{self.target_model}'/'{self.fallback_model}' nao instalado."
                     )
@@ -475,36 +477,52 @@ def _detect_total_ram_mb() -> int | None:
 
 
 def classify_hardware_profile(ram_total_mb: int | None, disk_free_mb: int | None) -> dict[str, Any]:
-    """Classifica capacidade real sem presumir 8 GB de RAM nem induzir travamento do computador."""
+    """Classifica capacidade real sem presumir 8 GB de RAM nem declarar contexto 32K comprovado."""
     disk_ok = disk_free_mb is None or disk_free_mb >= 4096
     if ram_total_mb is None:
         return {
             "profile_id": "unknown",
             "label": "Capacidade não detectada",
+            "profile_status": "NÃO PRONTO",
             "safe_for_32k": False,
             "safe_for_8k_experimental": False,
+            "official_opencode_model_match": False,
+            "experimental_profile_ready": False,
+            "declared_context_proves_ollama_runtime": False,
             "recommended_model_variant": None,
-            "guidance": "Nao foi possivel detectar a RAM total automaticamente. Confira nas configuracoes do sistema antes de baixar o modelo (minimo ~4 GB para 8K experimental; recomendado >= 8 GB para 32K).",
+            "guidance": (
+                "Nao foi possivel detectar a RAM total automaticamente. Confira nas configuracoes do sistema antes "
+                "de prosseguir (recomendado >= 8192 MB para preparar qwen3-1.7b-32k). "
+                "opencode.json seleciona globalmente 'ollama/qwen3-1.7b-32k'."
+            ),
         }
     if ram_total_mb < 3500:
         return {
             "profile_id": "insufficient_for_local_llm",
             "label": "Memória insuficiente para Qwen local",
+            "profile_status": "NÃO PRONTO",
             "safe_for_32k": False,
             "safe_for_8k_experimental": False,
+            "official_opencode_model_match": False,
+            "experimental_profile_ready": False,
+            "declared_context_proves_ollama_runtime": False,
             "recommended_model_variant": None,
             "guidance": (
                 f"RAM detectada ({ram_total_mb} MB) abaixo do minimo seguro (~3500 MB). "
-                "NAO recomendamos executar Qwen3-1.7B localmente nesta maquina (risco de travamento). "
-                "Alternativas: usar um computador com >= 8 GB de RAM ou avaliar opcao externa autorizada no futuro."
+                "NAO prossiga com Qwen3-1.7B localmente nesta maquina (risco de travamento). "
+                "Use um computador com >= 8192 MB de RAM para o perfil 32K oficial."
             ),
         }
     if not disk_ok:
         return {
             "profile_id": "insufficient_disk",
             "label": "Espaço em disco insuficiente",
+            "profile_status": "NÃO PRONTO",
             "safe_for_32k": False,
             "safe_for_8k_experimental": False,
+            "official_opencode_model_match": False,
+            "experimental_profile_ready": False,
+            "declared_context_proves_ollama_runtime": False,
             "recommended_model_variant": None,
             "guidance": (
                 f"Disco livre ({disk_free_mb} MB) abaixo dos 4096 MB recomendados. "
@@ -514,25 +532,37 @@ def classify_hardware_profile(ram_total_mb: int | None, disk_free_mb: int | None
     if ram_total_mb < 8192:
         return {
             "profile_id": "experimental_8k_only",
-            "label": "Perfil experimental (abaixo de 8 GB RAM)",
+            "label": "Perfil experimental 8K (abaixo de 8 GB RAM — NÃO PRONTO)",
+            "profile_status": "NÃO PRONTO",
             "safe_for_32k": False,
             "safe_for_8k_experimental": True,
+            "official_opencode_model_match": False,
+            "experimental_profile_ready": False,
+            "declared_context_proves_ollama_runtime": False,
             "recommended_model_variant": "qwen3:1.7b",
             "guidance": (
-                f"RAM detectada ({ram_total_mb} MB) abaixo dos 8192 MB recomendados para num_ctx=32768. "
-                "Evite carregar a variante 32K nesta maquina; feche outros programas e avalie apenas o modelo base 'qwen3:1.7b' (8K) "
-                "ou use um computador com >= 8 GB de RAM para o OpenCode completo."
+                f"RAM detectada ({ram_total_mb} MB) abaixo dos 8192 MB recomendados para preparar 'qwen3-1.7b-32k'. "
+                "Perfil experimental 8K esta NAO PRONTO: NAO prossiga neste perfil usando o opencode.json oficial, "
+                "pois ele seleciona globalmente 'ollama/qwen3-1.7b-32k'. Instalar apenas 'qwen3:1.7b' nao altera "
+                "a selecao do OpenCode, nao ha perfil 8K separado autorizado/comprovado e o limite declarado no provider "
+                "nao comprova o num_ctx real do Ollama."
             ),
         }
     return {
         "profile_id": "recommended_32k_ready",
-        "label": "Perfil recomendado para Qwen3-1.7B (32K)",
+        "label": "Perfil recomendado para preparar Qwen3-1.7B (32K)",
+        "profile_status": "RECOMENDADO PARA PREPARAÇÃO (NÃO COMPROVADO)",
         "safe_for_32k": True,
         "safe_for_8k_experimental": True,
+        "official_opencode_model_match": True,
+        "experimental_profile_ready": False,
+        "declared_context_proves_ollama_runtime": False,
         "recommended_model_variant": "qwen3-1.7b-32k",
         "guidance": (
             f"RAM ({ram_total_mb} MB) e disco livre ({disk_free_mb} MB) atendem os requisitos recomendados "
-            "para 'qwen3-1.7b-32k' (num_ctx=32768)."
+            "para preparar 'qwen3-1.7b-32k' (perfil compativel com opencode.json). "
+            "O contexto real (num_ctx=32768) do Ollama e a conexao OpenCode -> Ollama NAO estao comprovados "
+            "apenas pela declaracao do provider."
         ),
     }
 
@@ -553,8 +583,8 @@ def inspect_system_prerequisites(base_dir: str | Path | None = None) -> dict[str
     warnings: list[str] = []
     if ram_total_mb is not None and ram_total_mb < 8192:
         warnings.append(
-            f"RAM detectada ({ram_total_mb} MB) abaixo dos 8192 MB recomendados para Qwen3-1.7B com num_ctx=32768 "
-            "(contexto 8K pode operar com ~3.4 GB RAM)."
+            f"RAM detectada ({ram_total_mb} MB) abaixo dos 8192 MB recomendados para preparar 'qwen3-1.7b-32k'. "
+            "Perfil experimental 8K esta NAO PRONTO enquanto opencode.json selecionar 'ollama/qwen3-1.7b-32k'."
         )
     if disk_free_mb is not None and disk_free_mb < 4096:
         warnings.append(
@@ -964,14 +994,39 @@ def build_component_readiness(
     else:
         ol_state = READINESS_READY
 
+    cfg_model = str(opencode_config.get("model") or "").strip().lower()
+    ol_target_ok = bool(ol.get("model_available"))
+    ol_fallback_ok = bool(ol.get("fallback_model_available"))
+    ol_target_name = str(ol.get("target_model") or DEFAULT_TARGET_MODEL).strip()
+    ol_fallback_name = str(ol.get("fallback_model") or DEFAULT_FALLBACK_MODEL).strip()
+    cfg_expects_target = bool(cfg_model) and cfg_model == f"ollama/{ol_target_name}".lower()
+    cfg_expects_base = bool(cfg_model) and cfg_model == f"ollama/{ol_fallback_name}".lower()
+    base_only_mismatch = bool(
+        ol.get("reachable")
+        and not ol_target_ok
+        and ol_fallback_ok
+        and cfg_expects_target
+    )
+
     if ol_err in _COMM_FAILURE_CODES:
         qwen_state = READINESS_INVALID
+        qwen_detail = str(ol.get("detail") or "")
     elif not ol.get("reachable"):
         qwen_state = READINESS_UNAVAILABLE
-    elif has_qwen:
+        qwen_detail = str(ol.get("detail") or "")
+    elif base_only_mismatch:
+        qwen_state = READINESS_INVALID
+        qwen_detail = (
+            f"Modelo base '{ol_fallback_name}' instalado, mas opencode.json seleciona globalmente "
+            f"'{opencode_config.get('model')}'. Instalar apenas o modelo base nao garante selecao pelo OpenCode "
+            "nem comprova num_ctx=32768."
+        )
+    elif ol_target_ok or (cfg_expects_base and ol_fallback_ok) or (has_qwen and not cfg_expects_target):
         qwen_state = READINESS_READY
+        qwen_detail = str(ol.get("detail") or "")
     else:
         qwen_state = READINESS_MISSING
+        qwen_detail = str(ol.get("detail") or "")
 
     probe_err = str(probe.get("error_code") or "")
     if end_to_end_verified and model_verified and not probe.get("tool_calls_detected"):
@@ -1006,12 +1061,16 @@ def build_component_readiness(
         hw_detail = f"Leitura incompleta de hardware (RAM={ram_mb} MB, disco livre={disk_mb} MB)."
     elif ram_mb >= ram_rec and disk_mb >= disk_rec:
         hw_state = READINESS_READY
-        hw_detail = f"RAM {ram_mb} MB (>= {ram_rec} MB) e disco livre {disk_mb} MB (>= {disk_rec} MB) atendem contexto 32k."
+        hw_detail = (
+            f"RAM {ram_mb} MB (>= {ram_rec} MB) e disco livre {disk_mb} MB (>= {disk_rec} MB) atendem "
+            "o perfil recomendado para preparar 32K (num_ctx real do Ollama ainda nao comprovado)."
+        )
     else:
         hw_state = READINESS_UNPROVEN
         hw_detail = (
-            f"RAM {ram_mb} MB abaixo dos {ram_rec} MB recomendados para num_ctx=32768 "
-            f"(disco livre {disk_mb} MB ok; 8K experimental pode operar)."
+            f"RAM {ram_mb} MB abaixo dos {ram_rec} MB recomendados para 32K (disco livre {disk_mb} MB). "
+            "Perfil experimental 8K: NAO PRONTO (opencode.json seleciona ollama/qwen3-1.7b-32k e nao ha "
+            "perfil 8K separado autorizado/comprovado)."
         )
 
     mem_mode = "desabilitada por env" if (memory_overview and not memory_overview.get("memory_enabled", True)) else "Markdown local manual (separada do chat)"
@@ -1038,7 +1097,7 @@ def build_component_readiness(
             "id": "qwen_model",
             "component": "Modelo Qwen3-1.7B",
             "status": qwen_state,
-            "detail": str(ol.get("detail") or ""),
+            "detail": qwen_detail,
         },
         {
             "id": "opencode_to_ollama_link",
@@ -1057,7 +1116,9 @@ def build_component_readiness(
             "component": "Configuração do provedor",
             "status": str(opencode_config.get("status") or READINESS_UNPROVEN),
             "detail": (
-                f"opencode.json valido ({opencode_config.get('model')}, num_ctx={opencode_config.get('modelfile_num_ctx')})."
+                f"opencode.json valido ({opencode_config.get('model')}; "
+                f"limit.context declarado={opencode_config.get('context_limit')}, "
+                f"Modelfile num_ctx={opencode_config.get('modelfile_num_ctx')} — nao comprova num_ctx real no Ollama)."
                 if opencode_config.get("valid")
                 else "; ".join(opencode_config.get("issues") or ["Configuracao nao validada."])
             ),
@@ -1209,15 +1270,39 @@ def run_brain_diagnostics(
     qwen_in_ollama = bool(status["qwen_confirmed_in_ollama"])
 
     next_steps: list[str] = []
+    hw_profile = prerequisites.get("hardware_profile") if isinstance(prerequisites.get("hardware_profile"), dict) else {}
+    ol_target_ok = bool(status["ollama"].get("model_available"))
+    ol_fallback_ok = bool(status["ollama"].get("fallback_model_available"))
+    cfg_model_str = str(opencode_config.get("model") or "").strip().lower()
     if not opencode_config["valid"]:
         next_steps.append("Revise opencode.json e Modelfile.qwen3-1.7b-32k (sem ampliar permissoes).")
     if not ol_reachable:
-        next_steps.append("Inicie o Ollama localmente ('ollama serve') e confira http://127.0.0.1:11434/api/tags.")
-    elif not qwen_in_ollama:
         next_steps.append(
-            "Baixe o modelo local autorizado ('ollama pull qwen3:1.7b') e crie a variante 32k "
-            "('ollama create qwen3-1.7b-32k -f brain/ollama/Modelfile.qwen3-1.7b-32k')."
+            "Verifique primeiro se o Ollama ja responde em http://127.0.0.1:11434/api/tags. "
+            "No Windows, abra o app oficial Ollama no Menu Iniciar se instalado; use 'ollama serve' apenas se continuar indisponivel."
         )
+    elif not ol_target_ok and ol_fallback_ok and cfg_model_str == f"ollama/{DEFAULT_TARGET_MODEL}".lower():
+        if hw_profile.get("safe_for_32k"):
+            next_steps.append(
+                "Modelo base 'qwen3:1.7b' encontrado, mas 'opencode.json' seleciona 'ollama/qwen3-1.7b-32k'. "
+                "Execute separadamente: ollama create qwen3-1.7b-32k -f brain/ollama/Modelfile.qwen3-1.7b-32k"
+            )
+        else:
+            next_steps.append(
+                "Modelo base 'qwen3:1.7b' encontrado, mas 'opencode.json' seleciona 'ollama/qwen3-1.7b-32k' e a RAM esta abaixo de 8192 MB. "
+                "Perfil experimental 8K esta NAO PRONTO: nao prossiga neste perfil sem perfil separado autorizado ou maquina com >= 8192 MB de RAM."
+            )
+    elif not qwen_in_ollama:
+        if hw_profile.get("safe_for_32k"):
+            next_steps.append(
+                "Passo 1: baixe o modelo base ('ollama pull qwen3:1.7b'). "
+                "Passo 2 (apos codigo de saida 0): crie a variante 32K ('ollama create qwen3-1.7b-32k -f brain/ollama/Modelfile.qwen3-1.7b-32k')."
+            )
+        else:
+            next_steps.append(
+                "RAM abaixo de 8192 MB: NAO crie 'qwen3-1.7b-32k' nem prossiga com o opencode.json oficial nesta maquina. "
+                "Use um computador com >= 8192 MB de RAM ou aguarde autorizacao para um perfil 8K separado."
+            )
     if not oc_healthy:
         next_steps.append("Inicie o OpenCode server localmente ('opencode serve --hostname 127.0.0.1 --port 4096').")
 

@@ -948,14 +948,256 @@ class TestRev22PreparationAssistantAndEvidence(unittest.TestCase):
         self.assertIn("ASSISTENTE DE PREPARACAO DO CEREBRO", rendered)
         self.assertIn("NAO executada por este assistente", rendered)
 
-        # Simula Windows para confirmar orientacoes PowerShell oficiais
-        fake_win_report = json.loads(json.dumps(plan["report"]))
-        fake_win_report["prerequisites"]["os"] = "Windows"
-        win_steps = assistant._official_remediation_steps(fake_win_report)
-        joined = "\n".join(s["action"] for s in win_steps)
-        self.assertIn("PowerShell", joined)
-        self.assertIn("check_brain_runtime.ps1 -LiveChat", joined)
+        # Simula Windows em 4 GB RAM: perfil experimental 8K deve ser NAO PRONTO e NAO sugerir -LiveChat nem &&
+        fake_win_4g = json.loads(json.dumps(plan["report"]))
+        fake_win_4g["prerequisites"]["os"] = "Windows"
+        fake_win_4g["prerequisites"]["ram_total_mb"] = 4096
+        fake_win_4g["prerequisites"]["hardware_profile"] = assistant.run_brain_diagnostics.__globals__["classify_hardware_profile"](4096, 20_000)
+        win_4g_steps = assistant._official_remediation_steps(fake_win_4g)
+        joined_4g = "\n".join(s["action"] for s in win_4g_steps)
+        self.assertIn("NAO prossiga", joined_4g)
+        self.assertNotIn("&&", joined_4g)
+        self.assertNotIn("-LiveChat", joined_4g)
+
+        # Simula Windows em 16 GB RAM com modelo alinhado: PowerShell 5.1 e 7 sem && e com -LiveChat -SaveEvidence
+        fake_win_16g = json.loads(json.dumps(plan["report"]))
+        fake_win_16g["prerequisites"]["os"] = "Windows"
+        fake_win_16g["prerequisites"]["ram_total_mb"] = 16_384
+        fake_win_16g["prerequisites"]["hardware_profile"] = assistant.run_brain_diagnostics.__globals__["classify_hardware_profile"](16_384, 20_000)
+        fake_win_16g["status"]["ollama"]["reachable"] = True
+        fake_win_16g["status"]["ollama"]["model_available"] = True
+        win_16g_steps = assistant._official_remediation_steps(fake_win_16g)
+        joined_16g = "\n".join(s["action"] for s in win_16g_steps)
+        self.assertIn("PowerShell", joined_16g)
+        self.assertNotIn("&&", joined_16g)
+        self.assertIn("check_brain_runtime.ps1 -LiveChat -SaveEvidence", joined_16g)
+
+
+class TestRev221AssistantFixes(unittest.TestCase):
+    def _make_report(
+        self,
+        *,
+        os_name: str = "Windows",
+        ram_mb: int | None = 16_384,
+        disk_mb: int | None = 20_000,
+        ollama_bin: bool = True,
+        ollama_reachable: bool = False,
+        target_installed: bool = False,
+        base_installed: bool = False,
+        opencode_bin: bool = True,
+        opencode_healthy: bool = False,
+        cfg_model: str = "ollama/qwen3-1.7b-32k",
+    ) -> dict[str, object]:
+        from brain.opencode_bridge import (
+            READINESS_INVALID,
+            READINESS_MISSING,
+            READINESS_READY,
+            READINESS_UNAVAILABLE,
+            READINESS_UNPROVEN,
+            build_component_readiness,
+            classify_hardware_profile,
+        )
+
+        hw = classify_hardware_profile(ram_mb, disk_mb)
+        prerequisites = {
+            "os": os_name,
+            "os_release": "10",
+            "arch": "AMD64" if os_name == "Windows" else "x86_64",
+            "python_version": "3.11.2",
+            "ram_total_mb": ram_mb,
+            "ram_recommended_mb": 8192,
+            "disk_free_mb": disk_mb,
+            "disk_recommended_mb": 4096,
+            "hardware_profile": hw,
+            "ollama_binary_found": ollama_bin,
+            "opencode_binary_found": opencode_bin,
+        }
+        status = {
+            "opencode": {
+                "url": "http://127.0.0.1:4096",
+                "healthy": opencode_healthy,
+                "error_code": None if opencode_healthy else "opencode_offline",
+            },
+            "ollama": {
+                "url": "http://127.0.0.1:11434",
+                "reachable": ollama_reachable,
+                "target_model": "qwen3-1.7b-32k",
+                "fallback_model": "qwen3:1.7b",
+                "model_available": target_installed,
+                "fallback_model_available": base_installed,
+                "error_code": None if ollama_reachable else "ollama_offline",
+                "detail": "stub",
+            },
+            "qwen_confirmed_in_ollama": bool(target_installed or base_installed),
+        }
+        opencode_cfg = {
+            "valid": True,
+            "status": READINESS_READY,
+            "model": cfg_model,
+            "context_limit": 32768,
+            "modelfile_num_ctx": 32768,
+            "issues": [],
+        }
+        gw = {"status": READINESS_UNPROVEN, "detail": "desacoplado"}
+        probe = {"attempted": False, "error_code": None, "tool_calls_detected": False}
+        readiness = build_component_readiness(
+            prerequisites=prerequisites,
+            status=status,
+            opencode_config=opencode_cfg,
+            gateway_readiness=gw,
+            end_to_end_verified=False,
+            model_verified=False,
+            probe=probe,
+        )
+        overall = "services_available_unverified" if (opencode_healthy and ollama_reachable and (target_installed or base_installed)) else "configured_offline"
+        # Garante que os imports permanecem referenciados sem alertas
+        self.assertIn(READINESS_MISSING, {READINESS_MISSING, READINESS_UNAVAILABLE, READINESS_INVALID})
+        return {
+            "overall_state": overall,
+            "prerequisites": prerequisites,
+            "opencode_config_check": opencode_cfg,
+            "status": status,
+            "probe": probe,
+            "component_readiness": readiness,
+        }
+
+    def test_ram_tiers_and_unproven_32k_context_claim(self) -> None:
+        from brain.opencode_bridge import classify_hardware_profile
+        from brain.scripts import prepare_local_brain as assistant
+
+        # < 3.5 GB
+        low = classify_hardware_profile(2048, 20_000)
+        self.assertEqual(low["profile_status"], "NÃO PRONTO")
+        self.assertFalse(low["official_opencode_model_match"])
+        self.assertFalse(low["declared_context_proves_ollama_runtime"])
+        low_steps = assistant._official_remediation_steps(self._make_report(ram_mb=2048))
+        self.assertEqual(len(low_steps), 1)
+        self.assertNotIn("ollama pull", low_steps[0]["action"])
+
+        # 3.5 GB - 8 GB
+        mid = classify_hardware_profile(4096, 20_000)
+        self.assertEqual(mid["profile_id"], "experimental_8k_only")
+        self.assertEqual(mid["profile_status"], "NÃO PRONTO")
+        self.assertFalse(mid["experimental_profile_ready"])
+        self.assertFalse(mid["official_opencode_model_match"])
+        self.assertFalse(mid["declared_context_proves_ollama_runtime"])
+        self.assertIn("NAO prossiga", mid["guidance"])
+
+        # >= 8 GB
+        high = classify_hardware_profile(16_384, 20_000)
+        self.assertEqual(high["profile_id"], "recommended_32k_ready")
+        self.assertEqual(high["profile_status"], "RECOMENDADO PARA PREPARAÇÃO (NÃO COMPROVADO)")
+        self.assertTrue(high["official_opencode_model_match"])
+        self.assertFalse(high["declared_context_proves_ollama_runtime"])
+        self.assertIn("NAO estao comprovados", high["guidance"])
+
+    def test_base_model_installed_with_opencode_json_pointing_to_32k(self) -> None:
+        from brain.opencode_bridge import READINESS_INVALID
+        from brain.scripts import prepare_local_brain as assistant
+
+        # 16 GB RAM: base instalada, mas opencode.json exige qwen3-1.7b-32k -> CONFIGURAÇÃO INVÁLIDA
+        rep_16g = self._make_report(
+            ram_mb=16_384,
+            ollama_reachable=True,
+            target_installed=False,
+            base_installed=True,
+            opencode_healthy=True,
+        )
+        by_id = {i["id"]: i for i in rep_16g["component_readiness"]}
+        self.assertEqual(by_id["qwen_model"]["status"], READINESS_INVALID)
+        self.assertIn("opencode.json", by_id["qwen_model"]["detail"])
+
+        align = assistant._detect_model_alignment(rep_16g)
+        self.assertTrue(align["base_only_mismatch"])
+        self.assertFalse(align["official_model_satisfied"])
+        self.assertFalse(align["declared_context_proves_ollama_runtime"])
+
+        steps_16g = assistant._official_remediation_steps(rep_16g, powershell_version="5.1")
+        joined = "\n".join(s["action"] for s in steps_16g)
+        self.assertIn("ollama create qwen3-1.7b-32k", joined)
+        self.assertIn("$LASTEXITCODE", joined)
+        self.assertNotIn("&&", joined)
+        self.assertNotIn("-LiveChat", joined)
+
+        # 4 GB RAM: base instalada, mas opencode.json exige 32K -> NAO PRONTO e nao prosseguir
+        rep_4g = self._make_report(
+            ram_mb=4096,
+            ollama_reachable=True,
+            target_installed=False,
+            base_installed=True,
+        )
+        steps_4g = assistant._official_remediation_steps(rep_4g, powershell_version="5.1")
+        self.assertEqual(steps_4g[0]["status"], READINESS_INVALID)
+        self.assertIn("NAO prossiga", steps_4g[0]["action"])
+        self.assertNotIn("&&", steps_4g[0]["action"])
+
+    def test_powershell_51_and_7_no_and_and_operator_and_ollama_states(self) -> None:
+        from brain.scripts import prepare_local_brain as assistant
+
+        # 1) Ollama instalado, mas indisponivel no Windows (PS 5.1 e PS 7)
+        rep_stopped = self._make_report(
+            os_name="Windows",
+            ram_mb=16_384,
+            ollama_bin=True,
+            ollama_reachable=False,
+            target_installed=False,
+        )
+        for ps_ver in ("5.1", "7"):
+            steps = assistant._official_remediation_steps(rep_stopped, powershell_version=ps_ver)
+            joined = "\n".join(s["action"] for s in steps)
+            self.assertNotIn("&&", joined)
+            self.assertIn("$LASTEXITCODE", joined)
+            self.assertIn("bandeja do sistema", joined)
+            self.assertIn("Menu Iniciar", joined)
+            self.assertIn("NAO altera a inicializacao do Windows", joined)
+
+        # 2) Ollama ja ativo -> NAO recomendar iniciar outro servidor
+        rep_active = self._make_report(
+            os_name="Windows",
+            ram_mb=16_384,
+            ollama_bin=True,
+            ollama_reachable=True,
+            target_installed=True,
+            opencode_healthy=False,
+        )
+        active_steps = assistant._official_remediation_steps(rep_active, powershell_version="5.1")
+        components = [s["component"] for s in active_steps]
+        self.assertNotIn("Iniciar Ollama", components)
+        self.assertNotIn("&&", "\n".join(s["action"] for s in active_steps))
+        note = assistant._ollama_runtime_note(rep_active, "windows")
+        self.assertIn("NAO inicie outro servidor", note)
+
+    def test_plan_safety_flags_and_protected_files_untouched(self) -> None:
+        import hashlib
+        from brain.scripts import prepare_local_brain as assistant
+
+        repo_root = Path(__file__).resolve().parents[2]
+        opencode_path = repo_root / "opencode.json"
+        before_hash = hashlib.sha256(opencode_path.read_bytes()).hexdigest()
+        self.assertEqual(before_hash, "ae8ed5ca471d20849d019e69e70ad3fa2908304e18ce0943b0e4ff7bd3d085b9")
+
+        plan = assistant.build_preparation_plan()
+        self.assertFalse(plan["live_chat_executed"])
+        self.assertFalse(plan["opencode_json_modified"])
+        self.assertFalse(plan["processes_started"])
+        self.assertFalse(plan["windows_startup_modified"])
+        self.assertFalse(plan["shell_compatibility"]["uses_chain_operator_and_and"])
+        self.assertEqual(plan["proposed_experimental_8k_profile"]["status"], "NÃO PRONTO")
+        self.assertFalse(plan["proposed_experimental_8k_profile"]["applied"])
+        self.assertFalse(plan["proposed_experimental_8k_profile"]["written_to_disk"])
+        self.assertFalse(plan["proposed_experimental_8k_profile"]["validated_with_opencode_binary"])
+        self.assertTrue(plan["proposed_experimental_8k_profile"]["founder_authorization_required"])
+
+        # Zero subprocesso ou escrita de opencode.json no assistente
+        src = (repo_root / "brain" / "scripts" / "prepare_local_brain.py").read_text(encoding="utf-8")
+        self.assertNotIn("import subprocess", src)
+        self.assertNotIn("os.system(", src)
+        self.assertNotIn("&&", assistant.format_plan_text(plan).replace("sem usar &&", ""))
+
+        after_hash = hashlib.sha256(opencode_path.read_bytes()).hexdigest()
+        self.assertEqual(before_hash, after_hash)
 
 
 if __name__ == "__main__":
     unittest.main()
+

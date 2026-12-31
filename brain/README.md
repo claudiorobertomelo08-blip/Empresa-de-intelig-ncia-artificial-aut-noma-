@@ -10,10 +10,10 @@ Arquitetura oficial da **Empresa Digital Autônoma**:
 
 ## Requisitos mínimos de hardware
 
-| Perfil | RAM / VRAM | Disco livre | Observação |
+| Perfil | RAM / VRAM | Disco livre | Status / Observação |
 |---|---:|---:|---|
-| Mínimo experimental (8K ctx) | ~4 GB (ideal 6–8 GB) | >= 4 GB | `qwen3:1.7b` (`Q4_K_M`, ~1.4 GB em disco). |
-| Recomendado (`num_ctx 32768`) | **>= 8 GB RAM** | >= 6 GB | Necessário para schemas/instruções do OpenCode sem truncar contexto. |
+| Experimental 8K | 3,5–8 GB | >= 4 GB | **NÃO PRONTO**: `opencode.json` seleciona globalmente `ollama/qwen3-1.7b-32k`; baixar apenas `qwen3:1.7b` não altera essa seleção e não há perfil 8K separado autorizado/comprovado. |
+| Recomendado (`num_ctx 32768`) | **>= 8 GB RAM** | >= 4 GB (ideal >= 6 GB) | **RECOMENDADO PARA PREPARAÇÃO (NÃO COMPROVADO)**: compatível com `opencode.json`, mas o `num_ctx` real do Ollama e a conexão ponta a ponta só são comprovados na futura H3 autorizada. |
 
 GPU NVIDIA é opcional para `Qwen3-1.7B`; em CPU moderna o modelo responde com latência maior.
 
@@ -85,21 +85,26 @@ opencode serve --hostname 127.0.0.1 --port 4096
 bash brain/scripts/check_brain_runtime.sh --live-chat
 ```
 
-### Windows (PowerShell)
+### Windows (PowerShell 5.1 e PowerShell 7 — sem `&&`)
 
 ```powershell
-# 1) Em terminal 1, iniciar Ollama local (após instalação manual oficial)
-ollama serve
+# 1) Primeiro verifique se o Ollama já está ativo em 127.0.0.1:11434
+#    (no Windows, o instalador oficial costuma abrir o app na bandeja do sistema).
+#    Se estiver fechado, abra 'Ollama' pelo Menu Iniciar.
+#    Use 'ollama serve' apenas se a porta 11434 continuar sem responder.
 
-# 2) Em terminal 2, baixar o modelo base e criar a variante 32k
+# 2) Em outro PowerShell (somente em máquinas com >= 8 GB de RAM), execute um comando por vez:
 ollama pull qwen3:1.7b
-ollama create qwen3-1.7b-32k -f brain\ollama\Modelfile.qwen3-1.7b-32k
+if ($LASTEXITCODE -ne 0) { throw "Falha ao baixar qwen3:1.7b" }
 
-# 3) Em terminal 3, iniciar OpenCode server somente em loopback
+ollama create qwen3-1.7b-32k -f brain\ollama\Modelfile.qwen3-1.7b-32k
+if ($LASTEXITCODE -ne 0) { throw "Falha ao criar qwen3-1.7b-32k" }
+
+# 3) Em outro PowerShell, iniciar OpenCode server somente em loopback
 opencode serve --hostname 127.0.0.1 --port 4096
 
-# 4) Validar ponta a ponta
-powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1 -LiveChat
+# 4) Validar ponta a ponta (somente após autorização expressa de H3)
+powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1 -LiveChat -SaveEvidence
 ```
 
 ## 3. Semântica honesta dos estados na interface
