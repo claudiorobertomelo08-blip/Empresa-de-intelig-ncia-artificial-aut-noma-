@@ -1,0 +1,122 @@
+name: Lab Brain Homologation H1-H3 (Ephemeral, Manual Only)
+
+# TEMPLATE EXPERIMENTAL (REV24) — armazenado em brain/lab/, NAO ativo em .github/workflows/.
+# Para usar a partir do celular/navegador (sem PC local), copie para .github/workflows/
+# somente apos revisao e aprovacao. Executa exclusivamente em runner efemero ubuntu-latest
+# (4 vCPUs, 16 GB RAM, 14 GB SSD) em loopback 127.0.0.1, sem tuneis publicos e sem custos
+# dentro da cota gratuita do GitHub Actions (2.000 min/mes em repositorio privado).
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_live_chat:
+        description: "Digite YES para autorizar H1-H3 efemero (qualquer outro valor apenas valida politica)"
+        type: string
+        required: true
+        default: "NO"
+      expected_commit_sha:
+        description: "SHA exato esperado em main (opcional)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-brain-homologation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  homologate_ephemeral:
+    name: Ephemeral H1-H3 Lab (ubuntu-latest, 16 GB RAM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      CONFIRM_LIVE_CHAT: ${{ inputs.confirm_live_chat }}
+      EXPECTED_COMMIT_SHA: ${{ inputs.expected_commit_sha }}
+      OPENCODE_CONFIG: ${{ github.workspace }}/brain/lab/opencode.lab.json
+      OPENCODE_SERVER_URL: "http://127.0.0.1:4096"
+      OLLAMA_BASE_URL: "http://127.0.0.1:11434"
+      OLLAMA_KV_CACHE_TYPE: "q8_0"
+
+    steps:
+      - name: Checkout official main (read-only, no persisted token)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+          architecture: x64
+
+      - name: Verify commit SHA and lab policy (offline)
+        run: |
+          set -euo pipefail
+          mkdir -p lab-evidence
+          HEAD_SHA="$(git rev-parse HEAD)"
+          echo "commit_sha=${HEAD_SHA}" > lab-evidence/source_commit.txt
+          if [[ -n "${EXPECTED_COMMIT_SHA}" && "${HEAD_SHA}" != "${EXPECTED_COMMIT_SHA}" ]]; then
+            echo "[erro] HEAD (${HEAD_SHA}) != expected_commit_sha (${EXPECTED_COMMIT_SHA})" >&2
+            exit 1
+          fi
+          free -m > lab-evidence/hardware_ram.txt
+          df -h . > lab-evidence/hardware_disk.txt
+          python3 brain/lab/validate_lab_policy.py --check-only > lab-evidence/policy_check.json
+          python3 -m unittest discover -s brain/lab/tests -p 'test_*.py' -v 2>&1 | tee lab-evidence/lab_unit_tests.log
+
+      - name: Install Ollama and OpenCode (only when confirm_live_chat == YES)
+        if: ${{ inputs.confirm_live_chat == 'YES' }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://ollama.com/install.sh | sh
+          curl -fsSL https://opencode.ai/v2/install | bash
+          export PATH="$HOME/.opencode/bin:$PATH"
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          ollama --version | tee lab-evidence/ollama_version.txt
+          opencode --version | tee lab-evidence/opencode_version.txt
+
+      - name: Start loopback Ollama + OpenCode and run H1-H3
+        if: ${{ inputs.confirm_live_chat == 'YES' }}
+        run: |
+          set -euo pipefail
+          EPHEMERAL_PW="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+          echo "::add-mask::${EPHEMERAL_PW}"
+          export OPENCODE_SERVER_PASSWORD="${EPHEMERAL_PW}"
+          ollama serve > /tmp/ollama.log 2>&1 &
+          OLLAMA_PID=$!
+          trap 'kill "${OLLAMA_PID}" "${OC_PID:-}" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then break; fi
+            sleep 1
+          done
+          ollama pull qwen3:1.7b
+          ollama create qwen3-1.7b-32k -f brain/ollama/Modelfile.qwen3-1.7b-32k
+          opencode serve --hostname 127.0.0.1 --port 4096 > /tmp/opencode.log 2>&1 &
+          OC_PID=$!
+          for i in $(seq 1 30); do
+            if curl -fsS -u "opencode:${OPENCODE_SERVER_PASSWORD}" http://127.0.0.1:4096/global/health >/dev/null; then break; fi
+            sleep 1
+          done
+          python3 brain/lab/validate_lab_policy.py \
+            --run-h1-h3 \
+            --confirm-live-chat "${CONFIRM_LIVE_CHAT}" \
+            --opencode-url http://127.0.0.1:4096 \
+            --ollama-url http://127.0.0.1:11434 \
+            --output lab-evidence/h1_h3_evidence.json
+
+      - name: Upload sanitized evidence artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: brain-lab-h1-h3-${{ github.run_id }}
+          path: lab-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+          include-hidden-files: false

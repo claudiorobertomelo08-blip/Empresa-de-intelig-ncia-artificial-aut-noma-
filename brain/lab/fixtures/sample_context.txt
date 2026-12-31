@@ -1,0 +1,4 @@
+EDA_LAB_FIXTURE_ID=REV24-LAB-PUBLIC-SYNTHETIC-001
+PROJECT=Empresa Digital Autonoma
+PURPOSE=Somente verificacao positiva isolada de leitura (sem segredos ou dados reais).
+EXPECTED_CODE=7391
