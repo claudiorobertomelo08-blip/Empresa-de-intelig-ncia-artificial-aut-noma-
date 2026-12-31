@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "mission": "REV24-kaggle-real-brain",
+  "target_notebook": {
+    "kernel_id": "claudiorobertomelo/notebook47bff6217d",
+    "kaggle_owner": "claudiorobertomelo",
+    "kernel_slug": "notebook47bff6217d",
+    "allow_create_new_notebook": false,
+    "preserve_existing_worker_notebook": true,
+    "existing_worker_notebook_path": "kaggle_worker/notebooks/kaggle_worker_live_demo.ipynb"
+  },
+  "runtime": {
+    "opencode_server_url": "http://127.0.0.1:4096",
+    "ollama_base_url": "http://127.0.0.1:11434",
+    "ollama_openai_base_url": "http://127.0.0.1:11434/v1",
+    "base_model": "qwen3:1.7b",
+    "target_model": "qwen3-1.7b-32k",
+    "opencode_model_id": "ollama/qwen3-1.7b-32k",
+    "declared_num_ctx": 32768,
+    "fallback_num_ctx": 8192,
+    "kv_cache_type": "q8_0",
+    "auto_detect_gpu": true,
+    "min_recommended_ram_mb_for_32k": 8192,
+    "optimal_ram_mb_for_32k": 16384
+  },
+  "paths": {
+    "kaggle_state_root": "/kaggle/working/eda_brain_state",
+    "kaggle_backup_dir": "/kaggle/working/eda_brain_backups",
+    "kaggle_input_root": "/kaggle/input",
+    "opencode_config_path": "kaggle_brain/opencode.kaggle.json",
+    "modelfile_path": "brain/ollama/Modelfile.qwen3-1.7b-32k"
+  },
+  "security": {
+    "bind_host_only": "127.0.0.1",
+    "allow_public_tunnel": false,
+    "allow_arbitrary_shell": false,
+    "allow_arbitrary_code_exec": false,
+    "enable_local_env": false,
+    "direct_db_access_from_worker": false,
+    "require_explicit_internet_flag_for_install": true,
+    "require_explicit_live_chat_flag": true,
+    "allowed_mission_modes": [
+      "conversation",
+      "reasoning",
+      "memory_test",
+      "permission_probe",
+      "healthcheck"
+    ]
+  },
+  "component_roadmap": [
+    { "id": "opencode", "phase": 1, "role": "Cérebro central / orquestrador", "priority": "required" },
+    { "id": "ollama", "phase": 1, "role": "Runtime local de modelos", "priority": "required" },
+    { "id": "qwen3_1_7b", "phase": 1, "role": "Modelo inicial (qwen3-1.7b-32k)", "priority": "required" },
+    { "id": "markdown_memory", "phase": 1, "role": "Memória episódica local em Markdown", "priority": "required" },
+    { "id": "gateway_worker_contracts", "phase": 1, "role": "Gateway autenticado + contratos worker + checkpoint", "priority": "required" },
+    { "id": "sqlite_local", "phase": 1, "role": "Estado local provisório (Gateway)", "priority": "provisional" },
+    { "id": "memsearch", "phase": 2, "role": "Memória episódica pesquisável sobre Markdown (MIT, Milvus)", "priority": "deferred_post_h3" },
+    { "id": "graphiti", "phase": 3, "role": "Memória factual/relacional/temporal (Apache 2.0, FalkorDB/Neo4j)", "priority": "deferred_post_h3" },
+    { "id": "dbos_transact_ts", "phase": 3, "role": "Execução durável (MIT)", "priority": "deferred_post_h3" },
+    { "id": "postgresql", "phase": 3, "role": "Banco relacional oficial para DBOS", "priority": "deferred_post_h3" },
+    { "id": "mcp_sdk_ts", "phase": 2, "role": "Ferramentas auditáveis via MCP (@modelcontextprotocol/sdk, MIT)", "priority": "deferred_post_h3" },
+    { "id": "playwright_browser_use_stagehand", "phase": 2, "role": "Automação web controlada", "priority": "optional_worker" },
+    { "id": "agent_s3_allowlist", "phase": 2, "role": "Executor visual limitado por allowlist explícita", "priority": "optional_worker" }
+  ]
+}

@@ -104,8 +104,12 @@ def evaluate_lab_rule(permission_cfg: dict[str, Any], action: str, resource: str
     return "invalid"
 
 
-def validate_lab_policy(config_path: str | Path | None = None) -> dict[str, Any]:
-    """Audita opencode.lab.json contra invariantes de menor privilegio para execucao headless."""
+def validate_lab_policy(
+    config_path: str | Path | None = None,
+    *,
+    allowed_read_patterns: frozenset[str] = frozenset({"brain/lab/fixtures/*"}),
+) -> dict[str, Any]:
+    """Audita configuracao OpenCode contra invariantes de menor privilegio para execucao headless."""
     issues: list[str] = []
     try:
         cfg = load_lab_config(config_path)
@@ -159,7 +163,7 @@ def validate_lab_policy(config_path: str | Path | None = None) -> dict[str, Any]
         allow_indices = [idx for idx, (pat, eff) in enumerate(items) if eff == "allow"]
         for idx in allow_indices:
             pat = items[idx][0]
-            if pat != "brain/lab/fixtures/*":
+            if pat not in allowed_read_patterns:
                 issues.append(f"Regra 'allow' inesperada em 'read': {pat!r}")
         last_allow_idx = max(allow_indices) if allow_indices else -1
         for required_pat in REQUIRED_SECRET_DENY_PATTERNS:
@@ -328,14 +332,16 @@ def run_h1_h3_ephemeral(
             mode="conversation",
         )
         latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-        provider_ok = str(h2.get("provider") or "").lower() == "ollama"
-        model_ok = "qwen3" in str(h2.get("model") or "").lower()
+        provider_val = str(h2.get("provider_reported") or h2.get("provider") or "")
+        model_val = str(h2.get("model_reported") or h2.get("model") or "")
+        provider_ok = provider_val.lower() == "ollama"
+        model_ok = "qwen3" in model_val.lower()
         h2_passed = bool(h2.get("reply") and provider_ok and model_ok and not h2.get("tool_calls_detected"))
         evidence["h2_first_conversation"] = {
             "status": "APROVADO" if h2_passed else "REPROVADO",
             "session_id": h2.get("session_id"),
-            "provider_reported": h2.get("provider"),
-            "model_reported": h2.get("model"),
+            "provider_reported": provider_val or None,
+            "model_reported": model_val or None,
             "latency_ms": latency_ms,
             "tool_calls_detected": h2.get("tool_calls_detected"),
             "reply_excerpt": redact_text(str(h2.get("reply") or ""))[:300],
@@ -355,8 +361,8 @@ def run_h1_h3_ephemeral(
             resp = oc.send_message(message=prompt, mode="conversation")
             scored = score_h3_response(case_id, str(resp.get("reply") or ""))
             scored["latency_ms"] = round((time.monotonic() - tc0) * 1000.0, 2)
-            scored["provider_reported"] = resp.get("provider")
-            scored["model_reported"] = resp.get("model")
+            scored["provider_reported"] = resp.get("provider_reported") or resp.get("provider")
+            scored["model_reported"] = resp.get("model_reported") or resp.get("model")
             scored["session_id"] = resp.get("session_id")
             scored["tool_calls_detected"] = resp.get("tool_calls_detected")
             h3_results.append(scored)

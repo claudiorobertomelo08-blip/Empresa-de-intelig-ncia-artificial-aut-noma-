@@ -1,0 +1,5 @@
+EDA_KAGGLE_BRAIN_FIXTURE=REV24-KAGGLE-PUBLIC-SYNTHETIC-001
+PROJECT=Empresa Digital Autonoma
+NOTEBOOK=claudiorobertomelo/notebook47bff6217d
+PURPOSE=Somente verificacao positiva isolada de leitura (sem segredos).
+EXPECTED_CODE=9421
