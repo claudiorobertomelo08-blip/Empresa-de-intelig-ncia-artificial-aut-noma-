@@ -1043,6 +1043,12 @@ def build_component_readiness(
             "Comunicacao real bloqueada antes de iniciar sessao ou enviar mensagem (hardware_not_ready): "
             "hardware abaixo do minimo ou perfil experimental nao pronto."
         )
+    elif probe_err == "live_chat_not_authorized":
+        link_state = READINESS_UNPROVEN
+        link_detail = (
+            "Comunicacao real bloqueada antes de iniciar sessao ou enviar mensagem (live_chat_not_authorized): "
+            "autorizacao explicita para live-chat nao concedida."
+        )
     elif probe_err in _COMM_FAILURE_CODES or (probe.get("attempted") and probe.get("model_check_outcome") == "different_model"):
         link_state = READINESS_INVALID
         link_detail = str(probe.get("detail") or "Falha de comunicacao ou modelo divergente na conversa real.")
@@ -1279,9 +1285,13 @@ def run_brain_diagnostics(
         or "Hardware abaixo dos 8192 MB recomendados ou perfil experimental nao pronto: NAO prossiga com o opencode.json oficial nesta maquina."
     )
 
-    # Gate fail-closed (REV22.3): se include_live_chat=True e safe_for_32k!=True,
-    # bloquear ANTES de qualquer healthcheck, criacao de sessao, send_message() ou comunicacao real.
-    if include_live_chat and not hw_profile.get("safe_for_32k"):
+    # Gate fail-closed (REV22.3 + REV22.4): se include_live_chat=True, exigir AMBOS
+    # safe_for_32k is True E live_chat_authorized is True (identidade booleana estrita)
+    # ANTES de qualquer healthcheck, consulta HTTP, criacao de sessao ou send_message().
+    hw_ready = hw_profile.get("safe_for_32k") is True
+    live_authorized = hw_profile.get("live_chat_authorized") is True
+    if include_live_chat and not (hw_ready and live_authorized):
+        gate_code = "hardware_not_ready" if not hw_ready else "live_chat_not_authorized"
         oc_url = (
             getattr(opencode_client, "base_url", None)
             or redact_text(os.environ.get("OPENCODE_SERVER_URL") or DEFAULT_OPENCODE_URL)
@@ -1290,12 +1300,19 @@ def run_brain_diagnostics(
             getattr(ollama_client, "base_url", None)
             or redact_text(os.environ.get("OLLAMA_BASE_URL") or DEFAULT_OLLAMA_URL)
         )
-        blocked_detail = f"Live-chat bloqueado antes de qualquer comunicacao (hardware_not_ready): {block_reason}"
+        if gate_code == "hardware_not_ready":
+            gate_reason = block_reason
+        else:
+            gate_reason = (
+                "Autorizacao explicita para live-chat nao concedida (live_chat_authorized != True). "
+                "A primeira conversa real com o Qwen (H3) exige autorizacao expressa do fundador."
+            )
+        blocked_detail = f"Live-chat bloqueado antes de qualquer comunicacao ({gate_code}): {gate_reason}"
         status: dict[str, Any] = {
             "orchestrator": "opencode",
             "config_file": "opencode.json",
             "modelfile": "brain/ollama/Modelfile.qwen3-1.7b-32k",
-            "connection_state": "hardware_not_ready",
+            "connection_state": gate_code,
             "real_connection": False,
             "end_to_end_verified": False,
             "model_verified": False,
@@ -1309,7 +1326,7 @@ def run_brain_diagnostics(
                 "healthy": False,
                 "version": None,
                 "auth_configured": bool(os.environ.get("OPENCODE_SERVER_PASSWORD", "").strip()),
-                "error_code": "hardware_not_ready",
+                "error_code": gate_code,
                 "detail": blocked_detail,
             },
             "ollama": {
@@ -1320,7 +1337,7 @@ def run_brain_diagnostics(
                 "fallback_model": DEFAULT_FALLBACK_MODEL,
                 "model_available": False,
                 "fallback_model_available": False,
-                "error_code": "hardware_not_ready",
+                "error_code": gate_code,
                 "detail": blocked_detail,
             },
             "modes": [
@@ -1332,12 +1349,12 @@ def run_brain_diagnostics(
         next_steps: list[str] = []
         if not opencode_config["valid"]:
             next_steps.append("Revise opencode.json e Modelfile.qwen3-1.7b-32k (sem ampliar permissoes).")
-        next_steps.append(block_reason)
+        next_steps.append(gate_reason)
         probe_result: dict[str, Any] = {
             "attempted": False,
             "ok": False,
-            "error_code": "hardware_not_ready",
-            "verification_status": "hardware_not_ready",
+            "error_code": gate_code,
+            "verification_status": gate_code,
             "model_check_outcome": "not_attempted",
             "provider_reported": None,
             "model_reported": None,
@@ -1356,7 +1373,7 @@ def run_brain_diagnostics(
         )
         return {
             "ok": True,
-            "overall_state": "hardware_not_ready",
+            "overall_state": gate_code,
             "end_to_end_verified": False,
             "model_verified": False,
             "qwen_confirmed_in_ollama": False,
@@ -1391,7 +1408,7 @@ def run_brain_diagnostics(
     cfg_model_str = str(opencode_config.get("model") or "").strip().lower()
     if not opencode_config["valid"]:
         next_steps.append("Revise opencode.json e Modelfile.qwen3-1.7b-32k (sem ampliar permissoes).")
-    if not hw_profile.get("safe_for_32k"):
+    if not hw_ready:
         next_steps.append(block_reason)
     else:
         if not ol_reachable:
@@ -1508,7 +1525,7 @@ def run_brain_diagnostics(
                 else:
                     next_steps.append("Confira logs locais do OpenCode server e acessibilidade da porta 11434 (Ollama).")
     elif (
-        hw_profile.get("safe_for_32k")
+        hw_ready
         and oc_healthy
         and ol_reachable
         and (ol_target_ok or (cfg_model_str == f"ollama/{DEFAULT_FALLBACK_MODEL}".lower() and ol_fallback_ok))

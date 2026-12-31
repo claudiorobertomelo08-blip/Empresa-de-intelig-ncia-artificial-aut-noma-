@@ -402,8 +402,19 @@ class TestOpenCodeAndOllamaIntegration(unittest.TestCase):
             ol = OllamaClient(base_url=ol_url, target_model="qwen3-1.7b-32k")
             oc = OpenCodeBrainClient(base_url=oc_url)
 
-            # Simula maquina com >= 8192 MB para exercitar a matriz HTTP pos-gate (o bloqueio < 8192 MB e testado em TestRev223HardwareGateFailClosed).
-            with mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=16_384):
+            # Simula maquina >= 8192 MB COM autorizacao explicita APENAS no escopo deste teste loopback pos-gate.
+            # Os bloqueios fail-closed de producao sao verificados em TestRev223HardwareGateFailClosed e TestRev224ExplicitLiveChatAuthorization.
+            from brain.opencode_bridge import classify_hardware_profile as _real_classify
+
+            def _authorized_test_profile(ram_mb: int | None, disk_mb: int | None) -> dict[str, object]:
+                p = _real_classify(ram_mb, disk_mb)
+                p["live_chat_authorized"] = True
+                return p
+
+            with (
+                mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=16_384),
+                mock.patch("brain.opencode_bridge.classify_hardware_profile", side_effect=_authorized_test_profile),
+            ):
                 # Modelo ausente no Ollama com OpenCode saudavel
                 d_missing = run_brain_diagnostics(include_live_chat=False, opencode_client=oc, ollama_client=ol)
                 self.assertEqual(d_missing["overall_state"], "opencode_only_model_missing")
@@ -756,7 +767,17 @@ class TestRev21RuntimePreparationAndHardening(unittest.TestCase):
         try:
             oc_auth = OpenCodeBrainClient(base_url=url)
             ol_off = OllamaClient(base_url="http://127.0.0.1:1")
-            with mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=16_384):
+            from brain.opencode_bridge import classify_hardware_profile as _real_classify
+
+            def _authorized_test_profile(ram_mb: int | None, disk_mb: int | None) -> dict[str, object]:
+                p = _real_classify(ram_mb, disk_mb)
+                p["live_chat_authorized"] = True
+                return p
+
+            with (
+                mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=16_384),
+                mock.patch("brain.opencode_bridge.classify_hardware_profile", side_effect=_authorized_test_profile),
+            ):
                 diag = run_brain_diagnostics(include_live_chat=True, opencode_client=oc_auth, ollama_client=ol_off)
             self.assertEqual(diag["overall_state"], "communication_failed")
             self.assertEqual(diag["probe"]["error_code"], "unauthorized")
@@ -921,7 +942,17 @@ class TestRev22PreparationAssistantAndEvidence(unittest.TestCase):
         try:
             oc = OpenCodeBrainClient(base_url=url)
             ol = OllamaClient(base_url="http://127.0.0.1:1")
-            with mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=16_384):
+            from brain.opencode_bridge import classify_hardware_profile as _real_classify
+
+            def _authorized_test_profile(ram_mb: int | None, disk_mb: int | None) -> dict[str, object]:
+                p = _real_classify(ram_mb, disk_mb)
+                p["live_chat_authorized"] = True
+                return p
+
+            with (
+                mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=16_384),
+                mock.patch("brain.opencode_bridge.classify_hardware_profile", side_effect=_authorized_test_profile),
+            ):
                 diag = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
             self.assertEqual(diag["overall_state"], "conversation_verified_qwen")
             self.assertIsInstance(diag["probe"]["latency_ms"], float)
@@ -1384,6 +1415,195 @@ class TestRev223HardwareGateFailClosed(unittest.TestCase):
         self.assertFalse(plan["hardware_profile"]["live_chat_authorized"])
 
 
+class TestRev224ExplicitLiveChatAuthorization(unittest.TestCase):
+    def _make_spy_clients(self) -> tuple[mock.Mock, mock.Mock]:
+        spy_oc = mock.Mock()
+        spy_oc.base_url = "http://127.0.0.1:4096"
+        spy_oc.check_health.return_value = {
+            "url": "http://127.0.0.1:4096",
+            "reachable": True,
+            "healthy": True,
+            "version": "1.2.3",
+            "auth_configured": False,
+            "error_code": None,
+            "detail": "spy healthy",
+        }
+        spy_oc.create_session.side_effect = AssertionError("create_session() NUNCA deveria ser chamado sem autorizacao")
+        spy_oc.send_message.side_effect = AssertionError("send_message() NUNCA deveria ser chamado sem autorizacao")
+
+        spy_ol = mock.Mock()
+        spy_ol.base_url = "http://127.0.0.1:11434"
+        spy_ol.check_availability.return_value = {
+            "url": "http://127.0.0.1:11434",
+            "reachable": True,
+            "models": ["qwen3-1.7b-32k:latest"],
+            "target_model": "qwen3-1.7b-32k",
+            "fallback_model": "qwen3:1.7b",
+            "model_available": True,
+            "fallback_model_available": True,
+            "error_code": None,
+            "detail": "spy ollama",
+        }
+        return spy_oc, spy_ol
+
+    def test_all_hardware_profiles_keep_live_chat_authorized_false(self) -> None:
+        from brain.opencode_bridge import classify_hardware_profile
+
+        for ram_mb, disk_mb in (
+            (None, 20_000),
+            (2048, 20_000),
+            (3500, 20_000),
+            (4096, 20_000),
+            (8191, 20_000),
+            (8192, 20_000),
+            (16_384, 20_000),
+            (32_768, 20_000),
+            (16_384, 500),
+        ):
+            prof = classify_hardware_profile(ram_mb, disk_mb)
+            self.assertIs(prof["live_chat_authorized"], False)
+
+    def test_live_chat_blocked_for_8192_and_16384_without_explicit_authorization(self) -> None:
+        from brain.opencode_bridge import (
+            READINESS_UNPROVEN,
+            build_sanitized_h3_evidence,
+            classify_hardware_profile,
+        )
+
+        for ram_mb in (8192, 16_384):
+            profile = classify_hardware_profile(ram_mb, 20_000)
+            self.assertIs(profile["safe_for_32k"], True)
+            self.assertIs(profile["live_chat_authorized"], False)
+
+            spy_oc, spy_ol = self._make_spy_clients()
+            with (
+                mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=ram_mb),
+                mock.patch("brain.opencode_bridge.build_brain_status") as spy_status,
+            ):
+                diag = run_brain_diagnostics(
+                    include_live_chat=True,
+                    opencode_client=spy_oc,
+                    ollama_client=spy_ol,
+                )
+
+            spy_status.assert_not_called()
+            spy_oc.check_health.assert_not_called()
+            spy_ol.check_availability.assert_not_called()
+            spy_oc.create_session.assert_not_called()
+            spy_oc.send_message.assert_not_called()
+
+            self.assertTrue(diag["ok"])
+            self.assertEqual(diag["overall_state"], "live_chat_not_authorized")
+            self.assertFalse(diag["end_to_end_verified"])
+            self.assertFalse(diag["model_verified"])
+            self.assertFalse(diag["qwen_confirmed_in_ollama"])
+            self.assertFalse(diag["probe"]["attempted"])
+            self.assertFalse(diag["probe"]["ok"])
+            self.assertEqual(diag["probe"]["error_code"], "live_chat_not_authorized")
+            self.assertEqual(diag["probe"]["verification_status"], "live_chat_not_authorized")
+            self.assertIn("live_chat_not_authorized", diag["probe"]["detail"])
+            self.assertIn("live_chat_not_authorized", diag["diagnostic_summary"])
+
+            by_id = {item["id"]: item for item in diag["component_readiness"]}
+            self.assertEqual(by_id["opencode_to_ollama_link"]["status"], READINESS_UNPROVEN)
+            self.assertIn("live_chat_not_authorized", by_id["opencode_to_ollama_link"]["detail"])
+
+            ev = build_sanitized_h3_evidence(diag)
+            self.assertFalse(ev["probe"]["attempted"])
+            self.assertEqual(ev["probe"]["error_code"], "live_chat_not_authorized")
+            self.assertFalse(ev["secrets_included"])
+
+    def test_live_chat_fail_closed_for_missing_null_and_non_bool_truthy_flags(self) -> None:
+        from brain.opencode_bridge import classify_hardware_profile
+
+        cases: list[tuple[str, object, bool]] = [
+            ("explicit_false", False, False),
+            ("missing_key", None, True),
+            ("explicit_none", None, False),
+            ("string_true", "true", False),
+            ("int_one", 1, False),
+            ("list_truthy", [True], False),
+        ]
+
+        for label, value, omit_key in cases:
+            with self.subTest(case=label):
+                fake_profile = classify_hardware_profile(16_384, 20_000)
+                self.assertIs(fake_profile["safe_for_32k"], True)
+                if omit_key:
+                    fake_profile.pop("live_chat_authorized", None)
+                else:
+                    fake_profile["live_chat_authorized"] = value
+
+                spy_oc, spy_ol = self._make_spy_clients()
+                with (
+                    mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=16_384),
+                    mock.patch("brain.opencode_bridge.classify_hardware_profile", return_value=fake_profile),
+                    mock.patch("brain.opencode_bridge.build_brain_status") as spy_status,
+                ):
+                    diag = run_brain_diagnostics(
+                        include_live_chat=True,
+                        opencode_client=spy_oc,
+                        ollama_client=spy_ol,
+                    )
+
+                spy_status.assert_not_called()
+                spy_oc.check_health.assert_not_called()
+                spy_ol.check_availability.assert_not_called()
+                spy_oc.create_session.assert_not_called()
+                spy_oc.send_message.assert_not_called()
+                self.assertEqual(diag["overall_state"], "live_chat_not_authorized")
+                self.assertEqual(diag["probe"]["error_code"], "live_chat_not_authorized")
+                self.assertFalse(diag["probe"]["attempted"])
+                self.assertFalse(diag["probe"]["ok"])
+
+        # Tambem valida safe_for_32k nao-booleano ("true", 1) como fail-closed (hardware_not_ready)
+        for bad_hw in ("true", 1, None, False):
+            with self.subTest(safe_for_32k=bad_hw):
+                fake_profile = classify_hardware_profile(16_384, 20_000)
+                fake_profile["safe_for_32k"] = bad_hw
+                fake_profile["live_chat_authorized"] = True
+
+                spy_oc, spy_ol = self._make_spy_clients()
+                with (
+                    mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=16_384),
+                    mock.patch("brain.opencode_bridge.classify_hardware_profile", return_value=fake_profile),
+                    mock.patch("brain.opencode_bridge.build_brain_status") as spy_status,
+                ):
+                    diag = run_brain_diagnostics(
+                        include_live_chat=True,
+                        opencode_client=spy_oc,
+                        ollama_client=spy_ol,
+                    )
+
+                spy_status.assert_not_called()
+                spy_oc.check_health.assert_not_called()
+                spy_ol.check_availability.assert_not_called()
+                spy_oc.create_session.assert_not_called()
+                spy_oc.send_message.assert_not_called()
+                self.assertEqual(diag["overall_state"], "hardware_not_ready")
+                self.assertEqual(diag["probe"]["error_code"], "hardware_not_ready")
+                self.assertFalse(diag["probe"]["attempted"])
+
+    def test_include_live_chat_false_continues_normal_diagnostics(self) -> None:
+        spy_oc, spy_ol = self._make_spy_clients()
+        for ram_mb in (8192, 16_384):
+            with mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=ram_mb):
+                diag = run_brain_diagnostics(
+                    include_live_chat=False,
+                    opencode_client=spy_oc,
+                    ollama_client=spy_ol,
+                )
+            self.assertEqual(diag["overall_state"], "services_available_unverified")
+            self.assertTrue(diag["qwen_confirmed_in_ollama"])
+            self.assertFalse(diag["end_to_end_verified"])
+            self.assertFalse(diag["model_verified"])
+            self.assertFalse(diag["probe"]["attempted"])
+            self.assertNotEqual(diag["probe"]["error_code"], "live_chat_not_authorized")
+            spy_oc.create_session.assert_not_called()
+            spy_oc.send_message.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
