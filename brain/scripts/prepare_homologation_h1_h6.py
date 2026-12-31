@@ -79,6 +79,11 @@ _OPENCODE_TOOL_CATEGORIES: tuple[str, ...] = (
     "todowrite",
 )
 
+# Proposta SEPARADA de menor privilegio para o perfil inicial headless (NAO aplicada ao opencode.json).
+PROPOSED_LEAST_PRIVILEGE_PERMISSIONS: dict[str, str] = {
+    category: "deny" for category in _OPENCODE_TOOL_CATEGORIES
+}
+
 
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -292,6 +297,11 @@ def audit_opencode_effective_permissions(root: Path) -> dict[str, Any]:
         },
         "matrix": matrix,
         "gaps": gaps,
+        "proposed_least_privilege_profile": {
+            "applied_to_opencode_json": False,
+            "founder_authorization_required": True,
+            "permission": dict(PROPOSED_LEAST_PRIVILEGE_PERMISSIONS),
+        },
         "recommendations_before_h3": [
             "Revisar e autorizar explicitamente endurecimento de opencode.json (trocar 'ask' por 'deny' e cobrir categorias omitidas) para execucao headless segura.",
             "Em modo conversa/diagnostico H3, validar manualmente se o OpenCode server nao tenta executar ferramentas nem acessos externos.",
@@ -434,9 +444,9 @@ def run_h3_conversation_plan() -> dict[str, Any]:
             "Confirmar 'executed_actions == false' e ausencia de chamadas de ferramentas.",
             "Confirmar que nenhum provedor pago externo foi acionado.",
         ],
-        "operator_command_when_authorized": "bash brain/scripts/check_brain_runtime.sh --live-chat",
-        "operator_command_windows_when_authorized": "powershell -ExecutionPolicy Bypass -File brain\\scripts\\check_brain_runtime.ps1 -LiveChat",
-        "blocking_note": "Nao executado nesta revisao (proibido acionar --live-chat na REV21; requer OpenCode + Ollama ativos na maquina do fundador).",
+        "operator_command_when_authorized": "bash brain/scripts/check_brain_runtime.sh --live-chat --save-evidence",
+        "operator_command_windows_when_authorized": "powershell -ExecutionPolicy Bypass -File brain\\scripts\\check_brain_runtime.ps1 -LiveChat -SaveEvidence",
+        "blocking_note": "Nao executado nesta revisao (proibido acionar --live-chat/-LiveChat na REV22; requer OpenCode + Ollama ativos na maquina do fundador e autorizacao expressa).",
     }
 
 
@@ -714,7 +724,7 @@ def build_h1_h6_report(root: Path | None = None) -> dict[str, Any]:
     )
     return {
         "ok": offline_ok,
-        "plan_id": "rev21-h1-h6-assisted-homologation",
+        "plan_id": "rev22-h1-h6-assisted-homologation",
         "live_chat_executed": False,
         "remote_kaggle_executed": False,
         "network_calls_made": False,

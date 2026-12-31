@@ -11,6 +11,7 @@ Principios obrigatorios:
 from __future__ import annotations
 
 import base64
+import ctypes
 import ipaddress
 import json
 import os
@@ -18,6 +19,7 @@ import platform
 import shutil
 import ssl
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -435,7 +437,7 @@ def _classify_ollama_qwen_model(
 
 
 def _detect_total_ram_mb() -> int | None:
-    """Detecta RAM total de forma somente leitura e sem subprocesso."""
+    """Detecta RAM total de forma somente leitura e sem subprocesso (Linux, macOS e Windows)."""
     try:
         meminfo = Path("/proc/meminfo")
         if meminfo.is_file():
@@ -444,14 +446,95 @@ def _detect_total_ram_mb() -> int | None:
                     parts = line.split()
                     if len(parts) >= 2 and parts[1].isdigit():
                         return int(parts[1]) // 1024
+        if platform.system() == "Windows" and hasattr(ctypes, "windll"):
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                return int(stat.ullTotalPhys // (1024 * 1024))
         if hasattr(os, "sysconf"):
             pages = os.sysconf("SC_PHYS_PAGES")
             page_size = os.sysconf("SC_PAGE_SIZE")
             if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
                 return (pages * page_size) // (1024 * 1024)
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         return None
     return None
+
+
+def classify_hardware_profile(ram_total_mb: int | None, disk_free_mb: int | None) -> dict[str, Any]:
+    """Classifica capacidade real sem presumir 8 GB de RAM nem induzir travamento do computador."""
+    disk_ok = disk_free_mb is None or disk_free_mb >= 4096
+    if ram_total_mb is None:
+        return {
+            "profile_id": "unknown",
+            "label": "Capacidade não detectada",
+            "safe_for_32k": False,
+            "safe_for_8k_experimental": False,
+            "recommended_model_variant": None,
+            "guidance": "Nao foi possivel detectar a RAM total automaticamente. Confira nas configuracoes do sistema antes de baixar o modelo (minimo ~4 GB para 8K experimental; recomendado >= 8 GB para 32K).",
+        }
+    if ram_total_mb < 3500:
+        return {
+            "profile_id": "insufficient_for_local_llm",
+            "label": "Memória insuficiente para Qwen local",
+            "safe_for_32k": False,
+            "safe_for_8k_experimental": False,
+            "recommended_model_variant": None,
+            "guidance": (
+                f"RAM detectada ({ram_total_mb} MB) abaixo do minimo seguro (~3500 MB). "
+                "NAO recomendamos executar Qwen3-1.7B localmente nesta maquina (risco de travamento). "
+                "Alternativas: usar um computador com >= 8 GB de RAM ou avaliar opcao externa autorizada no futuro."
+            ),
+        }
+    if not disk_ok:
+        return {
+            "profile_id": "insufficient_disk",
+            "label": "Espaço em disco insuficiente",
+            "safe_for_32k": False,
+            "safe_for_8k_experimental": False,
+            "recommended_model_variant": None,
+            "guidance": (
+                f"Disco livre ({disk_free_mb} MB) abaixo dos 4096 MB recomendados. "
+                "Libere espaco antes de baixar o modelo Qwen3-1.7B (~1.4 GB + cache)."
+            ),
+        }
+    if ram_total_mb < 8192:
+        return {
+            "profile_id": "experimental_8k_only",
+            "label": "Perfil experimental (abaixo de 8 GB RAM)",
+            "safe_for_32k": False,
+            "safe_for_8k_experimental": True,
+            "recommended_model_variant": "qwen3:1.7b",
+            "guidance": (
+                f"RAM detectada ({ram_total_mb} MB) abaixo dos 8192 MB recomendados para num_ctx=32768. "
+                "Evite carregar a variante 32K nesta maquina; feche outros programas e avalie apenas o modelo base 'qwen3:1.7b' (8K) "
+                "ou use um computador com >= 8 GB de RAM para o OpenCode completo."
+            ),
+        }
+    return {
+        "profile_id": "recommended_32k_ready",
+        "label": "Perfil recomendado para Qwen3-1.7B (32K)",
+        "safe_for_32k": True,
+        "safe_for_8k_experimental": True,
+        "recommended_model_variant": "qwen3-1.7b-32k",
+        "guidance": (
+            f"RAM ({ram_total_mb} MB) e disco livre ({disk_free_mb} MB) atendem os requisitos recomendados "
+            "para 'qwen3-1.7b-32k' (num_ctx=32768)."
+        ),
+    }
 
 
 def inspect_system_prerequisites(base_dir: str | Path | None = None) -> dict[str, Any]:
@@ -492,6 +575,7 @@ def inspect_system_prerequisites(base_dir: str | Path | None = None) -> dict[str
         "ram_meets_32k_recommendation": (ram_total_mb >= 8192) if ram_total_mb is not None else None,
         "disk_free_mb": disk_free_mb,
         "disk_recommended_mb": 4096,
+        "hardware_profile": classify_hardware_profile(ram_total_mb, disk_free_mb),
         "ollama_binary_found": bool(ollama_bin),
         "opencode_binary_found": bool(opencode_bin),
         "opencode_config_exists": (root / "opencode.json").is_file(),
@@ -608,6 +692,7 @@ class OpenCodeBrainClient:
                 )
             explicit_session = candidate_sid
 
+        started = time.monotonic()
         try:
             active_session = explicit_session if explicit_session is not None else self.create_session()
             safe_sid = quote(active_session, safe="")
@@ -622,6 +707,7 @@ class OpenCodeBrainClient:
                 headers=self._auth_headers(),
                 timeout_seconds=self.timeout_seconds,
             )
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
             tool_call_names = _detect_opencode_tool_calls(data)
             tool_calls_detected = bool(tool_call_names)
             reply_text = redact_text(_extract_opencode_reply(data))
@@ -663,6 +749,7 @@ class OpenCodeBrainClient:
                 "session_id": active_session,
                 "mode": mode,
                 "reply": reply_text,
+                "latency_ms": latency_ms,
                 "opencode_reply_verified": True,
                 "provider_reported": provider_reported,
                 "model_reported": model_reported,
@@ -1170,8 +1257,12 @@ def run_brain_diagnostics(
         else:
             oc = opencode_client or OpenCodeBrainClient(timeout_seconds=30.0)
             probe_result["attempted"] = True
+            probe_started = time.monotonic()
             try:
                 live = oc.send_message(message=probe_prompt, mode="conversation")
+                probe_latency = live.get("latency_ms")
+                if not isinstance(probe_latency, (int, float)):
+                    probe_latency = round((time.monotonic() - probe_started) * 1000.0, 1)
                 model_verified = bool(live["model_verified"])
                 end_to_end_verified = True
                 overall_state = (
@@ -1184,6 +1275,7 @@ def run_brain_diagnostics(
                     {
                         "ok": True,
                         "error_code": None,
+                        "latency_ms": float(probe_latency),
                         "verification_status": live["verification_status"],
                         "model_check_outcome": live["model_check_outcome"],
                         "provider_reported": live["provider_reported"],
@@ -1203,12 +1295,14 @@ def run_brain_diagnostics(
                         "Verifique em opencode.json se o provedor ativo e 'ollama' e o modelo e 'ollama/qwen3-1.7b-32k'."
                     )
             except OpenCodeBrainError as exc:
+                probe_latency = round((time.monotonic() - probe_started) * 1000.0, 1)
                 overall_state = "communication_failed"
                 diagnostic_summary = f"Falha de comunicacao ao testar conversa real ({exc.error_code}): {exc}"
                 probe_result.update(
                     {
                         "ok": False,
                         "error_code": exc.error_code,
+                        "latency_ms": probe_latency,
                         "verification_status": "communication_failed",
                         "model_check_outcome": "not_attempted",
                         "detail": str(exc),
@@ -1261,3 +1355,83 @@ def run_brain_diagnostics(
         "probe": probe_result,
         "next_steps": next_steps,
     }
+
+
+def build_sanitized_h3_evidence(report: dict[str, Any]) -> dict[str, Any]:
+    """Extrai pacote compacto e sanitizado de evidencias do diagnostico (zero segredos)."""
+    pre = report.get("prerequisites") if isinstance(report.get("prerequisites"), dict) else {}
+    probe = report.get("probe") if isinstance(report.get("probe"), dict) else {}
+    cfg = report.get("opencode_config_check") if isinstance(report.get("opencode_config_check"), dict) else {}
+    mem = report.get("memory") if isinstance(report.get("memory"), dict) else {}
+    hw = pre.get("hardware_profile") if isinstance(pre.get("hardware_profile"), dict) else {}
+    reply_preview = probe.get("reply_preview")
+    detail = probe.get("detail")
+    summary = report.get("diagnostic_summary")
+    return {
+        "schema_version": "1",
+        "captured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "overall_state": report.get("overall_state"),
+        "diagnostic_summary": redact_text(str(summary or ""))[:300],
+        "end_to_end_verified": bool(report.get("end_to_end_verified")),
+        "model_verified": bool(report.get("model_verified")),
+        "qwen_confirmed_in_ollama": bool(report.get("qwen_confirmed_in_ollama")),
+        "os": pre.get("os"),
+        "arch": pre.get("arch"),
+        "python_version": pre.get("python_version"),
+        "ram_total_mb": pre.get("ram_total_mb"),
+        "disk_free_mb": pre.get("disk_free_mb"),
+        "hardware_profile_id": hw.get("profile_id"),
+        "ollama_binary_found": bool(pre.get("ollama_binary_found")),
+        "opencode_binary_found": bool(pre.get("opencode_binary_found")),
+        "opencode_config_valid": bool(cfg.get("valid")),
+        "probe": {
+            "attempted": bool(probe.get("attempted")),
+            "ok": bool(probe.get("ok")),
+            "latency_ms": probe.get("latency_ms"),
+            "error_code": probe.get("error_code"),
+            "verification_status": probe.get("verification_status"),
+            "model_check_outcome": probe.get("model_check_outcome"),
+            "provider_reported": redact_text(str(probe["provider_reported"]))[:80] if probe.get("provider_reported") else None,
+            "model_reported": redact_text(str(probe["model_reported"]))[:120] if probe.get("model_reported") else None,
+            "tool_calls_detected": bool(probe.get("tool_calls_detected")),
+            "tool_call_names": [redact_text(str(n))[:48] for n in (probe.get("tool_call_names") or [])][:12],
+            "reply_preview": redact_text(str(reply_preview))[:240] if reply_preview else None,
+            "detail": redact_text(str(detail))[:300] if detail else None,
+        },
+        "component_readiness": [
+            {
+                "id": item.get("id"),
+                "component": item.get("component"),
+                "status": item.get("status"),
+            }
+            for item in (report.get("component_readiness") or [])
+            if isinstance(item, dict)
+        ],
+        "memory_auto_integrated": bool(mem.get("brain_chat_auto_memory_integrated")),
+        "memory_enabled": bool(mem.get("memory_enabled", True)),
+        "secrets_included": False,
+    }
+
+
+def save_sanitized_h3_evidence(
+    report: dict[str, Any],
+    *,
+    base_dir: str | Path | None = None,
+) -> Path:
+    """Grava evidencia sanitizada exclusivamente dentro de `.runtime/h3_evidence/` (permissao 0600)."""
+    evidence_dir = (Path(base_dir).resolve() if base_dir else (_REPO_ROOT / ".runtime" / "h3_evidence").resolve())
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    mode_tag = "live" if report.get("probe", {}).get("attempted") else "check"
+    target = (evidence_dir / f"h3-evidence-{mode_tag}-{stamp}.json").resolve()
+    try:
+        target.relative_to(evidence_dir)
+    except ValueError as exc:
+        raise OpenCodeBrainError("invalid_config", "Destino de evidencia fora do diretorio autorizado.", status_code=400) from exc
+    payload = build_sanitized_h3_evidence(report)
+    target.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        target.chmod(0o600)
+    except OSError:
+        pass
+    return target

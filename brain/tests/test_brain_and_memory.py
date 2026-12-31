@@ -838,5 +838,124 @@ class TestRev21RuntimePreparationAndHardening(unittest.TestCase):
                 self.assertTrue(ov["memory_disabled_by_env"])
 
 
+class TestRev22PreparationAssistantAndEvidence(unittest.TestCase):
+    def test_hardware_profiles_do_not_assume_8gb_ram(self) -> None:
+        from brain.opencode_bridge import classify_hardware_profile
+
+        unknown = classify_hardware_profile(None, 10_000)
+        self.assertEqual(unknown["profile_id"], "unknown")
+        self.assertFalse(unknown["safe_for_32k"])
+
+        low_ram = classify_hardware_profile(2048, 20_000)
+        self.assertEqual(low_ram["profile_id"], "insufficient_for_local_llm")
+        self.assertFalse(low_ram["safe_for_32k"])
+        self.assertFalse(low_ram["safe_for_8k_experimental"])
+
+        low_disk = classify_hardware_profile(16_384, 1024)
+        self.assertEqual(low_disk["profile_id"], "insufficient_disk")
+        self.assertFalse(low_disk["safe_for_8k_experimental"])
+
+        mid_ram = classify_hardware_profile(4096, 20_000)
+        self.assertEqual(mid_ram["profile_id"], "experimental_8k_only")
+        self.assertFalse(mid_ram["safe_for_32k"])
+        self.assertTrue(mid_ram["safe_for_8k_experimental"])
+        self.assertEqual(mid_ram["recommended_model_variant"], "qwen3:1.7b")
+
+        high_ram = classify_hardware_profile(16_384, 20_000)
+        self.assertEqual(high_ram["profile_id"], "recommended_32k_ready")
+        self.assertTrue(high_ram["safe_for_32k"])
+        self.assertEqual(high_ram["recommended_model_variant"], "qwen3-1.7b-32k")
+
+    def test_latency_and_sanitized_h3_evidence_writer(self) -> None:
+        from brain.opencode_bridge import build_sanitized_h3_evidence, save_sanitized_h3_evidence
+
+        class StubLatencyOpenCode(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/global/health":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"healthy": True, "version": "1.2.3"}).encode("utf-8"))
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/session":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"id": "sess-lat"}).encode("utf-8"))
+                    return
+                if self.path == "/session/sess-lat/message":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        json.dumps(
+                            {
+                                "info": {"providerID": "ollama", "modelID": "qwen3-1.7b-32k"},
+                                "parts": [
+                                    {"type": "text", "text": "OK-EDA-RUNTIME OPENAI_API_KEY=sk-evidSecret999999"}
+                                ],
+                            }
+                        ).encode("utf-8")
+                    )
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv, url = _start_stub_server(StubLatencyOpenCode)
+        try:
+            oc = OpenCodeBrainClient(base_url=url)
+            ol = OllamaClient(base_url="http://127.0.0.1:1")
+            diag = run_brain_diagnostics(include_live_chat=True, opencode_client=oc, ollama_client=ol)
+            self.assertEqual(diag["overall_state"], "conversation_verified_qwen")
+            self.assertIsInstance(diag["probe"]["latency_ms"], float)
+            self.assertGreaterEqual(diag["probe"]["latency_ms"], 0.0)
+
+            ev = build_sanitized_h3_evidence(diag)
+            self.assertFalse(ev["secrets_included"])
+            self.assertNotIn("sk-evidSecret999999", json.dumps(ev))
+
+            with tempfile.TemporaryDirectory() as tmp:
+                path = save_sanitized_h3_evidence(diag, base_dir=tmp)
+                self.assertTrue(path.is_file())
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(loaded["probe"]["provider_reported"], "ollama")
+                self.assertNotIn("sk-evidSecret999999", json.dumps(loaded))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_prepare_local_brain_assistant_read_only_and_windows_guidance(self) -> None:
+        from brain.opencode_bridge import ALLOWED_READINESS_STATES
+        from brain.scripts import prepare_local_brain as assistant
+
+        plan = assistant.build_preparation_plan()
+        self.assertEqual(plan["assistant_mode"], "read_only_preparation")
+        self.assertFalse(plan["live_chat_executed"])
+        self.assertFalse(plan["opencode_json_modified"])
+        self.assertEqual(len(plan["component_readiness"]), 10)
+        for item in plan["component_readiness"]:
+            self.assertIn(item["status"], ALLOWED_READINESS_STATES)
+        rendered = assistant.format_plan_text(plan)
+        self.assertIn("ASSISTENTE DE PREPARACAO DO CEREBRO", rendered)
+        self.assertIn("NAO executada por este assistente", rendered)
+
+        # Simula Windows para confirmar orientacoes PowerShell oficiais
+        fake_win_report = json.loads(json.dumps(plan["report"]))
+        fake_win_report["prerequisites"]["os"] = "Windows"
+        win_steps = assistant._official_remediation_steps(fake_win_report)
+        joined = "\n".join(s["action"] for s in win_steps)
+        self.assertIn("PowerShell", joined)
+        self.assertIn("check_brain_runtime.ps1 -LiveChat", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -27,8 +27,11 @@ Esses scripts **não instalam programas, não baixam modelos, não iniciam servi
 # Somente pré-requisitos e saúde dos serviços
 bash brain/scripts/check_brain_runtime.sh
 
-# Incluir 1 mensagem real e segura ao OpenCode (somente após iniciar os serviços)
-bash brain/scripts/check_brain_runtime.sh --live-chat
+# Salvar evidencia sanitizada em .runtime/h3_evidence/ (sem enviar conversa)
+bash brain/scripts/check_brain_runtime.sh --save-evidence
+
+# Incluir 1 mensagem real e segura ao OpenCode (somente apos iniciar os servicos e autorizar H3)
+bash brain/scripts/check_brain_runtime.sh --live-chat --save-evidence
 ```
 
 ### Windows (PowerShell)
@@ -37,9 +40,24 @@ bash brain/scripts/check_brain_runtime.sh --live-chat
 # Somente pré-requisitos e saúde dos serviços
 powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1
 
-# Incluir 1 mensagem real e segura ao OpenCode (somente após iniciar os serviços)
-powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1 -LiveChat
+# Salvar evidencia sanitizada em .runtime\h3_evidence\ (sem enviar conversa)
+powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1 -SaveEvidence
+
+# Incluir 1 mensagem real e segura ao OpenCode (somente após iniciar os serviços e autorizar H3)
+powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1 -LiveChat -SaveEvidence
 ```
+
+### Assistente guiado multiplataforma (Windows, Linux e macOS — nunca executa H3)
+
+```bash
+# Diagnostico guiado com perfil de RAM e passos oficiais para cada pendencia
+python3 brain/scripts/prepare_local_brain.py
+
+# Modo interativo para repetir a verificacao apos instalar/iniciar componentes
+python3 brain/scripts/prepare_local_brain.py --interactive
+```
+
+*(No Windows, troque `python3` por `python` se necessário.)*
 
 Código de saída `0` indica conversa real verificada ponta a ponta confirmando `ollama` + modelo Qwen esperado **e** zero ferramentas acionadas. Código `10` indica serviço offline, modelo ausente, ferramenta acionada ou modelo não verificado. Use `--help` no script Linux para ver o resumo de uso.
 

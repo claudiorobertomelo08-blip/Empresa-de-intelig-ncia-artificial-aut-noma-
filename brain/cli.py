@@ -25,6 +25,7 @@ from brain.opencode_bridge import (  # noqa: E402
     OpenCodeBrainError,
     build_brain_status,
     run_brain_diagnostics,
+    save_sanitized_h3_evidence,
 )
 from kaggle_worker.safety import redact_text  # noqa: E402
 
@@ -68,9 +69,13 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "diagnose":
             body = _read_stdin_json()
             include_live_chat = bool(body.get("include_live_chat") is True)
+            save_evidence = bool(body.get("save_evidence") is True)
             mem_overview = build_memory_overview(_episodes_dir())
             report = run_brain_diagnostics(include_live_chat=include_live_chat, memory_overview=mem_overview)
             report["memory"] = mem_overview
+            if save_evidence:
+                evidence_path = save_sanitized_h3_evidence(report)
+                report["evidence_file"] = str(evidence_path)
             return _emit(report, 0)
 
         if cmd == "chat":

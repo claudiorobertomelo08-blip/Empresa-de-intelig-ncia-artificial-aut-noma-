@@ -10,10 +10,12 @@ Verificacao SOMENTE LEITURA e nao destrutiva do runtime OpenCode + Ollama (Qwen3
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1
-powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1 -LiveChat
+powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1 -SaveEvidence
+powershell -ExecutionPolicy Bypass -File brain\scripts\check_brain_runtime.ps1 -LiveChat -SaveEvidence
 #>
 param(
-    [switch]$LiveChat
+    [switch]$LiveChat,
+    [switch]$SaveEvidence
 )
 
 $ErrorActionPreference = "Stop"
@@ -47,7 +49,8 @@ if (-not $pyCmd) {
 }
 
 $liveFlag = if ($LiveChat.IsPresent) { "true" } else { "false" }
-$payload = "{`"include_live_chat`": $liveFlag}"
+$saveFlag = if ($SaveEvidence.IsPresent) { "true" } else { "false" }
+$payload = "{`"include_live_chat`": $liveFlag, `"save_evidence`": $saveFlag}"
 
 $reportRaw = $payload | & $pyCmd.Source -m brain.cli diagnose
 if ($LASTEXITCODE -ne 0 -or -not $reportRaw) {
@@ -68,8 +71,12 @@ Write-Host "Estado geral        : $($data.overall_state)"
 Write-Host "Resumo              : $($data.diagnostic_summary)"
 Write-Host "SO / Arquitetura    : $($pre.os) $($pre.os_release) ($($pre.arch))"
 Write-Host "Python              : $($pre.python_version)"
+$hw = $pre.hardware_profile
 Write-Host "RAM total (MB)      : $($pre.ram_total_mb) (recomendado >= $($pre.ram_recommended_mb))"
 Write-Host "Disco livre (MB)    : $($pre.disk_free_mb) (recomendado >= $($pre.disk_recommended_mb))"
+if ($hw) {
+    Write-Host "Perfil hardware     : $($hw.label) ($($hw.profile_id))"
+}
 Write-Host "Binario ollama      : $(if ($pre.ollama_binary_found) { 'encontrado' } else { 'ausente' })"
 Write-Host "Binario opencode    : $(if ($pre.opencode_binary_found) { 'encontrado' } else { 'ausente' })"
 Write-Host "opencode.json       : $(if ($pre.opencode_config_exists) { 'ok' } else { 'ausente' })"
@@ -87,6 +94,9 @@ if ($mem) {
 if ($probe.attempted) {
     Write-Host "Provedor reportado  : $($probe.provider_reported)"
     Write-Host "Modelo reportado    : $($probe.model_reported)"
+    if ($null -ne $probe.latency_ms) {
+        Write-Host "Latencia (ms)       : $($probe.latency_ms)"
+    }
     if ($probe.tool_calls_detected) {
         $toolNames = ($probe.tool_call_names -join ", ")
         Write-Host "Ferramentas usadas  : SIM ($toolNames)"
@@ -99,6 +109,10 @@ if ($probe.attempted) {
     if ($probe.error_code) {
         Write-Host "Codigo de erro      : $($probe.error_code)"
     }
+}
+
+if ($data.evidence_file) {
+    Write-Host "Evidencia salva em  : $($data.evidence_file)"
 }
 
 if ($data.component_readiness -and $data.component_readiness.Count -gt 0) {

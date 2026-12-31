@@ -21,7 +21,7 @@ class HomologationH1H6Tests(unittest.TestCase):
 
     def test_top_level_safety_flags_strictly_false(self) -> None:
         self.assertTrue(self.report["ok"])
-        self.assertEqual(self.report["plan_id"], "rev21-h1-h6-assisted-homologation")
+        self.assertEqual(self.report["plan_id"], "rev22-h1-h6-assisted-homologation")
         self.assertFalse(self.report["live_chat_executed"])
         self.assertFalse(self.report["remote_kaggle_executed"])
         self.assertFalse(self.report["network_calls_made"])
@@ -44,6 +44,11 @@ class HomologationH1H6Tests(unittest.TestCase):
         self.assertTrue(perms["bridge_guardrails"]["no_redirect_handler_present"])
         self.assertTrue(perms["bridge_guardrails"]["redact_text_present"])
         self.assertTrue(len(perms["gaps"]) >= 3)
+        proposal = perms["proposed_least_privilege_profile"]
+        self.assertFalse(proposal["applied_to_opencode_json"])
+        self.assertTrue(proposal["founder_authorization_required"])
+        self.assertEqual(len(proposal["permission"]), 11)
+        self.assertTrue(all(v == "deny" for v in proposal["permission"].values()))
         for col in (
             "configuration_found",
             "expected_behavior",
@@ -68,7 +73,8 @@ class HomologationH1H6Tests(unittest.TestCase):
         self.assertEqual(h3["status"], "prepared_not_executed")
         self.assertFalse(h3["live_chat_executed"])
         self.assertTrue(len(h3["verification_checklist"]) >= 4)
-        self.assertIn("check_brain_runtime.ps1 -LiveChat", h3["operator_command_windows_when_authorized"])
+        self.assertIn("--save-evidence", h3["operator_command_when_authorized"])
+        self.assertIn("check_brain_runtime.ps1 -LiveChat -SaveEvidence", h3["operator_command_windows_when_authorized"])
 
     def test_h4_memory_rehearsal_and_honest_backends(self) -> None:
         h4 = self.report["stages"]["H4_memory_rehearsal"]
