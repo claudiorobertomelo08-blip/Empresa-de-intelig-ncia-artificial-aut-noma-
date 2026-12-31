@@ -535,7 +535,7 @@ def classify_hardware_profile(ram_total_mb: int | None, disk_free_mb: int | None
             "label": "Perfil experimental 8K (abaixo de 8 GB RAM — NÃO PRONTO)",
             "profile_status": "NÃO PRONTO",
             "safe_for_32k": False,
-            "safe_for_8k_experimental": True,
+            "safe_for_8k_experimental": False,
             "official_opencode_model_match": False,
             "experimental_profile_ready": False,
             "declared_context_proves_ollama_runtime": False,
@@ -553,7 +553,7 @@ def classify_hardware_profile(ram_total_mb: int | None, disk_free_mb: int | None
         "label": "Perfil recomendado para preparar Qwen3-1.7B (32K)",
         "profile_status": "RECOMENDADO PARA PREPARAÇÃO (NÃO COMPROVADO)",
         "safe_for_32k": True,
-        "safe_for_8k_experimental": True,
+        "safe_for_8k_experimental": False,
         "official_opencode_model_match": True,
         "experimental_profile_ready": False,
         "declared_context_proves_ollama_runtime": False,
@@ -1276,35 +1276,31 @@ def run_brain_diagnostics(
     cfg_model_str = str(opencode_config.get("model") or "").strip().lower()
     if not opencode_config["valid"]:
         next_steps.append("Revise opencode.json e Modelfile.qwen3-1.7b-32k (sem ampliar permissoes).")
-    if not ol_reachable:
+    if not hw_profile.get("safe_for_32k"):
         next_steps.append(
-            "Verifique primeiro se o Ollama ja responde em http://127.0.0.1:11434/api/tags. "
-            "No Windows, abra o app oficial Ollama no Menu Iniciar se instalado; use 'ollama serve' apenas se continuar indisponivel."
+            str(
+                hw_profile.get("guidance")
+                or "Hardware abaixo dos 8192 MB recomendados: NAO prossiga com o opencode.json oficial nesta maquina."
+            )
         )
-    elif not ol_target_ok and ol_fallback_ok and cfg_model_str == f"ollama/{DEFAULT_TARGET_MODEL}".lower():
-        if hw_profile.get("safe_for_32k"):
+    else:
+        if not ol_reachable:
+            next_steps.append(
+                "Verifique primeiro se o Ollama ja responde em http://127.0.0.1:11434/api/tags. "
+                "No Windows, abra o app oficial Ollama no Menu Iniciar se instalado; use 'ollama serve' apenas se continuar indisponivel."
+            )
+        elif not ol_target_ok and ol_fallback_ok and cfg_model_str == f"ollama/{DEFAULT_TARGET_MODEL}".lower():
             next_steps.append(
                 "Modelo base 'qwen3:1.7b' encontrado, mas 'opencode.json' seleciona 'ollama/qwen3-1.7b-32k'. "
                 "Execute separadamente: ollama create qwen3-1.7b-32k -f brain/ollama/Modelfile.qwen3-1.7b-32k"
             )
-        else:
-            next_steps.append(
-                "Modelo base 'qwen3:1.7b' encontrado, mas 'opencode.json' seleciona 'ollama/qwen3-1.7b-32k' e a RAM esta abaixo de 8192 MB. "
-                "Perfil experimental 8K esta NAO PRONTO: nao prossiga neste perfil sem perfil separado autorizado ou maquina com >= 8192 MB de RAM."
-            )
-    elif not qwen_in_ollama:
-        if hw_profile.get("safe_for_32k"):
+        elif not qwen_in_ollama:
             next_steps.append(
                 "Passo 1: baixe o modelo base ('ollama pull qwen3:1.7b'). "
                 "Passo 2 (apos codigo de saida 0): crie a variante 32K ('ollama create qwen3-1.7b-32k -f brain/ollama/Modelfile.qwen3-1.7b-32k')."
             )
-        else:
-            next_steps.append(
-                "RAM abaixo de 8192 MB: NAO crie 'qwen3-1.7b-32k' nem prossiga com o opencode.json oficial nesta maquina. "
-                "Use um computador com >= 8192 MB de RAM ou aguarde autorizacao para um perfil 8K separado."
-            )
-    if not oc_healthy:
-        next_steps.append("Inicie o OpenCode server localmente ('opencode serve --hostname 127.0.0.1 --port 4096').")
+        if not oc_healthy:
+            next_steps.append("Inicie o OpenCode server localmente ('opencode serve --hostname 127.0.0.1 --port 4096').")
 
     probe_result: dict[str, Any] = {
         "attempted": False,
@@ -1401,9 +1397,14 @@ def run_brain_diagnostics(
                     next_steps.append("Verifique se o OpenCode server esta em versao compativel com /session e /session/{id}/message.")
                 else:
                     next_steps.append("Confira logs locais do OpenCode server e acessibilidade da porta 11434 (Ollama).")
-    elif oc_healthy and ol_reachable and qwen_in_ollama:
+    elif (
+        hw_profile.get("safe_for_32k")
+        and oc_healthy
+        and ol_reachable
+        and (ol_target_ok or (cfg_model_str == f"ollama/{DEFAULT_FALLBACK_MODEL}".lower() and ol_fallback_ok))
+    ):
         next_steps.append(
-            "Execute o diagnostico com teste de conversa real (--live-chat) para comprovar comunicacao ponta a ponta."
+            "Execute o diagnostico com teste de conversa real (--live-chat) somente apos autorizacao expressa do fundador."
         )
 
     component_readiness = build_component_readiness(

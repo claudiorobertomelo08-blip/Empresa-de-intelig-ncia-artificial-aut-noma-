@@ -858,12 +858,16 @@ class TestRev22PreparationAssistantAndEvidence(unittest.TestCase):
         mid_ram = classify_hardware_profile(4096, 20_000)
         self.assertEqual(mid_ram["profile_id"], "experimental_8k_only")
         self.assertFalse(mid_ram["safe_for_32k"])
-        self.assertTrue(mid_ram["safe_for_8k_experimental"])
+        self.assertFalse(mid_ram["safe_for_8k_experimental"])
+        self.assertFalse(mid_ram["experimental_profile_ready"])
+        self.assertEqual(mid_ram["profile_status"], "NÃO PRONTO")
         self.assertEqual(mid_ram["recommended_model_variant"], "qwen3:1.7b")
 
         high_ram = classify_hardware_profile(16_384, 20_000)
         self.assertEqual(high_ram["profile_id"], "recommended_32k_ready")
         self.assertTrue(high_ram["safe_for_32k"])
+        self.assertFalse(high_ram["safe_for_8k_experimental"])
+        self.assertFalse(high_ram["experimental_profile_ready"])
         self.assertEqual(high_ram["recommended_model_variant"], "qwen3-1.7b-32k")
 
     def test_latency_and_sanitized_h3_evidence_writer(self) -> None:
@@ -1196,6 +1200,51 @@ class TestRev221AssistantFixes(unittest.TestCase):
 
         after_hash = hashlib.sha256(opencode_path.read_bytes()).hexdigest()
         self.assertEqual(before_hash, after_hash)
+
+    def test_rev222_experimental_safety_invariant_boundaries(self) -> None:
+        from brain.opencode_bridge import classify_hardware_profile, run_brain_diagnostics
+        from brain.scripts import prepare_local_brain as assistant
+
+        # Fronteiras abaixo de 8192 MB: experimental 8K NUNCA pode ser marcado seguro ou pronto
+        for ram_mb in (3500, 4096, 8191):
+            profile = classify_hardware_profile(ram_mb, 20_000)
+            self.assertEqual(profile["profile_id"], "experimental_8k_only")
+            self.assertEqual(profile["profile_status"], "NÃO PRONTO")
+            self.assertFalse(profile["safe_for_8k_experimental"])
+            self.assertFalse(profile["experimental_profile_ready"])
+            self.assertFalse(profile["safe_for_32k"])
+            self.assertFalse(profile["official_opencode_model_match"])
+            self.assertFalse(profile["declared_context_proves_ollama_runtime"])
+
+            # Nenhuma etapa de instalacao, criacao de modelo ou execucao recomendada
+            rep = self._make_report(os_name="Windows", ram_mb=ram_mb, ollama_bin=False, opencode_bin=False)
+            steps = assistant._official_remediation_steps(rep, powershell_version="5.1")
+            joined = "\n".join(s["action"] for s in steps).lower()
+            self.assertIn("nao prossiga", joined)
+            for forbidden in ("ollama pull", "ollama create", "ollama serve", "opencode serve", "-livechat", "--live-chat", "baixe o instalador"):
+                self.assertNotIn(forbidden, joined)
+
+            # run_brain_diagnostics tambem nao recomenda iniciar servicos ou --live-chat abaixo de 8192 MB
+            with mock.patch("brain.opencode_bridge._detect_total_ram_mb", return_value=ram_mb):
+                diag = run_brain_diagnostics(
+                    include_live_chat=False,
+                    opencode_client=OpenCodeBrainClient(base_url="http://127.0.0.1:1"),
+                    ollama_client=OllamaClient(base_url="http://127.0.0.1:1"),
+                )
+            diag_steps = "\n".join(diag["next_steps"]).lower()
+            self.assertIn("nao prossiga", diag_steps)
+            for forbidden in ("ollama pull", "ollama create", "ollama serve", "opencode serve", "--live-chat"):
+                self.assertNotIn(forbidden, diag_steps)
+
+        # Fronteira exata 8192 MB: apenas preparacao 32K nao comprovada; experimental 8K continua False
+        at_8192 = classify_hardware_profile(8192, 20_000)
+        self.assertEqual(at_8192["profile_id"], "recommended_32k_ready")
+        self.assertEqual(at_8192["profile_status"], "RECOMENDADO PARA PREPARAÇÃO (NÃO COMPROVADO)")
+        self.assertTrue(at_8192["safe_for_32k"])
+        self.assertFalse(at_8192["safe_for_8k_experimental"])
+        self.assertFalse(at_8192["experimental_profile_ready"])
+        self.assertTrue(at_8192["official_opencode_model_match"])
+        self.assertFalse(at_8192["declared_context_proves_ollama_runtime"])
 
 
 if __name__ == "__main__":
