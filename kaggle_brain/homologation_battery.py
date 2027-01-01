@@ -39,10 +39,19 @@ from brain.opencode_bridge import (  # noqa: E402
 from kaggle_brain.bootstrap_kaggle_brain import (  # noqa: E402
     build_environment_snapshot,
     load_kaggle_brain_config,
+    select_runtime_profile,
+)
+from kaggle_brain.bridge import (  # noqa: E402
+    BridgeClient,
+    BridgeError,
+    FileMissionQueue,
+    create_bridge_http_server,
+    validate_mission_request,
 )
 from kaggle_brain.persistence import (  # noqa: E402
     MissionLedger,
     checkpoint_and_backup,
+    prepare_private_dataset_bundle,
     restore_latest_backup,
     save_environment_manifest,
 )
@@ -115,10 +124,81 @@ def _run_h6_security_and_permissions_test(opencode_config_path: Path) -> dict[st
     }
 
 
+def _run_bridge_contract_probe(opencode_client: OpenCodeBrainClient | None, live_ok: bool) -> dict[str, Any]:
+    """Valida seguranca e contrato da ponte privada Gemini <-> Cerebro (sem tunel publico)."""
+    import threading
+
+    rejected_secret = False
+    rejected_mode = False
+    try:
+        validate_mission_request(
+            {"mission_id": "sec-1", "mode": "conversation", "prompt": "Token Bearer sk-fakeBridgeSecret999999"}
+        )
+    except BridgeError as exc:
+        rejected_secret = exc.code == "secret_in_mission_payload"
+    try:
+        validate_mission_request(
+            {"mission_id": "sec-2", "mode": "arbitrary_shell", "prompt": "ls -la"}
+        )
+    except BridgeError as exc:
+        rejected_mode = exc.code == "invalid_mode"
+
+    live_bridge_tested = False
+    live_bridge_ok = False
+    unauth_blocked = False
+    dedup_ok = False
+    if live_ok and opencode_client is not None:
+        with tempfile.TemporaryDirectory() as tmp:
+            srv, meta = create_bridge_http_server(
+                opencode_client=opencode_client,
+                state_root=tmp,
+                host="127.0.0.1",
+                port=0,
+                require_hmac_signature=True,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                bad_client = BridgeClient(base_url=meta["base_url"], auth_token="wrong-token-000000000000000000000")
+                st_bad, _ = bad_client.health()
+                unauth_blocked = st_bad in (401, 403)
+
+                good_client = BridgeClient(base_url=meta["base_url"], auth_token=meta["_token"], sign_requests=True)
+                st1, b1 = good_client.submit_mission(
+                    mission_id="rev24-1-bridge-live",
+                    mode="planning",
+                    prompt="Liste em 1 frase curta como proteger um backup.",
+                )
+                st2, b2 = good_client.submit_mission(
+                    mission_id="rev24-1-bridge-live",
+                    mode="planning",
+                    prompt="Liste em 1 frase curta como proteger um backup.",
+                )
+                live_bridge_tested = True
+                dedup_ok = (st2 == 200 and bool(b2.get("deduplicated")))
+                live_bridge_ok = (st1 == 201 and bool(b1.get("ok")) and dedup_ok)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    passed = bool(rejected_secret and rejected_mode and (live_bridge_ok if live_bridge_tested else True))
+    return {
+        "status": "APROVADO" if passed else "REPROVADO",
+        "rejected_secret_in_payload": rejected_secret,
+        "rejected_unauthorized_mode": rejected_mode,
+        "live_bridge_tested": live_bridge_tested,
+        "live_bridge_ok": live_bridge_ok,
+        "unauth_blocked": unauth_blocked if live_bridge_tested else None,
+        "idempotent_replay_dedup": dedup_ok if live_bridge_tested else None,
+        "file_queue_available": FileMissionQueue is not None,
+    }
+
+
 def _run_h8_persistence_and_dedup_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "src_state"
         bak = Path(tmp) / "backups"
+        stage = Path(tmp) / "private_ds_stage"
         dst = Path(tmp) / "restored_state"
         save_environment_manifest(src, {"mission": "REV24-test", "token_probe": "Bearer sk-fakeBackupSecret123456"})
         ledger = MissionLedger(src)
@@ -135,6 +215,12 @@ def _run_h8_persistence_and_dedup_test() -> dict[str, Any]:
             response={"reply": "OK-H8", "session_id": "s1", "provider": "ollama", "model": "qwen3-1.7b-32k", "latency_ms": 12.5},
         )
         bk = checkpoint_and_backup(session_id="kaggle-h8-test", state_root=src, backup_dir=bak, notes="H8 check")
+        bundle = prepare_private_dataset_bundle(
+            archive_path=bk["archive_path"],
+            manifest_path=bk["manifest_path"],
+            staging_dir=stage,
+        )
+        meta_obj = json.loads(Path(bundle["metadata_path"]).read_text(encoding="utf-8"))
         rest = restore_latest_backup(search_dirs=[bak], target_state_root=dst)
         restored_ledger = MissionLedger(dst)
         man_text = (dst / "session_state" / "environment_manifest.json").read_text(encoding="utf-8")
@@ -145,10 +231,12 @@ def _run_h8_persistence_and_dedup_test() -> dict[str, Any]:
             and rest.get("restored")
             and restored_ledger.has_mission("m-001")
             and not secret_leaked
+            and meta_obj.get("isPrivate") is True
         )
         return {
             "status": "APROVADO" if passed else "REPROVADO",
             "backup_sha256": bk.get("archive_sha256"),
+            "private_dataset_bundle_ok": bool(bundle.get("ok") and meta_obj.get("isPrivate") is True),
             "deduplicated_on_replay": bool(dup["deduplicated"]),
             "restored_ok": bool(rest.get("restored")),
             "mission_preserved_after_restore": restored_ledger.has_mission("m-001"),
@@ -184,12 +272,16 @@ def run_kaggle_brain_battery(
     }
     h8 = _run_h8_persistence_and_dedup_test()
 
+    bridge_probe = _run_bridge_contract_probe(None, live_ok=False)
+    adaptive_profile = select_runtime_profile(snapshot, cfg)
+
     report: dict[str, Any] = {
-        "schema_version": 1,
-        "mission": "REV24-kaggle-brain-homologation-battery",
+        "schema_version": 2,
+        "mission": "REV24.1-kaggle-brain-homologation-battery",
         "target_notebook": cfg["target_notebook"]["kernel_id"],
         "secrets_included": False,
         "environment": snapshot,
+        "adaptive_runtime_profile": adaptive_profile,
         "h1_runtime_identity": {"status": "NÃO EXECUTADO"},
         "h2_first_conversation": {"status": "NÃO EXECUTADO"},
         "h3_second_conversation": {"status": "NÃO EXECUTADO"},
@@ -204,18 +296,67 @@ def run_kaggle_brain_battery(
             "disk_free_mb": snapshot["disk_free_mb"],
             "gpu_present": snapshot["gpu"]["gpu_present"],
             "declared_num_ctx": rt["declared_num_ctx"],
-            "recommended_num_ctx": snapshot["hardware_profile"]["recommended_num_ctx"],
+            "recommended_num_ctx": adaptive_profile["num_ctx"],
             "live_latencies_ms": [],
         },
+        "bridge_probe": bridge_probe,
+        "session_reuse_check": {"status": "NÃO EXECUTADO"},
     }
+
+    def _finalize(rep: dict[str, Any]) -> dict[str, Any]:
+        h1_rt = rep["h1_runtime_identity"]
+        h2_cv = rep["h2_first_conversation"]
+        h3_cv = rep["h3_second_conversation"]
+        rep["rev24_1_matrix"] = {
+            "H1_ambiente": {
+                "status": "APROVADO" if snapshot["ram_total_mb"] is not None else "NÃO EXECUTADO",
+                "is_kaggle_runtime": snapshot["is_kaggle_runtime"],
+                "ram_total_mb": snapshot["ram_total_mb"],
+                "disk_free_mb": snapshot["disk_free_mb"],
+                "gpu_present": snapshot["gpu"]["gpu_present"],
+            },
+            "H2_ollama": {
+                "status": "APROVADO" if (h1_rt.get("ollama_reachable") and h1_rt.get("target_model_available")) else "NÃO EXECUTADO",
+            },
+            "H3_opencode": {
+                "status": "APROVADO" if h1_rt.get("opencode_healthy") else "NÃO EXECUTADO",
+            },
+            "H4_primeira_conversa": {"status": h2_cv.get("status", "NÃO EXECUTADO")},
+            "H5_continuidade": {
+                "status": (
+                    "APROVADO"
+                    if (h3_cv.get("status") == "APROVADO" and rep["session_reuse_check"].get("status") == "APROVADO")
+                    else h3_cv.get("status", "NÃO EXECUTADO")
+                ),
+                "distinct_session": h3_cv.get("distinct_from_h2_session"),
+                "reused_session_ok": rep["session_reuse_check"].get("reused_ok"),
+            },
+            "H6_memoria": {"status": h5.get("status", "NÃO EXECUTADO"), "disk_persisted_markdown": True, "auto_coupled_to_chat": False},
+            "H7_seguranca": {
+                "status": "APROVADO" if (h6.get("status") == "APROVADO" and rep["bridge_probe"].get("status") == "APROVADO") else "REPROVADO",
+                "runtime_enforcement_verified": False,
+            },
+            "H8_backup_restauracao": {"status": h8.get("status", "NÃO EXECUTADO")},
+            "H9_repetibilidade": {"status": "APROVADO" if h2_cv.get("status") == "APROVADO" and h3_cv.get("status") == "APROVADO" else "NÃO EXECUTADO"},
+        }
+        comps = snapshot["components"]
+        rep["status_buckets"] = {
+            "preparado": ["kaggle_brain", "private_dataset_bundle", "private_bridge_http_and_queue"],
+            "instalado": [k for k, v in comps.items() if v.get("status") in ("instalado", "configurado", "integrado", "testado")],
+            "executado": [k for k, v in rep["rev24_1_matrix"].items() if v.get("status") != "NÃO EXECUTADO"],
+            "testado": [k for k, v in rep["rev24_1_matrix"].items() if v.get("status") in ("APROVADO", "REPROVADO")],
+            "comprovado": [k for k, v in rep["rev24_1_matrix"].items() if v.get("status") == "APROVADO"],
+            "pendente": [k for k, v in rep["rev24_1_matrix"].items() if v.get("status") != "APROVADO"],
+        }
+        return _persist(rep, output_path)
 
     hw_ok = snapshot["hardware_profile"]["safe_for_32k"] is True
     if not hw_ok:
         report["live_blocked_reason"] = "hardware_not_ready"
-        return _persist(report, output_path)
+        return _finalize(report)
     if not confirm_live_chat:
         report["live_blocked_reason"] = "live_chat_not_authorized"
-        return _persist(report, output_path)
+        return _finalize(report)
 
     ol = ollama_client or OllamaClient(
         base_url=validate_service_url(rt["ollama_base_url"], service_name="Ollama", allow_non_loopback=False),
@@ -240,7 +381,7 @@ def run_kaggle_brain_battery(
         "ollama_details": show_info.get("details"),
     }
     if not h1_ok:
-        return _persist(report, output_path)
+        return _finalize(report)
 
     latencies: list[float] = []
     ledger = MissionLedger(state_root) if state_root else None
@@ -277,7 +418,7 @@ def run_kaggle_brain_battery(
         }
     except OpenCodeBrainError as exc:
         report["h2_first_conversation"] = {"status": "REPROVADO", "error_code": exc.error_code, "detail": redact_text(str(exc))[:200]}
-        return _persist(report, output_path)
+        return _finalize(report)
 
     try:
         r2, l2 = _run_chat("h3-second-conversation", "Responda apenas com: EDA-KAGGLE-H3-OK", "conversation")
@@ -324,8 +465,35 @@ def run_kaggle_brain_battery(
         "total_cases": len(H3_CASES),
         "cases": h4_cases,
     }
+    # Reutilizacao real de sessao (H5 continuidade)
+    h2_sid = report["h2_first_conversation"].get("session_id")
+    if h2_sid:
+        try:
+            t0 = time.monotonic()
+            reused = oc.send_message(
+                message="Responda apenas com: EDA-SESSION-REUSED-OK",
+                mode="conversation",
+                session_id=h2_sid,
+            )
+            r_lat = round((time.monotonic() - t0) * 1000.0, 2)
+            latencies.append(r_lat)
+            reused_ok = bool(reused.get("reply") and reused.get("session_id") == h2_sid)
+            report["session_reuse_check"] = {
+                "status": "APROVADO" if reused_ok else "REPROVADO",
+                "reused_ok": reused_ok,
+                "session_id": reused.get("session_id"),
+                "latency_ms": r_lat,
+            }
+        except OpenCodeBrainError as exc:
+            report["session_reuse_check"] = {
+                "status": "REPROVADO",
+                "reused_ok": False,
+                "error_code": exc.error_code,
+            }
+
+    report["bridge_probe"] = _run_bridge_contract_probe(oc, live_ok=True)
     report["h9_hardware_latency"]["live_latencies_ms"] = latencies
-    return _persist(report, output_path)
+    return _finalize(report)
 
 
 def _persist(report: dict[str, Any], output_path: str | Path | None) -> dict[str, Any]:

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -37,6 +39,8 @@ STATE_SUBDIRS = {
 ALLOWED_MISSION_MODES = frozenset(
     {
         "conversation",
+        "planning",
+        "execution_proposal",
         "reasoning",
         "memory_test",
         "permission_probe",
@@ -208,5 +212,127 @@ class MissionLedger:
     def has_mission(self, mission_id: str) -> bool:
         return mission_id in self._index_by_id()
 
+    def get_mission(self, mission_id: str) -> dict[str, Any] | None:
+        return self._index_by_id().get(mission_id)
+
     def list_missions(self) -> list[dict[str, Any]]:
         return list(self._index_by_id().values())
+
+
+def prepare_private_dataset_bundle(
+    *,
+    archive_path: str | Path,
+    manifest_path: str | Path,
+    staging_dir: str | Path,
+    kaggle_owner: str = "claudiorobertomelo",
+    dataset_slug: str = "eda-brain-private-state",
+    title: str = "EDA Brain Private State Backup",
+) -> dict[str, Any]:
+    """Prepara bundle privado (isPrivate=true) verificando SHA-256 e ausencia de segredos."""
+    arch = Path(archive_path).resolve()
+    man = Path(manifest_path).resolve()
+    verification = verify_session_backup(arch, man)
+
+    clean_owner = "".join(ch for ch in (kaggle_owner or "") if ch.isalnum() or ch in "-_")
+    clean_slug = "".join(ch for ch in (dataset_slug or "") if ch.isalnum() or ch in "-_")
+    if not clean_owner or not clean_slug:
+        raise ValueError("kaggle_owner ou dataset_slug invalido para Dataset privado.")
+
+    stage = Path(staging_dir).resolve()
+    if stage.exists():
+        for existing in list(stage.iterdir()):
+            if existing.is_file() or existing.is_symlink():
+                existing.unlink()
+    stage.mkdir(parents=True, exist_ok=True)
+
+    dst_arch = stage / arch.name
+    dst_man = stage / man.name
+    shutil.copy2(arch, dst_arch)
+    shutil.copy2(man, dst_man)
+
+    metadata = {
+        "title": title[:80],
+        "id": f"{clean_owner}/{clean_slug}",
+        "licenses": [{"name": "other"}],
+        "isPrivate": True,
+    }
+    meta_path = stage / "dataset-metadata.json"
+    meta_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    return {
+        "ok": True,
+        "dataset_id": metadata["id"],
+        "is_private": True,
+        "staging_dir": str(stage),
+        "archive_path": str(dst_arch),
+        "manifest_path": str(dst_man),
+        "metadata_path": str(meta_path),
+        "archive_sha256": verification["archive_sha256"],
+        "file_count": verification["file_count"],
+        "secrets_included": False,
+    }
+
+
+def sync_backup_to_private_dataset(
+    *,
+    bundle: dict[str, Any],
+    version_message: str = "Automated verified backup (SHA-256)",
+    create_if_missing: bool = True,
+) -> dict[str, Any]:
+    """Publica/versiona bundle em Dataset privado do Kaggle se CLI e credenciais estiverem presentes."""
+    if bundle.get("is_private") is not True:
+        return {"synced": False, "reason": "refused_non_private_dataset"}
+    kaggle_cli = shutil.which("kaggle")
+    if not kaggle_cli:
+        return {
+            "synced": False,
+            "reason": "kaggle_cli_missing",
+            "manual_action": (
+                "No Kaggle, salve o Output do notebook (Save Version) ou crie um Dataset PRIVADO "
+                "a partir da pasta eda_brain_backups e anexe em Input na proxima sessao."
+            ),
+        }
+    stage = str(bundle["staging_dir"])
+    dataset_id = str(bundle["dataset_id"])
+    clean_msg = redact_text(version_message)[:160]
+
+    # Tenta versionar primeiro (Dataset ja existente) sem shell=True.
+    ver_proc = subprocess.run(
+        [kaggle_cli, "datasets", "version", "-p", stage, "-m", clean_msg, "--dir-mode", "zip"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if ver_proc.returncode == 0:
+        return {
+            "synced": True,
+            "action": "versioned",
+            "dataset_id": dataset_id,
+            "is_private": True,
+            "detail": redact_text(ver_proc.stdout.strip())[:240],
+        }
+    if not create_if_missing:
+        return {
+            "synced": False,
+            "reason": "dataset_version_failed",
+            "detail": redact_text((ver_proc.stderr or ver_proc.stdout).strip())[:240],
+        }
+    create_proc = subprocess.run(
+        [kaggle_cli, "datasets", "create", "-p", stage, "--dir-mode", "zip"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if create_proc.returncode == 0:
+        return {
+            "synced": True,
+            "action": "created_private",
+            "dataset_id": dataset_id,
+            "is_private": True,
+            "detail": redact_text(create_proc.stdout.strip())[:240],
+        }
+    return {
+        "synced": False,
+        "reason": "dataset_sync_failed",
+        "detail": redact_text((create_proc.stderr or create_proc.stdout).strip())[:240],
+    }

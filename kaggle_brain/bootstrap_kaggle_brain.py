@@ -47,23 +47,141 @@ def load_kaggle_brain_config(path: str | Path | None = None) -> dict[str, Any]:
 
 
 def detect_gpu_info() -> dict[str, Any]:
-    """Detecta GPU NVIDIA sem falhar se ausente (CPU-only)."""
+    """Detecta GPU NVIDIA e VRAM total sem falhar se ausente (CPU-only)."""
     smi = shutil.which("nvidia-smi")
     if not smi:
-        return {"gpu_present": False, "devices": [], "detail": "nvidia-smi ausente (CPU-only)."}
+        return {"gpu_present": False, "devices": [], "total_vram_mb": 0, "detail": "nvidia-smi ausente (CPU-only)."}
     try:
         proc = subprocess.run(
-            [smi, "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader"],
+            [smi, "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
             timeout=5,
         )
         if proc.returncode != 0:
-            return {"gpu_present": False, "devices": [], "detail": redact_text(proc.stderr.strip())[:200]}
-        devices = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-        return {"gpu_present": bool(devices), "devices": devices, "detail": f"{len(devices)} GPU(s) detectada(s)."}
+            return {"gpu_present": False, "devices": [], "total_vram_mb": 0, "detail": redact_text(proc.stderr.strip())[:200]}
+        devices: list[str] = []
+        total_vram_mb = 0
+        for line in proc.stdout.splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            devices.append(clean)
+            parts = [p.strip() for p in clean.split(",")]
+            if len(parts) >= 2:
+                try:
+                    total_vram_mb += int(float(parts[1]))
+                except ValueError:
+                    pass
+        return {
+            "gpu_present": bool(devices),
+            "devices": devices,
+            "total_vram_mb": total_vram_mb,
+            "detail": f"{len(devices)} GPU(s) detectada(s), VRAM total={total_vram_mb} MB.",
+        }
     except (OSError, subprocess.SubprocessError) as exc:
-        return {"gpu_present": False, "devices": [], "detail": redact_text(str(exc))[:200]}
+        return {"gpu_present": False, "devices": [], "total_vram_mb": 0, "detail": redact_text(str(exc))[:200]}
+
+
+def _ensure_extra_bin_paths() -> None:
+    """Inclui diretorios comuns de instalacao de opencode/ollama no PATH da sessao."""
+    current = os.environ.get("PATH", "")
+    parts = [p for p in current.split(os.pathsep) if p]
+    for extra in (
+        str(Path.home() / ".opencode" / "bin"),
+        str(Path.home() / ".local" / "bin"),
+        "/usr/local/bin",
+    ):
+        if Path(extra).is_dir() and extra not in parts:
+            parts.insert(0, extra)
+    os.environ["PATH"] = os.pathsep.join(parts)
+
+
+def select_runtime_profile(snapshot: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Escolhe perfil real seguro (32K ou fallback 8K) conforme RAM e VRAM medidas."""
+    cfg = config or load_kaggle_brain_config()
+    rt = cfg["runtime"]
+    ram_mb = snapshot.get("ram_total_mb")
+    gpu_info = snapshot.get("gpu") if isinstance(snapshot.get("gpu"), dict) else {}
+    vram_mb = int(gpu_info.get("total_vram_mb") or 0)
+    safe_32k = snapshot.get("hardware_profile", {}).get("safe_for_32k") is True
+    target_model = str(rt["target_model"])
+    base_model = str(rt["base_model"])
+
+    if not safe_32k:
+        return {
+            "profile_name": "blocked_low_hardware",
+            "model_name": target_model,
+            "num_ctx": int(rt["fallback_num_ctx"]),
+            "kv_cache_type": str(rt.get("kv_cache_type") or "q8_0"),
+            "fallback_model_allowed": False,
+            "reason": f"RAM ({ram_mb} MB) abaixo do gate de seguranca (8192 MB).",
+        }
+    if vram_mb >= 12_000 or (isinstance(ram_mb, int) and ram_mb >= int(rt.get("optimal_ram_mb_for_32k", 16384))):
+        return {
+            "profile_name": "kaggle_32k_primary",
+            "model_name": target_model,
+            "num_ctx": int(rt["declared_num_ctx"]),
+            "kv_cache_type": str(rt.get("kv_cache_type") or "q8_0"),
+            "fallback_model_name": base_model,
+            "fallback_num_ctx": int(rt["fallback_num_ctx"]),
+            "fallback_model_allowed": True,
+            "reason": f"Hardware comporta tentativa 32K (RAM={ram_mb} MB, GPU VRAM={vram_mb} MB) com KV cache q8_0.",
+        }
+    return {
+        "profile_name": "kaggle_8k_safe_fallback",
+        "model_name": base_model,
+        "num_ctx": int(rt["fallback_num_ctx"]),
+        "kv_cache_type": str(rt.get("kv_cache_type") or "q8_0"),
+        "fallback_model_name": base_model,
+        "fallback_num_ctx": int(rt["fallback_num_ctx"]),
+        "fallback_model_allowed": True,
+        "reason": f"RAM intermediaria ({ram_mb} MB, GPU VRAM={vram_mb} MB): prioriza contexto seguro 8K para estabilidade.",
+    }
+
+
+def write_effective_runtime_configs(
+    *,
+    state_root: str | Path,
+    model_name: str,
+    num_ctx: int,
+    config: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Gera config efetiva isolada em state_root sem alterar opencode.json nem Modelfile oficial."""
+    cfg = config or load_kaggle_brain_config()
+    base_oc_path = _REPO_ROOT / cfg["paths"]["opencode_config_path"]
+    oc_data = json.loads(base_oc_path.read_text(encoding="utf-8"))
+    oc_data["model"] = f"ollama/{model_name}"
+
+    out_dir = Path(state_root).resolve() / "runtime_configs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    eff_oc = out_dir / "opencode.kaggle.effective.json"
+    eff_oc.write_text(json.dumps(oc_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    eff_modelfile = out_dir / f"Modelfile.{model_name.replace(':', '-')}"
+    if model_name == cfg["runtime"]["target_model"] and int(num_ctx) == int(cfg["runtime"]["declared_num_ctx"]):
+        src_mf = _REPO_ROOT / cfg["paths"]["modelfile_path"]
+        eff_modelfile.write_text(src_mf.read_text(encoding="utf-8"), encoding="utf-8")
+    else:
+        eff_modelfile.write_text(
+            f"FROM {cfg['runtime']['base_model']}\n"
+            f"PARAMETER num_ctx {int(num_ctx)}\n",
+            encoding="utf-8",
+        )
+    return {
+        "opencode_config_path": str(eff_oc),
+        "modelfile_path": str(eff_modelfile),
+    }
+
+
+def _read_log_tail(log_path: Path, *, max_chars: int = 600) -> str:
+    if not log_path.is_file():
+        return ""
+    try:
+        raw = log_path.read_text(encoding="utf-8", errors="replace")
+        return redact_text(raw[-max_chars:].strip())
+    except OSError:
+        return ""
 
 
 def _binary_version(binary: str, args: tuple[str, ...] = ("--version",)) -> dict[str, Any]:
@@ -254,22 +372,33 @@ def install_and_prepare_runtime(
         return {"ok": False, "reason": "internet_flag_not_confirmed", "snapshot": snapshot}
 
     actions: list[str] = []
+    _ensure_extra_bin_paths()
     if not shutil.which("ollama"):
         _run_cmd(["bash", "-c", "curl -fsSL https://ollama.com/install.sh | sh"])
+        _ensure_extra_bin_paths()
         actions.append("installed_ollama")
     else:
         actions.append("skipped_ollama_already_installed")
 
     if not shutil.which("opencode"):
         _run_cmd(["bash", "-c", "curl -fsSL https://opencode.ai/v2/install | bash"])
-        oc_bin_dir = str(Path.home() / ".opencode" / "bin")
-        if oc_bin_dir not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = f"{oc_bin_dir}:{os.environ.get('PATH', '')}"
+        _ensure_extra_bin_paths()
         actions.append("installed_opencode")
     else:
         actions.append("skipped_opencode_already_installed")
 
-    return {"ok": True, "actions": actions, "base_model": rt["base_model"], "target_model": rt["target_model"]}
+    ol_ver = _binary_version("ollama")
+    oc_ver = _binary_version("opencode")
+    verified_ok = bool(ol_ver["installed"] and oc_ver["installed"])
+    return {
+        "ok": verified_ok,
+        "reason": None if verified_ok else "post_install_binary_missing",
+        "actions": actions,
+        "ollama": ol_ver,
+        "opencode": oc_ver,
+        "base_model": rt["base_model"],
+        "target_model": rt["target_model"],
+    }
 
 
 def start_loopback_services(
@@ -277,65 +406,138 @@ def start_loopback_services(
     config: dict[str, Any] | None = None,
     ensure_models: bool = True,
     opencode_password: str | None = None,
+    state_root: str | Path | None = None,
+    model_override: str | None = None,
+    num_ctx_override: int | None = None,
 ) -> dict[str, Any]:
-    """Inicia Ollama e OpenCode em loopback 127.0.0.1 apenas, sem gravar senha em disco."""
+    """Inicia Ollama e OpenCode em loopback 127.0.0.1 com logs sanitizados e senha em memoria."""
     cfg = config or load_kaggle_brain_config()
     rt = cfg["runtime"]
     ol_url = validate_service_url(rt["ollama_base_url"], service_name="Ollama", allow_non_loopback=False)
     oc_url = validate_service_url(rt["opencode_server_url"], service_name="OpenCode", allow_non_loopback=False)
 
+    _ensure_extra_bin_paths()
     if not shutil.which("ollama") or not shutil.which("opencode"):
         return {"ok": False, "reason": "binaries_missing"}
 
+    active_model = str(model_override or rt["target_model"])
+    active_ctx = int(num_ctx_override or rt["declared_num_ctx"])
     env = dict(os.environ)
     env["OLLAMA_HOST"] = "127.0.0.1:11434"
     env["OLLAMA_KV_CACHE_TYPE"] = str(rt.get("kv_cache_type") or "q8_0")
-    env["OPENCODE_CONFIG"] = str((_REPO_ROOT / cfg["paths"]["opencode_config_path"]).resolve())
+
+    log_dir: Path | None = None
+    eff_oc_cfg = str((_REPO_ROOT / cfg["paths"]["opencode_config_path"]).resolve())
+    eff_modelfile = str((_REPO_ROOT / cfg["paths"]["modelfile_path"]).resolve())
+    if state_root is not None:
+        st_path = Path(state_root).resolve()
+        log_dir = st_path / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        generated = write_effective_runtime_configs(
+            state_root=st_path,
+            model_name=active_model,
+            num_ctx=active_ctx,
+            config=cfg,
+        )
+        eff_oc_cfg = generated["opencode_config_path"]
+        eff_modelfile = generated["modelfile_path"]
+    env["OPENCODE_CONFIG"] = eff_oc_cfg
 
     pw = (opencode_password or env.get("OPENCODE_SERVER_PASSWORD") or secrets.token_urlsafe(24)).strip()
     env["OPENCODE_SERVER_PASSWORD"] = pw
     os.environ["OPENCODE_SERVER_PASSWORD"] = pw
 
     procs: dict[str, int] = {}
+    ol_log = (log_dir / "ollama.log") if log_dir else None
+    oc_log = (log_dir / "opencode.log") if log_dir else None
+
     if not _wait_http_ok(f"{ol_url}/api/tags", timeout_seconds=2):
-        ol_proc = subprocess.Popen(
-            ["ollama", "serve"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        procs["ollama_pid"] = ol_proc.pid
-        if not _wait_http_ok(f"{ol_url}/api/tags", timeout_seconds=45):
-            return {"ok": False, "reason": "ollama_failed_to_start", "procs": procs}
+        ol_fh = ol_log.open("a", encoding="utf-8") if ol_log else subprocess.DEVNULL
+        try:
+            ol_proc = subprocess.Popen(
+                ["ollama", "serve"],
+                env=env,
+                stdout=ol_fh,
+                stderr=ol_fh,
+                start_new_session=True,
+            )
+            procs["ollama_pid"] = ol_proc.pid
+        finally:
+            if ol_log and hasattr(ol_fh, "close"):
+                ol_fh.close()
+        if not _wait_http_ok(f"{ol_url}/api/tags", timeout_seconds=60):
+            return {
+                "ok": False,
+                "reason": "ollama_failed_to_start",
+                "procs": procs,
+                "log_tail": _read_log_tail(ol_log) if ol_log else "",
+            }
 
     if ensure_models:
-        ol_client = OllamaClient(base_url=ol_url, target_model=rt["target_model"])
+        ol_client = OllamaClient(base_url=ol_url, target_model=active_model)
         avail = ol_client.check_availability()
         if not avail.get("fallback_model_available") and not avail.get("model_available"):
             _run_cmd(["ollama", "pull", rt["base_model"]], env=env)
-        if not avail.get("model_available"):
-            modelfile = str((_REPO_ROOT / cfg["paths"]["modelfile_path"]).resolve())
-            _run_cmd(["ollama", "create", rt["target_model"], "-f", modelfile], env=env)
+        if active_model != rt["base_model"] and not avail.get("model_available"):
+            _run_cmd(["ollama", "create", active_model, "-f", eff_modelfile], env=env)
 
     import base64
 
     auth_header = "Basic " + base64.b64encode(f"opencode:{pw}".encode("utf-8")).decode("ascii")
     if not _wait_http_ok(f"{oc_url}/global/health", timeout_seconds=2, auth_header=auth_header):
-        oc_proc = subprocess.Popen(
-            ["opencode", "serve", "--hostname", "127.0.0.1", "--port", "4096"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        oc_fh = oc_log.open("a", encoding="utf-8") if oc_log else subprocess.DEVNULL
+        try:
+            oc_proc = subprocess.Popen(
+                ["opencode", "serve", "--hostname", "127.0.0.1", "--port", "4096"],
+                env=env,
+                stdout=oc_fh,
+                stderr=oc_fh,
+                start_new_session=True,
+            )
+            procs["opencode_pid"] = oc_proc.pid
+        finally:
+            if oc_log and hasattr(oc_fh, "close"):
+                oc_fh.close()
+        if not _wait_http_ok(f"{oc_url}/global/health", timeout_seconds=60, auth_header=auth_header):
+            return {
+                "ok": False,
+                "reason": "opencode_failed_to_start",
+                "procs": procs,
+                "log_tail": _read_log_tail(oc_log) if oc_log else "",
+            }
+
+    if state_root is not None:
+        meta_file = Path(state_root).resolve() / "session_state" / "services.json"
+        meta_file.parent.mkdir(parents=True, exist_ok=True)
+        meta_file.write_text(
+            json.dumps(
+                {
+                    "ollama_url": ol_url,
+                    "opencode_url": oc_url,
+                    "active_model": active_model,
+                    "active_num_ctx": active_ctx,
+                    "kv_cache_type": env["OLLAMA_KV_CACHE_TYPE"],
+                    "opencode_config_path": eff_oc_cfg,
+                    "procs": procs,
+                    "password_stored_on_disk": False,
+                    "updated_at_unix": round(time.time(), 3),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
         )
-        procs["opencode_pid"] = oc_proc.pid
-        if not _wait_http_ok(f"{oc_url}/global/health", timeout_seconds=45, auth_header=auth_header):
-            return {"ok": False, "reason": "opencode_failed_to_start", "procs": procs}
 
     return {
         "ok": True,
         "ollama_url": ol_url,
         "opencode_url": oc_url,
+        "active_model": active_model,
+        "active_num_ctx": active_ctx,
+        "opencode_config_path": eff_oc_cfg,
         "auth_configured": True,
+        "password_stored_on_disk": False,
         "procs": procs,
     }
 

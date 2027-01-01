@@ -276,7 +276,16 @@ class TestKaggleBrainRev24(unittest.TestCase):
                 self.assertTrue(rep["h3_second_conversation"]["distinct_from_h2_session"])
                 self.assertEqual(rep["h4_reasoning_rubric"]["status"], "APROVADO")
                 self.assertEqual(rep["h4_reasoning_rubric"]["passed_count"], 4)
-                self.assertEqual(len(rep["h9_hardware_latency"]["live_latencies_ms"]), 6)
+                self.assertEqual(rep["session_reuse_check"]["status"], "APROVADO")
+                self.assertTrue(rep["session_reuse_check"]["reused_ok"])
+                self.assertEqual(rep["bridge_probe"]["status"], "APROVADO")
+                self.assertTrue(rep["bridge_probe"]["live_bridge_ok"])
+                self.assertTrue(rep["bridge_probe"]["unauth_blocked"])
+                self.assertTrue(rep["bridge_probe"]["idempotent_replay_dedup"])
+                self.assertEqual(rep["rev24_1_matrix"]["H5_continuidade"]["status"], "APROVADO")
+                self.assertEqual(rep["rev24_1_matrix"]["H7_seguranca"]["status"], "APROVADO")
+                self.assertEqual(rep["rev24_1_matrix"]["H8_backup_restauracao"]["status"], "APROVADO")
+                self.assertEqual(len(rep["h9_hardware_latency"]["live_latencies_ms"]), 7)
                 ledger = MissionLedger(tmp)
                 self.assertEqual(len(ledger.list_missions()), 6)
         finally:
@@ -284,6 +293,190 @@ class TestKaggleBrainRev24(unittest.TestCase):
             oc_srv.server_close()
             ol_srv.shutdown()
             ol_srv.server_close()
+
+    def test_kaggle_access_pins_existing_notebook_and_never_leaks_creds(self) -> None:
+        from kaggle_brain.kaggle_access import (
+            TARGET_KERNEL_ID,
+            KaggleAccessError,
+            get_existing_kernel_status,
+            inspect_kaggle_credentials,
+        )
+
+        self.assertEqual(TARGET_KERNEL_ID, "claudiorobertomelo/notebook47bff6217d")
+        info = inspect_kaggle_credentials()
+        self.assertFalse(info["configured"])
+        self.assertEqual(info["target_kernel_id"], TARGET_KERNEL_ID)
+        with self.assertRaises(KaggleAccessError) as ctx_kernel:
+            get_existing_kernel_status("someone-else/new-notebook")
+        self.assertEqual(ctx_kernel.exception.code, "unauthorized_kernel")
+        with self.assertRaises(KaggleAccessError) as ctx_creds:
+            get_existing_kernel_status(TARGET_KERNEL_ID)
+        self.assertEqual(ctx_creds.exception.code, "credentials_missing")
+
+    def test_adaptive_profile_and_isolated_effective_configs(self) -> None:
+        from kaggle_brain.bootstrap_kaggle_brain import (
+            select_runtime_profile,
+            write_effective_runtime_configs,
+        )
+
+        p_low = select_runtime_profile({"ram_total_mb": 4096, "gpu": {"total_vram_mb": 0}, "hardware_profile": {"safe_for_32k": False}})
+        self.assertEqual(p_low["profile_name"], "blocked_low_hardware")
+        self.assertFalse(p_low["fallback_model_allowed"])
+
+        p_mid = select_runtime_profile({"ram_total_mb": 12000, "gpu": {"total_vram_mb": 0}, "hardware_profile": {"safe_for_32k": True}})
+        self.assertEqual(p_mid["profile_name"], "kaggle_8k_safe_fallback")
+        self.assertEqual(p_mid["num_ctx"], 8192)
+        self.assertEqual(p_mid["model_name"], "qwen3:1.7b")
+
+        p_gpu = select_runtime_profile({"ram_total_mb": 13000, "gpu": {"total_vram_mb": 15000}, "hardware_profile": {"safe_for_32k": True}})
+        self.assertEqual(p_gpu["profile_name"], "kaggle_32k_primary")
+        self.assertEqual(p_gpu["num_ctx"], 32768)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_effective_runtime_configs(state_root=tmp, model_name="qwen3:1.7b", num_ctx=8192)
+            oc_eff = json.loads(Path(paths["opencode_config_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(oc_eff["model"], "ollama/qwen3:1.7b")
+            self.assertEqual(oc_eff["permission"]["bash"], "deny")
+            mf_eff = Path(paths["modelfile_path"]).read_text(encoding="utf-8")
+            self.assertIn("PARAMETER num_ctx 8192", mf_eff)
+
+    def test_private_dataset_bundle_forces_private_and_refuses_non_private(self) -> None:
+        from kaggle_brain.persistence import (
+            prepare_private_dataset_bundle,
+            sync_backup_to_private_dataset,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            bak = Path(tmp) / "bak"
+            stage = Path(tmp) / "stage"
+            save_environment_manifest(src, {"mission": "REV24.1"})
+            bk = checkpoint_and_backup(session_id="rev24-1-ds", state_root=src, backup_dir=bak)
+            bundle = prepare_private_dataset_bundle(
+                archive_path=bk["archive_path"],
+                manifest_path=bk["manifest_path"],
+                staging_dir=stage,
+            )
+            self.assertTrue(bundle["is_private"])
+            self.assertFalse(bundle["secrets_included"])
+            meta = json.loads(Path(bundle["metadata_path"]).read_text(encoding="utf-8"))
+            self.assertTrue(meta["isPrivate"])
+            self.assertEqual(meta["id"], "claudiorobertomelo/eda-brain-private-state")
+
+            refused = sync_backup_to_private_dataset(bundle={**bundle, "is_private": False})
+            self.assertFalse(refused["synced"])
+            self.assertEqual(refused["reason"], "refused_non_private_dataset")
+
+            missing_cli = sync_backup_to_private_dataset(bundle=bundle)
+            self.assertFalse(missing_cli["synced"])
+            self.assertEqual(missing_cli["reason"], "kaggle_cli_missing")
+
+    def test_private_bridge_http_hmac_secret_blocking_and_file_queue(self) -> None:
+        from kaggle_brain.bridge import (
+            BridgeClient,
+            BridgeError,
+            FileMissionQueue,
+            create_bridge_http_server,
+        )
+
+        calls = {"n": 0}
+
+        class StubOC(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/session":
+                    calls["n"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"id": f"b-sess-{calls['n']}"}).encode("utf-8"))
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "info": {"providerID": "ollama", "modelID": "qwen3-1.7b-32k"},
+                            "parts": [{"type": "text", "text": "BRIDGE-OK"}],
+                        }
+                    ).encode("utf-8")
+                )
+
+        oc_srv, oc_url = _start_stub(StubOC)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                # Bloqueio de bind publico e HTTP remoto
+                with self.assertRaises(BridgeError):
+                    create_bridge_http_server(
+                        opencode_client=OpenCodeBrainClient(base_url=oc_url),
+                        state_root=tmp,
+                        host="0.0.0.0",
+                        port=0,
+                    )
+                with self.assertRaises(Exception):
+                    BridgeClient(
+                        base_url="http://remote.example.com:4097",
+                        auth_token="a" * 32,
+                        allow_non_loopback_https=True,
+                    )
+
+                srv, meta = create_bridge_http_server(
+                    opencode_client=OpenCodeBrainClient(base_url=oc_url),
+                    state_root=tmp,
+                    host="127.0.0.1",
+                    port=0,
+                    require_hmac_signature=True,
+                )
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    # Sem assinatura HMAC deve ser recusado
+                    unsigned_client = BridgeClient(base_url=meta["base_url"], auth_token=meta["_token"], sign_requests=False)
+                    st_unsig, _ = unsigned_client.submit_mission(mission_id="m-unsig", mode="conversation", prompt="Ola")
+                    self.assertEqual(st_unsig, 403)
+
+                    signed = BridgeClient(base_url=meta["base_url"], auth_token=meta["_token"], sign_requests=True)
+                    with self.assertRaises(BridgeError):
+                        signed.submit_mission(mission_id="m-sec", mode="conversation", prompt="Use Bearer sk-leakSecret999999")
+                    with self.assertRaises(BridgeError):
+                        signed.submit_mission(mission_id="m-badmode", mode="shell", prompt="whoami")
+
+                    st1, b1 = signed.submit_mission(mission_id="m-plan-1", mode="planning", prompt="Plano seguro")
+                    self.assertEqual(st1, 201)
+                    self.assertFalse(b1["deduplicated"])
+                    self.assertEqual(b1["mission"]["provider_reported"], "ollama")
+                    st2, b2 = signed.submit_mission(mission_id="m-plan-1", mode="planning", prompt="Plano seguro")
+                    self.assertEqual(st2, 200)
+                    self.assertTrue(b2["deduplicated"])
+                    st_conflict, _ = signed.submit_mission(mission_id="m-plan-1", mode="planning", prompt="Outro texto")
+                    self.assertEqual(st_conflict, 409)
+                    st_get, b_get = signed.get_mission("m-plan-1")
+                    self.assertEqual(st_get, 200)
+                    self.assertEqual(b_get["mission"]["reply_excerpt"], "BRIDGE-OK")
+                    self.assertEqual(calls["n"], 1)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+                # Fila privada JSONL (inbox/outbox) com idempotencia
+                q = FileMissionQueue(tmp)
+                q.enqueue(mission_id="q-exec-prop-1", mode="execution_proposal", prompt="Propor checkpoint")
+                res1 = q.process_inbox(OpenCodeBrainClient(base_url=oc_url))
+                res2 = q.process_inbox(OpenCodeBrainClient(base_url=oc_url))
+                self.assertEqual(res1["processed"], 1)
+                self.assertEqual(res1["deduplicated"], 0)
+                self.assertEqual(res2["processed"], 0)
+                self.assertEqual(res2["deduplicated"], 1)
+                outbox_lines = [l for l in q.outbox_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+                self.assertEqual(len(outbox_lines), 1)
+        finally:
+            oc_srv.shutdown()
+            oc_srv.server_close()
 
 
 if __name__ == "__main__":

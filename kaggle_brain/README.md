@@ -1,38 +1,48 @@
-# Kaggle Brain — Runtime Real da Empresa Digital Autônoma (REV24)
+# Kaggle Brain — Runtime Real da Empresa Digital Autônoma (REV24 / REV24.1)
 
 Pacote executável que transforma o notebook Kaggle existente **`claudiorobertomelo/notebook47bff6217d`** (sem criar outro notebook!) no ambiente real do cérebro **OpenCode + Ollama + Qwen3-1.7B**, reaproveitando os módulos oficiais `brain/`, `gateway_bridge/` e `kaggle_worker/src/kaggle_worker/session_backup.py`.
 
+## Módulos principais
+
+- `kaggle_access.py`: verificação segura de credenciais (apenas booleanos) e cliente de leitura da API oficial Kaggle v1 fixado em `claudiorobertomelo/notebook47bff6217d`.
+- `bootstrap_kaggle_brain.py`: detecção de hardware/GPU VRAM, seleção adaptativa (`32K` ou fallback seguro `8K` sem tocar nos arquivos protegidos), logs sanitizados, processos destacados e instalação idempotente.
+- `persistence.py`: backup `.tar.gz` + manifesto SHA-256, `MissionLedger` idempotente, preparação de bundle para **Dataset privado** (`isPrivate: true`) e sincronização opcional via CLI oficial `kaggle`.
+- `bridge.py`: ponte privada e autenticada Gemini ↔ Cérebro (Bearer em tempo constante, HMAC-SHA256 anti-replay opcional, separação `conversation`/`planning`/`execution_proposal`, bloqueio de segredos no payload) e fila assíncrona privada `inbox/outbox` JSONL.
+- `homologation_battery.py` e `run_kaggle_brain_cell.py`: bateria H1–H9 com `rev24_1_matrix`, reutilização de sessão, probe da ponte e célula única de execução.
+
 ## Preservação do projeto oficial
 
-- `kaggle_worker/notebooks/kaggle_worker_live_demo.ipynb`, `kaggle_worker/config/kaggle_sync_manifest.json` e `opencode.json` **não foram alterados**.
+- `kaggle_worker/notebooks/kaggle_worker_live_demo.ipynb`, `kaggle_worker/config/kaggle_sync_manifest.json`, `opencode.json`, `brain/ollama/Modelfile.qwen3-1.7b-32k` e `brain/opencode_bridge.py` **não foram alterados**.
 - A política dedicada do cérebro no Kaggle fica isolada em `kaggle_brain/opencode.kaggle.json` (15 chaves reais, zero `"ask"`, segredos negados por último — *last-match-wins*).
 
-## Como iniciar o cérebro em uma nova sessão do Kaggle (sem reconstrução manual)
+## Como iniciar o cérebro em uma nova sessão do Kaggle (inclusive pelo celular)
 
 1. Abra o notebook existente **`claudiorobertomelo/notebook47bff6217d`** no Kaggle.
-2. Em **Settings**, ligue **Internet: ON** (para baixar Ollama, OpenCode e `qwen3:1.7b`). Se quiser testar aceleração, avalie **GPU T4 x2** (respeitando a cota gratuita semanal de ~30 h).
-3. Clone ou atualize o repositório oficial em `/kaggle/working/eda_repo`.
-4. Execute **uma única célula**:
+2. Em **Settings**, ligue **Internet: ON** *(avalie GPU T4 x2 apenas se desejar aceleração dentro da cota gratuita)*.
+3. *(Opcional)* Para sincronizar backups automaticamente em Dataset privado, configure `KAGGLE_USERNAME`/`KAGGLE_KEY` ou `KAGGLE_API_TOKEN` em **Add-ons → Secrets** (nunca no chat ou no GitHub).
+4. Clone ou atualize o repositório oficial em `/kaggle/working/eda_repo`.
+5. Execute **uma única célula**:
    ```python
    ENABLE_INTERNET_INSTALL = True
    ENABLE_START_SERVICES = True
    ENABLE_LIVE_CHAT = True
-   SESSION_ID = "kaggle-brain-h1-h9-001"
+   ENABLE_PRIVATE_DATASET_SYNC = False  # True se Kaggle Secrets estiver configurado
+   SESSION_ID = "kaggle-brain-rev24-1-001"
    exec(open("/kaggle/working/eda_repo/kaggle_brain/run_kaggle_brain_cell.py").read())
    ```
 
-## Persistência e recuperação entre sessões
+## Persistência privada e recuperação entre sessões
 
-- Tudo que precisa sobreviver ao fim da sessão fica em `/kaggle/working/eda_brain_state/` (`checkpoints/`, `artifacts/`, `memory/`, `logs/`, `session_state/environment_manifest.json`, `session_state/missions/mission_ledger.jsonl`).
-- Ao final da célula, um arquivo **`.tar.gz` + manifesto SHA-256** é salvo em `/kaggle/working/eda_brain_backups/`.
-- Salve a versão do Output do Kaggle (ou anexe como **Dataset privado** em `/kaggle/input`). Na sessão seguinte, `restore_latest_backup()` valida o SHA-256 e restaura tudo com **merge monotônico** e **ledger anti-duplicação** antes de iniciar os serviços.
+- Tudo que precisa sobreviver ao fim da sessão fica em `/kaggle/working/eda_brain_state/`.
+- Ao final da célula, um arquivo **`.tar.gz` + manifesto SHA-256** é salvo em `/kaggle/working/eda_brain_backups/` **e** preparado em `private_dataset_bundle/` com `dataset-metadata.json` (`"isPrivate": true`, zero segredos).
+- Salve o Output (**Save Version**) ou versione o Dataset privado `claudiorobertomelo/eda-brain-private-state`. Na sessão seguinte, anexe-o em **Input** para restauração automática com **merge monotônico** e **anti-duplicação**.
 
-## Como a Gemini trabalha com o cérebro (segurança)
+## Comunicação Gemini ↔ Cérebro (segurança)
 
-- Nenhuma porta pública ou túnel inseguro é aberto: Ollama (`11434`) e OpenCode (`4096`) escutam apenas em `127.0.0.1` com senha efêmera em memória.
-- Missões são registradas pelo `MissionLedger` (apenas modos permitidos: `conversation`, `reasoning`, `memory_test`, `permission_probe`, `healthcheck`, com SHA-256 do payload e redação de segredos).
-- Enquanto não houver uma ponte HTTPS privada/autenticada entre AI Studio e a sessão ativa do Kaggle, o canal seguro é compartilhar o JSON sanitizado `artifacts/<SESSION_ID>_h1_h9_evidence.json` para auditoria.
+- Nenhuma porta pública ou túnel inseguro é aberto: Ollama (`11434`), OpenCode (`4096`) e a ponte HTTP (`4097`) escutam apenas em `127.0.0.1` com credenciais em memória.
+- Para comunicação remota sem exposição pública, utilize HTTPS privado com Bearer + HMAC ou a fila assíncrona privada `inbox/outbox` JSONL dentro do estado/Dataset privado.
+- Para auditoria desta rodada, compartilhe apenas o JSON sanitizado `artifacts/<SESSION_ID>_h1_h9_evidence.json`.
 
 ## Reversão
 
-Basta remover a pasta `kaggle_brain/`. Nenhum arquivo oficial anterior foi modificado.
+Basta remover a pasta `kaggle_brain/`. Nenhum arquivo oficial protegido foi modificado.
