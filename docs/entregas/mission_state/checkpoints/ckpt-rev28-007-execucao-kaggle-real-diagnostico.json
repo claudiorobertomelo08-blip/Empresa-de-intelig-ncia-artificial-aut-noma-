@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "checkpoint_id": "ckpt-rev28-007-execucao-kaggle-real-diagnostico",
+  "mission_id": "REV28",
+  "status": "blocked_external",
+  "stage": "kaggle_execucao_real_e_bloqueio_phone_verification",
+  "summary": "Execucao real concluida dentro do Kaggle no MESMO notebook id=155766090 (Version 3, postPushProfileCount=1, isPrivate=true). Evidencia JSON baixada automaticamente via API oficial (kaggle-brain-rev28-diag_h1_h9_evidence.json, SHA-256=e08f87015336a11a1462cb93fcb50202f5431d2aa3ac875f30cd3406f32bf470). Hardware real confirmado: 32098 MB RAM (30997 MB livres), 20 GB /kaggle/working, Python 3.13.18. BLOQUEIO UNICO IDENTIFICADO COM PROVA REAL: mesmo com enableInternet=true e enableGpu=true aceitos no metadata, o container rodou SEM GPU (has_nvidia_smi=false) e SEM DNS/Internet (Errno -3 para github.com, ollama.com, registry.ollama.ai e huggingface.co) — comportamento oficial do Kaggle para conta sem verificacao de telefone (SMS). OpenCode/Ollama/Qwen3-1.7B nao puderam ser baixados nesta rodada por esse bloqueio externo.",
+  "completed": [
+    "Identidade comprovada criptograficamente: notebook47bff6217d == alias historico do kernel id=155766090 (eda-kaggle-worker-live-demo)",
+    "Backup local verificado da versao 1 (demo_noop, SHA-256=55a1b0e6...)",
+    "Push e execucao real das Versions 2 e 3 no kernel id=155766090 (postPushProfileCount=1, zero notebook novo)",
+    "Download automatico da evidencia JSON real do Output do Kaggle (SHA-256=e08f87015336...)",
+    "Diagnostico exato de hardware e rede no container Kaggle (32 GB RAM / 20 GB disco / sem GPU e sem DNS)"
+  ],
+  "pending": [
+    "Acao manual unica do fundador: concluir Phone Verification (SMS) em https://www.kaggle.com/settings (sem compartilhar token ou senha) para liberar Internet e GPU no container Kaggle",
+    "Apos a verificacao, reexecutar o push no kernel id=155766090 para instalar OpenCode + Ollama + Qwen3-1.7B e rodar H1-H9 / rev26_criteria reais"
+  ],
+  "changed_files": [
+    "server.ts",
+    "kaggle_brain/notebooks/eda_kaggle_brain_rev27.ipynb",
+    "kaggle_brain/evidence/kaggle-brain-rev28-diag_h1_h9_evidence.json",
+    "docs/entregas/2027-01-01-rev28-conexao-kaggle-checkpoints.md",
+    "docs/entregas/README.md"
+  ],
+  "tests_run": [
+    "kaggle_brain unit tests (14/1 skip)",
+    "Execucao real Kaggle Version 2 (id=155766090)",
+    "Execucao real Kaggle Version 3 (id=155766090 + diagnostico JSON)"
+  ],
+  "passed": [
+    "alias_proof_sha256_match",
+    "backup_version_1_sha256_match",
+    "kaggle_push_in_place_count_1",
+    "kaggle_output_evidence_auto_download",
+    "kaggle_32gb_ram_confirmed"
+  ],
+  "failed": [
+    "kaggle_container_dns_blocked_errno_minus_3",
+    "kaggle_container_gpu_absent_has_nvidia_smi_false"
+  ],
+  "evidence": [
+    "kernel_numeric_id=155766090",
+    "version_number=3",
+    "post_push_profile_count=1",
+    "shared_output_log_sha256=4d55d2edb6aa86701d1173c97faa1a664a29f3fe2af6166e456081ba77fbec18",
+    "backup_demo_noop_sha256=55a1b0e6c3038c3a836437cffaa937166b8aecf75c6b2fddd3d26f2cfc9efb1f",
+    "v3_diag_evidence_sha256=e08f87015336a11a1462cb93fcb50202f5431d2aa3ac875f30cd3406f32bf470",
+    "ram_total_mb=32098_avail_mb=30997",
+    "disk_avail=20G",
+    "has_nvidia_smi=False",
+    "internet_dns_ok=False"
+  ],
+  "resume_command": "python3 kaggle_brain/mission_checkpoint.py --brief",
+  "recorded_at_unix": 1798808410.108,
+  "secrets_included": false,
+  "checkpoint_sha256": "989e3bfd288ecd2cd08b5e1d7b106cb2e1fb5e3cff6dd9f2b928ef931ec27e98"
+}

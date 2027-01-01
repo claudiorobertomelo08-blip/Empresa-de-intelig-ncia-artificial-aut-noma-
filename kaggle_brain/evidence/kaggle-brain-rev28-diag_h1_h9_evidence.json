@@ -1,0 +1,26 @@
+{
+  "session_id": "kaggle-brain-rev27-001",
+  "python_version": "3.13.18",
+  "is_kaggle": true,
+  "has_nvidia_smi": false,
+  "nvidia_smi": null,
+  "free_ram": {
+    "rc": 0,
+    "out": "total        used        free      shared  buff/cache   available\nMem:           32098        1101       26643           1        4810       30997\nSwap:              0           0           0"
+  },
+  "disk_working": {
+    "rc": 0,
+    "out": "Filesystem      Size  Used Avail Use% Mounted on\n/dev/loop2       20G  128K   20G   1% /kaggle/working"
+  },
+  "proxy_env_present": {
+    "http_proxy": false,
+    "https_proxy": false
+  },
+  "dns_checks": {
+    "github.com": "FAIL:gaierror:[Errno -3] Temporary failure in name resolution",
+    "ollama.com": "FAIL:gaierror:[Errno -3] Temporary failure in name resolution",
+    "registry.ollama.ai": "FAIL:gaierror:[Errno -3] Temporary failure in name resolution",
+    "huggingface.co": "FAIL:gaierror:[Errno -3] Temporary failure in name resolution"
+  },
+  "internet_dns_ok": false
+}

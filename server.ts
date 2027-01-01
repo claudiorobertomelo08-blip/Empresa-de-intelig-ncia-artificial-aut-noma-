@@ -2508,7 +2508,7 @@ async function bootstrap() {
               refs,
               targetFound: label.includes('Kernels') ? refs.includes(KAGGLE_TARGET_ID) : undefined,
             };
-            if (label === 'mineKernels' || label === 'profileKernels') {
+            if (label === 'profileKernels') {
               base.authenticated = true;
             }
           } else {
@@ -2539,16 +2539,534 @@ async function bootstrap() {
     }
   }
 
-  // Admin-protected strictly read-only Kaggle auth probe (zero secrets returned).
+  function sanitizeKernelMeta(item: unknown): Record<string, unknown> {
+    if (!item || typeof item !== 'object') return {};
+    const o = item as Record<string, unknown>;
+    const pick = (k: string) => {
+      const v = o[k];
+      if (typeof v === 'string') return redactServerText(v).slice(0, 200);
+      if (typeof v === 'number' || typeof v === 'boolean' || v === null) return v;
+      return undefined;
+    };
+    return {
+      ref: pick('ref'),
+      id: pick('id'),
+      title: pick('title'),
+      author: pick('author'),
+      slug: pick('slug'),
+      lastRunTime: pick('lastRunTime'),
+      language: pick('language'),
+      kernelType: pick('kernelType'),
+      isPrivate: pick('isPrivate'),
+      enableGpu: pick('enableGpu'),
+      enableInternet: pick('enableInternet'),
+      enableTpu: pick('enableTpu'),
+      totalVotes: pick('totalVotes'),
+      categoryIds: Array.isArray(o.categoryIds) ? o.categoryIds.slice(0, 10) : undefined,
+      keys: Object.keys(o).slice(0, 30),
+    };
+  }
+
+  async function inspectKaggleInventoryReadOnly(): Promise<Record<string, unknown>> {
+    const rawToken = process.env.KAGGLE_API_TOKEN?.trim() || '';
+    if (!rawToken) {
+      return { ok: false, errorCode: 'credentials_missing', secretsExposed: false };
+    }
+    const headers = {
+      Authorization: `Bearer ${rawToken}`,
+      Accept: 'application/json',
+    };
+    const safeGet = async (url: string): Promise<{ httpStatus: number | null; data: unknown; errMsg: string | null }> => {
+      try {
+        const r = await fetch(url, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(12_000),
+          headers,
+        });
+        const txt = (await r.text()).slice(0, 262_144);
+        let parsed: unknown = null;
+        try {
+          parsed = txt ? JSON.parse(txt) : null;
+        } catch {
+          parsed = null;
+        }
+        const errMsg =
+          !r.ok && parsed && typeof parsed === 'object' && typeof (parsed as Record<string, unknown>).message === 'string'
+            ? redactServerText(String((parsed as Record<string, unknown>).message)).slice(0, 200)
+            : null;
+        return { httpStatus: r.status, data: parsed, errMsg };
+      } catch (e) {
+        return {
+          httpStatus: null,
+          data: null,
+          errMsg: redactServerText(e instanceof Error ? e.message : 'network_error').slice(0, 160),
+        };
+      }
+    };
+
+    const listSpecs: Array<[string, string]> = [
+      ['profile_all', 'https://www.kaggle.com/api/v1/kernels/list?group=profile&pageSize=100'],
+      ['profile_dateCreated', 'https://www.kaggle.com/api/v1/kernels/list?group=profile&sortBy=dateCreated&pageSize=100'],
+      ['profile_dateRun', 'https://www.kaggle.com/api/v1/kernels/list?group=profile&sortBy=dateRun&pageSize=100'],
+      ['profile_page2', 'https://www.kaggle.com/api/v1/kernels/list?group=profile&page=2&pageSize=100'],
+      ['profile_notebooks', 'https://www.kaggle.com/api/v1/kernels/list?group=profile&kernelType=notebook&pageSize=100'],
+      ['profile_scripts', 'https://www.kaggle.com/api/v1/kernels/list?group=profile&kernelType=script&pageSize=100'],
+      ['profile_search_target', `https://www.kaggle.com/api/v1/kernels/list?group=profile&search=${encodeURIComponent(KAGGLE_TARGET_SLUG)}&pageSize=20`],
+      ['shared_with_me', 'https://www.kaggle.com/api/v1/kernels/list?group=sharedWithCurrentUser&pageSize=100'],
+      ['everyone_search_target', `https://www.kaggle.com/api/v1/kernels/list?group=everyone&search=${encodeURIComponent(KAGGLE_TARGET_SLUG)}&pageSize=20`],
+      ['owner_claudiorobertomelo', `https://www.kaggle.com/api/v1/kernels/list?user=${encodeURIComponent(KAGGLE_TARGET_OWNER)}&pageSize=100`],
+      ['owner_claudioroberto', 'https://www.kaggle.com/api/v1/kernels/list?user=claudioroberto&pageSize=20'],
+    ];
+
+    const listings: Record<string, unknown> = {};
+    for (const [key, url] of listSpecs) {
+      const res = await safeGet(url);
+      if (res.httpStatus && res.httpStatus >= 200 && res.httpStatus < 300 && Array.isArray(res.data)) {
+        listings[key] = {
+          httpStatus: res.httpStatus,
+          count: res.data.length,
+          items: res.data.slice(0, 50).map(sanitizeKernelMeta),
+        };
+      } else {
+        listings[key] = { httpStatus: res.httpStatus, error: res.errMsg };
+      }
+    }
+
+    const endpointSpecs: Array<[string, string, boolean]> = [
+      ['target_status', `https://www.kaggle.com/api/v1/kernels/status?userName=${encodeURIComponent(KAGGLE_TARGET_OWNER)}&kernelSlug=${encodeURIComponent(KAGGLE_TARGET_SLUG)}`, false],
+      ['target_pull_meta', `https://www.kaggle.com/api/v1/kernels/pull?userName=${encodeURIComponent(KAGGLE_TARGET_OWNER)}&kernelSlug=${encodeURIComponent(KAGGLE_TARGET_SLUG)}`, true],
+      ['target_output', `https://www.kaggle.com/api/v1/kernels/output?userName=${encodeURIComponent(KAGGLE_TARGET_OWNER)}&kernelSlug=${encodeURIComponent(KAGGLE_TARGET_SLUG)}`, false],
+      ['control_nonexistent_status', `https://www.kaggle.com/api/v1/kernels/status?userName=${encodeURIComponent(KAGGLE_TARGET_OWNER)}&kernelSlug=eda-check-nonexistent-0000`, false],
+      ['control_nonexistent_output', `https://www.kaggle.com/api/v1/kernels/output?userName=${encodeURIComponent(KAGGLE_TARGET_OWNER)}&kernelSlug=eda-check-nonexistent-0000`, false],
+      ['control_nonexistent_pull', `https://www.kaggle.com/api/v1/kernels/pull?userName=${encodeURIComponent(KAGGLE_TARGET_OWNER)}&kernelSlug=eda-check-nonexistent-0000`, false],
+      ['alt_status', `https://www.kaggle.com/api/v1/kernels/status?userName=${encodeURIComponent(KAGGLE_TARGET_OWNER)}&kernelSlug=eda-kaggle-worker-live-demo`, false],
+      ['alt_pull_meta', `https://www.kaggle.com/api/v1/kernels/pull?userName=${encodeURIComponent(KAGGLE_TARGET_OWNER)}&kernelSlug=eda-kaggle-worker-live-demo`, true],
+      ['alt_output', `https://www.kaggle.com/api/v1/kernels/output?userName=${encodeURIComponent(KAGGLE_TARGET_OWNER)}&kernelSlug=eda-kaggle-worker-live-demo`, false],
+    ];
+
+    const endpoints: Record<string, unknown> = {};
+    const logHashes: Record<string, string> = {};
+    let altNotebookSummary: Record<string, unknown> | null = null;
+    for (const [key, url, stripSource] of endpointSpecs) {
+      const res = await safeGet(url);
+      if (res.httpStatus && res.httpStatus >= 200 && res.httpStatus < 300 && res.data && typeof res.data === 'object') {
+        const obj = res.data as Record<string, unknown>;
+        if (key.endsWith('_output')) {
+          const filesArr = Array.isArray(obj.files) ? obj.files : [];
+          const logStr = typeof obj.log === 'string' ? obj.log : '';
+          if (logStr) {
+            logHashes[key] = crypto.createHash('sha256').update(logStr, 'utf8').digest('hex');
+          }
+          endpoints[key] = {
+            httpStatus: res.httpStatus,
+            filesCount: filesArr.length,
+            fileNames: filesArr
+              .slice(0, 20)
+              .map((f) => (f && typeof f === 'object' ? redactServerText(String((f as Record<string, unknown>).fileName || (f as Record<string, unknown>).name || '')).slice(0, 120) : '')),
+            hasLog: Boolean(obj.hasLog),
+            logLength: logStr.length,
+            logSha256: logHashes[key] || null,
+          };
+        } else if (stripSource && obj.metadata && typeof obj.metadata === 'object') {
+          if (key === 'alt_pull_meta' && obj.blob && typeof obj.blob === 'object') {
+            const rawSrc = (obj.blob as Record<string, unknown>).source;
+            if (typeof rawSrc === 'string') {
+              try {
+                const nb = JSON.parse(rawSrc) as { cells?: Array<{ cell_type?: string; source?: string[] | string }> };
+                const cells = Array.isArray(nb.cells) ? nb.cells : [];
+                const firstMd = cells.find((c) => c && c.cell_type === 'markdown');
+                const mdText = firstMd
+                  ? Array.isArray(firstMd.source)
+                    ? firstMd.source.join('')
+                    : String(firstMd.source || '')
+                  : '';
+                altNotebookSummary = {
+                  cellCount: cells.length,
+                  codeCells: cells.filter((c) => c && c.cell_type === 'code').length,
+                  markdownCells: cells.filter((c) => c && c.cell_type === 'markdown').length,
+                  firstMarkdownHeader: redactServerText(mdText.split('\n')[0] || '').slice(0, 160),
+                  sourceSha256: crypto.createHash('sha256').update(rawSrc, 'utf8').digest('hex'),
+                };
+              } catch {
+                altNotebookSummary = { parseError: true, sourceLength: rawSrc.length };
+              }
+            }
+          }
+          endpoints[key] = {
+            httpStatus: res.httpStatus,
+            metadata: sanitizeKernelMeta(obj.metadata),
+            hasBlob: Boolean(obj.blob),
+            blobKeys: obj.blob && typeof obj.blob === 'object' ? Object.keys(obj.blob as Record<string, unknown>) : [],
+            notebookSummary: altNotebookSummary,
+          };
+        } else {
+          endpoints[key] = {
+            httpStatus: res.httpStatus,
+            status: typeof obj.status === 'string' ? redactServerText(obj.status).slice(0, 80) : undefined,
+            failureMessage: typeof obj.failureMessage === 'string' ? redactServerText(obj.failureMessage).slice(0, 200) : undefined,
+            keys: Object.keys(obj).slice(0, 25),
+          };
+        }
+      } else {
+        endpoints[key] = { httpStatus: res.httpStatus, error: res.errMsg };
+      }
+    }
+
+    const aliasProof = {
+      targetAndAltOutputLogsIdenticalSha256: Boolean(
+        logHashes.target_output && logHashes.alt_output && logHashes.target_output === logHashes.alt_output,
+      ),
+      targetOutputLogSha256: logHashes.target_output || null,
+      altOutputLogSha256: logHashes.alt_output || null,
+    };
+
+    return {
+      checkedAt: new Date().toISOString(),
+      targetNotebook: KAGGLE_TARGET_ID,
+      mode: 'read_only_inventory_diagnostic',
+      secretsExposed: false,
+      remoteModifications: false,
+      aliasProof,
+      listings,
+      endpoints,
+    };
+  }
+
+  const KAGGLE_INVENTORY_PATH = path.join(RUNTIME_DIR, 'kaggle_inventory_probe.json');
+
+  const KAGGLE_CANONICAL_SLUG = 'eda-kaggle-worker-live-demo';
+  const KAGGLE_CANONICAL_ID = `${KAGGLE_TARGET_OWNER}/${KAGGLE_CANONICAL_SLUG}`;
+  const KAGGLE_CANONICAL_NUMERIC_ID = 155766090;
+  const KAGGLE_CANONICAL_TITLE = 'EDA Kaggle Worker Live Demo';
+  const KAGGLE_BACKUP_PATH = path.join(RUNTIME_DIR, 'backup_kernel_155766090_demo_noop.ipynb');
+  const KAGGLE_BACKUP_META_PATH = path.join(RUNTIME_DIR, 'backup_kernel_155766090_meta.json');
+  const KAGGLE_PUSH_TRIGGER_PATH = path.join(RUNTIME_DIR, 'trigger_rev28_push_once.json');
+  const KAGGLE_PUSH_RESULT_PATH = path.join(RUNTIME_DIR, 'rev28_push_result.json');
+  const KAGGLE_POLL_RESULT_PATH = path.join(RUNTIME_DIR, 'rev28_poll_result.json');
+  const KAGGLE_POLL_TRIGGER_PATH = path.join(RUNTIME_DIR, 'trigger_rev28_poll_once.json');
+  const KAGGLE_REV27_NOTEBOOK_PATH = path.join(__dirname, 'kaggle_brain', 'notebooks', 'eda_kaggle_brain_rev27.ipynb');
+
+  async function backupVerifiedKernelReadOnly(): Promise<Record<string, unknown>> {
+    const rawToken = process.env.KAGGLE_API_TOKEN?.trim() || '';
+    if (!rawToken) return { ok: false, errorCode: 'credentials_missing' };
+    const headers = { Authorization: `Bearer ${rawToken}`, Accept: 'application/json' };
+    const url = `https://www.kaggle.com/api/v1/kernels/pull?userName=${encodeURIComponent(
+      KAGGLE_TARGET_OWNER,
+    )}&kernelSlug=${encodeURIComponent(KAGGLE_CANONICAL_SLUG)}`;
+    const r = await fetch(url, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(15_000), headers });
+    if (!r.ok) return { ok: false, httpStatus: r.status, errorCode: 'pull_failed' };
+    const obj = (await r.json()) as { metadata?: Record<string, unknown>; blob?: { source?: string } };
+    const numericId = Number(obj.metadata?.id || 0);
+    if (numericId !== KAGGLE_CANONICAL_NUMERIC_ID) {
+      return { ok: false, errorCode: 'unexpected_kernel_id', foundId: numericId };
+    }
+    const source = typeof obj.blob?.source === 'string' ? obj.blob.source : '';
+    if (!source) return { ok: false, errorCode: 'empty_source' };
+    ensureSafeDirs();
+    fs.writeFileSync(KAGGLE_BACKUP_PATH, source, { mode: 0o600, encoding: 'utf8' });
+    const sha256 = crypto.createHash('sha256').update(source, 'utf8').digest('hex');
+    const metaOut = {
+      ok: true,
+      backedUpAt: new Date().toISOString(),
+      numericId,
+      canonicalId: KAGGLE_CANONICAL_ID,
+      historicalAlias: KAGGLE_TARGET_ID,
+      title: obj.metadata?.title || KAGGLE_CANONICAL_TITLE,
+      lastRunTime: obj.metadata?.lastRunTime || null,
+      isPrivate: Boolean(obj.metadata?.isPrivate),
+      sourceBytes: Buffer.byteLength(source, 'utf8'),
+      sourceSha256: sha256,
+      backupPath: KAGGLE_BACKUP_PATH,
+    };
+    fs.writeFileSync(KAGGLE_BACKUP_META_PATH, JSON.stringify(metaOut, null, 2) + '\n', {
+      mode: 0o600,
+      encoding: 'utf8',
+    });
+    return metaOut;
+  }
+
+  async function pushRev27ToVerifiedKernel(enableGpu: boolean): Promise<Record<string, unknown>> {
+    const rawToken = process.env.KAGGLE_API_TOKEN?.trim() || '';
+    if (!rawToken) return { ok: false, errorCode: 'credentials_missing' };
+    if (!fs.existsSync(KAGGLE_BACKUP_META_PATH) || !fs.existsSync(KAGGLE_BACKUP_PATH)) {
+      return { ok: false, errorCode: 'backup_required_before_push' };
+    }
+    const nbText = fs.readFileSync(KAGGLE_REV27_NOTEBOOK_PATH, 'utf8');
+    const nbParsed = JSON.parse(nbText) as { cells?: unknown[] };
+    if (!Array.isArray(nbParsed.cells) || nbParsed.cells.length < 1) {
+      return { ok: false, errorCode: 'invalid_notebook' };
+    }
+    const headers = {
+      Authorization: `Bearer ${rawToken}`,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+    // Verify before push that kernel list count is 1 and canonical id is still 155766090.
+    const prePull = await fetch(
+      `https://www.kaggle.com/api/v1/kernels/pull?userName=${encodeURIComponent(
+        KAGGLE_TARGET_OWNER,
+      )}&kernelSlug=${encodeURIComponent(KAGGLE_CANONICAL_SLUG)}`,
+      { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(12_000), headers: { Authorization: headers.Authorization, Accept: 'application/json' } },
+    );
+    if (!prePull.ok) return { ok: false, errorCode: 'pre_verify_failed', httpStatus: prePull.status };
+    const preObj = (await prePull.json()) as { metadata?: { id?: number } };
+    if (Number(preObj.metadata?.id || 0) !== KAGGLE_CANONICAL_NUMERIC_ID) {
+      return { ok: false, errorCode: 'pre_verify_id_mismatch' };
+    }
+
+    // Keep exact existing canonical slug & title so Kaggle updates id 155766090 in place (NO new notebook!).
+    const payload = {
+      slug: KAGGLE_CANONICAL_ID,
+      newTitle: KAGGLE_CANONICAL_TITLE,
+      text: nbText,
+      language: 'python',
+      kernelType: 'notebook',
+      isPrivate: true,
+      enableInternet: true,
+      enableGpu: Boolean(enableGpu),
+      enableTpu: false,
+      datasetDataSources: [],
+      competitionDataSources: [],
+      kernelDataSources: [],
+      modelDataSources: [],
+    };
+    const resp = await fetch('https://www.kaggle.com/api/v1/kernels/push', {
+      method: 'POST',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(30_000),
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const respText = (await resp.text()).slice(0, 65_536);
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = respText ? (JSON.parse(respText) as Record<string, unknown>) : {};
+    } catch {
+      parsed = {};
+    }
+    // Verify after push that total profile kernel count is still 1 (zero duplicate created).
+    const postList = await fetch('https://www.kaggle.com/api/v1/kernels/list?group=profile&pageSize=20', {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(12_000),
+      headers: { Authorization: headers.Authorization, Accept: 'application/json' },
+    });
+    let postCount: number | null = null;
+    let postRefs: string[] = [];
+    if (postList.ok) {
+      const arr = (await postList.json()) as Array<{ ref?: string }>;
+      if (Array.isArray(arr)) {
+        postCount = arr.length;
+        postRefs = arr.map((x) => redactServerText(String(x?.ref || '')).slice(0, 120));
+      }
+    }
+    return {
+      ok: resp.ok && !parsed.error,
+      pushedAt: new Date().toISOString(),
+      httpStatus: resp.status,
+      targetKernelId: KAGGLE_CANONICAL_ID,
+      numericId: KAGGLE_CANONICAL_NUMERIC_ID,
+      historicalAlias: KAGGLE_TARGET_ID,
+      isPrivate: true,
+      enableInternet: true,
+      enableGpu: Boolean(enableGpu),
+      versionNumber: parsed.versionNumber ?? null,
+      ref: typeof parsed.ref === 'string' ? redactServerText(parsed.ref).slice(0, 120) : null,
+      error: parsed.error ? redactServerText(String(parsed.error)).slice(0, 300) : null,
+      message: parsed.message ? redactServerText(String(parsed.message)).slice(0, 300) : null,
+      postPushProfileCount: postCount,
+      postPushProfileRefs: postRefs,
+      notebookSha256: crypto.createHash('sha256').update(nbText, 'utf8').digest('hex'),
+      secretsExposed: false,
+    };
+  }
+
+  async function pollVerifiedKernelOutputReadOnly(): Promise<Record<string, unknown>> {
+    const rawToken = process.env.KAGGLE_API_TOKEN?.trim() || '';
+    if (!rawToken) return { ok: false, errorCode: 'credentials_missing' };
+    const headers = { Authorization: `Bearer ${rawToken}`, Accept: 'application/json' };
+    const stResp = await fetch(
+      `https://www.kaggle.com/api/v1/kernels/status?userName=${encodeURIComponent(
+        KAGGLE_TARGET_OWNER,
+      )}&kernelSlug=${encodeURIComponent(KAGGLE_CANONICAL_SLUG)}`,
+      { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(15_000), headers },
+    );
+    const stObj = stResp.ok ? ((await stResp.json()) as Record<string, unknown>) : {};
+    const status = typeof stObj.status === 'string' ? redactServerText(stObj.status).slice(0, 80) : null;
+    const failureMessage =
+      typeof stObj.failureMessage === 'string' && stObj.failureMessage.trim()
+        ? redactServerText(stObj.failureMessage.trim()).slice(0, 400)
+        : null;
+
+    const outResp = await fetch(
+      `https://www.kaggle.com/api/v1/kernels/output?userName=${encodeURIComponent(
+        KAGGLE_TARGET_OWNER,
+      )}&kernelSlug=${encodeURIComponent(KAGGLE_CANONICAL_SLUG)}`,
+      { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(15_000), headers },
+    );
+    const outObj = outResp.ok ? ((await outResp.json()) as Record<string, unknown>) : {};
+    const filesArr = Array.isArray(outObj.files) ? (outObj.files as Array<Record<string, unknown>>) : [];
+    const safeFiles = filesArr.slice(0, 40).map((f) => ({
+      fileName: redactServerText(String(f.fileName || f.name || '')).slice(0, 200),
+      totalBytes: f.totalBytes ?? null,
+    }));
+
+    // Download ONLY sanitized evidence JSON file if present (never arbitrary binary/secrets).
+    let evidenceDownloaded: Record<string, unknown> | null = null;
+    const evItem = filesArr.find((f) => String(f.fileName || f.name || '').endsWith('_h1_h9_evidence.json'));
+    if (evItem && typeof evItem.url === 'string' && evItem.url.startsWith('https://')) {
+      try {
+        const dl = await fetch(evItem.url, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(20_000) });
+        if (dl.ok) {
+          const evText = (await dl.text()).slice(0, 1_048_576);
+          const sanitizedEv = redactServerText(evText);
+          const evDir = path.join(__dirname, 'kaggle_brain', 'evidence');
+          fs.mkdirSync(evDir, { recursive: true });
+          const safeFileName = path.basename(String(evItem.fileName || evItem.name));
+          const evDest = path.join(evDir, safeFileName);
+          fs.writeFileSync(evDest, sanitizedEv, { mode: 0o600, encoding: 'utf8' });
+          evidenceDownloaded = {
+            ok: true,
+            fileName: safeFileName,
+            savedTo: evDest,
+            sha256: crypto.createHash('sha256').update(sanitizedEv, 'utf8').digest('hex'),
+          };
+        }
+      } catch (e) {
+        evidenceDownloaded = { ok: false, error: redactServerText(e instanceof Error ? e.message : 'download_error').slice(0, 120) };
+      }
+    }
+
+    const logStr = typeof outObj.log === 'string' ? outObj.log : '';
+    const sanitizedLogTail = logStr ? redactServerText(logStr.slice(-12_000)) : '';
+    const logPath = path.join(RUNTIME_DIR, 'rev28_latest_kernel_log_tail.txt');
+    if (sanitizedLogTail) {
+      ensureSafeDirs();
+      fs.writeFileSync(logPath, sanitizedLogTail, { mode: 0o600, encoding: 'utf8' });
+    }
+
+    return {
+      polledAt: new Date().toISOString(),
+      targetKernelId: KAGGLE_CANONICAL_ID,
+      numericId: KAGGLE_CANONICAL_NUMERIC_ID,
+      statusHttp: stResp.status,
+      status,
+      failureMessage,
+      outputHttp: outResp.status,
+      filesCount: safeFiles.length,
+      files: safeFiles,
+      logLength: logStr.length,
+      logTailSavedTo: sanitizedLogTail ? logPath : null,
+      evidenceDownloaded,
+      secretsExposed: false,
+    };
+  }
+
+  // Admin-protected strictly read-only Kaggle auth, inventory, and verified-kernel push routes (zero secrets returned).
   app.use('/api/kaggle-brain', requireAdmin);
   app.get('/api/kaggle-brain/auth-check', async (_req: Request, res: Response) => {
     const result = await probeKaggleNotebookReadOnly();
     res.status(result.authenticated ? 200 : result.tokenPresent ? 502 : 503).json(result);
   });
+  app.get('/api/kaggle-brain/inventory', async (_req: Request, res: Response) => {
+    const result = await inspectKaggleInventoryReadOnly();
+    res.status(result.errorCode === 'credentials_missing' ? 503 : 200).json(result);
+  });
+  app.get('/api/kaggle-brain/status', async (_req: Request, res: Response) => {
+    const result = await pollVerifiedKernelOutputReadOnly();
+    res.status(result.errorCode === 'credentials_missing' ? 503 : 200).json(result);
+  });
+  app.post('/api/kaggle-brain/push-verified', async (req: Request, res: Response) => {
+    const enableGpu = Boolean((req.body as { enableGpu?: boolean } | undefined)?.enableGpu);
+    const result = await pushRev27ToVerifiedKernel(enableGpu);
+    res.status(result.ok ? 200 : 502).json(result);
+  });
 
-  // In non-production dev preview, run one safe read-only probe inside server.ts
-  // (where AI Studio injects Secrets) and persist only non-secret status booleans.
+  // In non-production dev preview, run safe read-only backup/status probes inside server.ts.
+  // Any push MUST be explicitly armed by a one-time trigger file deleted atomically BEFORE sending.
   if (!IS_PRODUCTION && process.env.KAGGLE_API_TOKEN?.trim()) {
+    if (!fs.existsSync(KAGGLE_BACKUP_META_PATH)) {
+      backupVerifiedKernelReadOnly().catch(() => {
+        // Ignore non-fatal backup error.
+      });
+    }
+    if (fs.existsSync(KAGGLE_PUSH_TRIGGER_PATH)) {
+      try {
+        const trig = JSON.parse(fs.readFileSync(KAGGLE_PUSH_TRIGGER_PATH, 'utf8')) as {
+          expectedKernelId?: number;
+          enableGpu?: boolean;
+        };
+        // Consume trigger immediately so restarts can never re-push.
+        fs.unlinkSync(KAGGLE_PUSH_TRIGGER_PATH);
+        if (trig.expectedKernelId === KAGGLE_CANONICAL_NUMERIC_ID) {
+          pushRev27ToVerifiedKernel(Boolean(trig.enableGpu))
+            .then((result) => {
+              ensureSafeDirs();
+              fs.writeFileSync(KAGGLE_PUSH_RESULT_PATH, JSON.stringify(result, null, 2) + '\n', {
+                mode: 0o600,
+                encoding: 'utf8',
+              });
+            })
+            .catch(() => {
+              // Ignore non-fatal persistence error.
+            });
+        }
+      } catch {
+        // Ignore malformed trigger file.
+      }
+    }
+    if (fs.existsSync(KAGGLE_POLL_TRIGGER_PATH)) {
+      try {
+        fs.unlinkSync(KAGGLE_POLL_TRIGGER_PATH);
+        pollVerifiedKernelOutputReadOnly()
+          .then((result) => {
+            ensureSafeDirs();
+            fs.writeFileSync(KAGGLE_POLL_RESULT_PATH, JSON.stringify(result, null, 2) + '\n', {
+              mode: 0o600,
+              encoding: 'utf8',
+            });
+          })
+          .catch(() => {
+            // Ignore non-fatal poll persistence error.
+          });
+      } catch {
+        // Ignore trigger read error.
+      }
+    }
+    // Bounded strictly read-only status watcher for the active verified run (max 35 polls * 20s ≈ 11m40s).
+    if (fs.existsSync(KAGGLE_PUSH_RESULT_PATH)) {
+      let pollCount = 0;
+      let watcherStopped = false;
+      const terminalStates = new Set(['complete', 'error', 'cancelacknowledged']);
+      const runPollTick = async () => {
+        if (watcherStopped) return;
+        pollCount += 1;
+        try {
+          const res = await pollVerifiedKernelOutputReadOnly();
+          ensureSafeDirs();
+          fs.writeFileSync(KAGGLE_POLL_RESULT_PATH, JSON.stringify(res, null, 2) + '\n', {
+            mode: 0o600,
+            encoding: 'utf8',
+          });
+          const stNorm = String(res.status || '').toLowerCase();
+          if (terminalStates.has(stNorm) || pollCount >= 35) {
+            watcherStopped = true;
+            clearInterval(watchTimer);
+          }
+        } catch {
+          if (pollCount >= 35) {
+            watcherStopped = true;
+            clearInterval(watchTimer);
+          }
+        }
+      };
+      const watchTimer = setInterval(() => {
+        void runPollTick();
+      }, 20_000);
+      watchTimer.unref();
+      void runPollTick();
+    }
     probeKaggleNotebookReadOnly()
       .then((result) => {
         ensureSafeDirs();
@@ -2559,6 +3077,17 @@ async function bootstrap() {
       })
       .catch(() => {
         // Ignore non-fatal probe persistence failure.
+      });
+    inspectKaggleInventoryReadOnly()
+      .then((result) => {
+        ensureSafeDirs();
+        fs.writeFileSync(KAGGLE_INVENTORY_PATH, JSON.stringify(result, null, 2) + '\n', {
+          mode: 0o600,
+          encoding: 'utf8',
+        });
+      })
+      .catch(() => {
+        // Ignore non-fatal inventory probe persistence failure.
       });
   }
 

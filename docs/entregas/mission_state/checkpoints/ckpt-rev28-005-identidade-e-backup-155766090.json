@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "checkpoint_id": "ckpt-rev28-005-identidade-e-backup-155766090",
+  "mission_id": "REV28",
+  "status": "in_progress",
+  "stage": "identidade_comprovada_e_backup_local",
+  "summary": "Identidade do notebook oficial comprovada criptograficamente: claudiorobertomelo/notebook47bff6217d e o slug historico (alias) do kernel id=155766090, cujo slug canonico atual e claudiorobertomelo/eda-kaggle-worker-live-demo (title='EDA Kaggle Worker Live Demo', isPrivate=true). Ambos retornaram o MESMO log de execucao SHA-256=4d55d2edb6aa86701d1173c97faa1a664a29f3fe2af6166e456081ba77fbec18 em GET /kernels/output, enquanto slug inexistente retornou HTTP 403. Backup local completo da versao atual (demo_noop, 5 celulas) salvo e verificado via SHA-256 antes de qualquer push.",
+  "completed": [
+    "Prova criptografica SHA-256 ligando notebook47bff6217d ao kernel id=155766090 (eda-kaggle-worker-live-demo)",
+    "Controle negativo comprovado (slug inexistente -> HTTP 403; alias historico -> HTTP 200 log identico)",
+    "Backup local verificado da versao anterior (demo_noop) salvo em .runtime/backup_kernel_155766090_demo_noop.ipynb"
+  ],
+  "pending": [
+    "Enviar eda_kaggle_brain_rev27.ipynb ao kernel existente id=155766090 (isPrivate=true, mantendo titulo e sem criar outro notebook)",
+    "Acompanhar execucao real de OpenCode + Ollama + Qwen3-1.7B no Kaggle",
+    "Baixar evidencia JSON sanitizada e atualizar relatorio final REV28"
+  ],
+  "changed_files": [],
+  "tests_run": [],
+  "passed": [],
+  "failed": [],
+  "evidence": [
+    "kernel_numeric_id=155766090",
+    "historical_alias=claudiorobertomelo/notebook47bff6217d",
+    "canonical_slug=claudiorobertomelo/eda-kaggle-worker-live-demo",
+    "shared_output_log_sha256=4d55d2edb6aa86701d1173c97faa1a664a29f3fe2af6166e456081ba77fbec18",
+    "backup_demo_noop_sha256=55a1b0e6c3038c3a836437cffaa937166b8aecf75c6b2fddd3d26f2cfc9efb1f"
+  ],
+  "resume_command": "python3 kaggle_brain/mission_checkpoint.py --brief",
+  "recorded_at_unix": 1798808079.286,
+  "secrets_included": false,
+  "checkpoint_sha256": "09798de3894c05e65856f9645f0d157e8a37010188fc2c722879b38656c349d8"
+}

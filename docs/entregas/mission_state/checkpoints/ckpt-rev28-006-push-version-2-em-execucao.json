@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "checkpoint_id": "ckpt-rev28-006-push-version-2-em-execucao",
+  "mission_id": "REV28",
+  "status": "in_progress",
+  "stage": "kaggle_execucao_version_2_disparada",
+  "summary": "eda_kaggle_brain_rev27.ipynb enviado com sucesso como Version 2 do MESMO notebook id=155766090 (claudiorobertomelo/eda-kaggle-worker-live-demo, alias historico claudiorobertomelo/notebook47bff6217d). Confirmado postPushProfileCount=1 (nenhum notebook duplicado criado), isPrivate=true, enableInternet=true, enableGpu=true. Execucao real no hardware Kaggle iniciada.",
+  "completed": [
+    "Backup local verificado da versao 1 (demo_noop) antes do envio",
+    "POST /api/v1/kernels/push -> HTTP 200, versionNumber=2 no kernel id=155766090",
+    "Verificado postPushProfileCount=1 (zero notebook criado)",
+    "isPrivate=true, enableInternet=true, enableGpu=true confirmados"
+  ],
+  "pending": [
+    "Acompanhar execucao real da Version 2 ate estado terminal (complete/error)",
+    "Inspecionar log real e baixar kaggle-brain-rev27-001_h1_h9_evidence.json sanitizado",
+    "Avaliar criterios H1-H9 / rev26_criteria reais e corrigir eventuais falhas se houver"
+  ],
+  "changed_files": [],
+  "tests_run": [],
+  "passed": [],
+  "failed": [],
+  "evidence": [
+    "kernel_numeric_id=155766090",
+    "version_number=2",
+    "post_push_profile_count=1",
+    "is_private=true",
+    "enable_internet=true",
+    "enable_gpu=true",
+    "pushed_notebook_sha256=d394801710fb031b51fd084c89a39508ac0b597c5fdb9604e7a8b3bee2ca90bb"
+  ],
+  "resume_command": "python3 kaggle_brain/mission_checkpoint.py --brief",
+  "recorded_at_unix": 1798808098.309,
+  "secrets_included": false,
+  "checkpoint_sha256": "d698ee9811f88516181e3364de44b37365722b769a9a5cea89e19421738198bd"
+}
