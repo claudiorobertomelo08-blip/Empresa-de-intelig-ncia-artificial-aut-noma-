@@ -2,24 +2,24 @@
   "schema_version": 1,
   "active_mission": "REV28",
   "target_notebook": "claudiorobertomelo/notebook47bff6217d",
-  "latest_checkpoint_id": "ckpt-rev28-003-validacao-bloqueio-kaggle",
-  "latest_checkpoint_path": "docs/entregas/mission_state/checkpoints/ckpt-rev28-003-validacao-bloqueio-kaggle.json",
-  "latest_checkpoint_sha256": "c28948153535127ba60ac1aa7b6603907547244409d7787c1669374a00064f48",
-  "status": "blocked_external",
+  "latest_checkpoint_id": "ckpt-rev28-004-kaggle-auth-confirmada",
+  "latest_checkpoint_path": "docs/entregas/mission_state/checkpoints/ckpt-rev28-004-kaggle-auth-confirmada.json",
+  "latest_checkpoint_sha256": "acb5a21927b22c5de44cf139511a412e8e06505b5000da0beba0d0f8c46c59a5",
+  "status": "in_progress",
   "completed": [
-    "py_compile OK nos 13 arquivos Python de kaggle_brain/",
-    "8 suites Python aprovadas (235 registrados: 227 passed, 0 failed, 8 skipped)",
-    "6 arquivos oficiais protegidos verificados byte a byte via SHA-256 (match=True em todos)",
-    "Checkpoints incrementais imutaveis criados e verificados com SHA-256",
-    "Fila remota auditada honestamente: remote_delivered=False ate haver sync autenticado"
+    "Confirmado que AI Studio injeta KAGGLE_API_TOKEN apenas no processo do servidor (server.ts), nao no shell bash",
+    "Adicionada redacao de KAGGLE_API_TOKEN/KAGGLE_KEY/KGAT_ em redactServerText() e rota admin-protected GET /api/kaggle-brain/auth-check",
+    "Confirmada autenticacao real somente leitura com o Kaggle (HTTP 200 em kernels/list?group=profile e ?user=claudiorobertomelo)",
+    "Validado que acesso sem autenticacao a /api/kaggle-brain/auth-check retorna HTTP 401",
+    "Regressao gateway_bridge (27/27) e health_monitor (13/13) aprovadas"
   ],
   "pending": [
-    "Acao unica do fundador: fornecer acesso Kaggle seguro (Opcao A: importar/executar REV27 no celular em claudiorobertomelo/notebook47bff6217d; Opcao B: configurar KAGGLE_API_TOKEN com menor escopo disponivel no ambiente seguro)",
-    "Executar push e bateria H1-H9 / rev26_criteria reais dentro do Kaggle (com GPU/Internet ligadas)",
-    "Recuperar JSON sanitizado oficial do Output e validar sincronizacao real de Dataset privado"
+    "Confirmar com o fundador a situacao do notebook claudiorobertomelo/notebook47bff6217d (HTTP 404 no status; possivel rascunho sem versao salva ou escopo/slug divergente) antes de qualquer push",
+    "Definir com o fundador se o push remoto deve apontar para notebook47bff6217d apos salvar uma versao ou confirmar o slug correto",
+    "Executar homologacao real OpenCode + Ollama + Qwen3-1.7B no Kaggle somente apos essa confirmacao"
   ],
   "failed": [],
-  "resume_command": "python3 kaggle_brain/kaggle_remote_driver.py --check && python3 kaggle_brain/mission_checkpoint.py --brief",
+  "resume_command": "python3 kaggle_brain/mission_checkpoint.py --brief",
   "checkpoint_history": [
     {
       "checkpoint_id": "ckpt-rev28-001-diagnostico",
@@ -38,8 +38,14 @@
       "stage": "validacao_local_e_bloqueio_externo_kaggle",
       "status": "blocked_external",
       "sha256": "c28948153535127ba60ac1aa7b6603907547244409d7787c1669374a00064f48"
+    },
+    {
+      "checkpoint_id": "ckpt-rev28-004-kaggle-auth-confirmada",
+      "stage": "autenticacao_kaggle_confirmada_somente_leitura",
+      "status": "in_progress",
+      "sha256": "acb5a21927b22c5de44cf139511a412e8e06505b5000da0beba0d0f8c46c59a5"
     }
   ],
-  "updated_at_unix": 1798806719.851,
+  "updated_at_unix": 1798807639.061,
   "secrets_included": false
 }

@@ -101,6 +101,8 @@ function redactServerText(input: string): string {
     adminEnvPassword,
     process.env.OPENCODE_SERVER_PASSWORD?.trim() || '',
     process.env.GEMINI_API_KEY?.trim() || '',
+    process.env.KAGGLE_API_TOKEN?.trim() || '',
+    process.env.KAGGLE_KEY?.trim() || '',
     ...AFFILIATE_ENV_KEYS.map((k) => process.env[k]?.trim() || ''),
   ].filter((v) => v.length >= 6);
   for (const secret of secretValues) {
@@ -108,6 +110,7 @@ function redactServerText(input: string): string {
   }
   out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]');
   out = out.replace(/Basic\s+[A-Za-z0-9+/=]{8,}/gi, 'Basic [REDACTED]');
+  out = out.replace(/\bKGAT_[A-Za-z0-9_-]{8,}/g, 'KGAT_[REDACTED]');
   out = out.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, 'sk-[REDACTED]');
   return out;
 }
@@ -2397,6 +2400,167 @@ async function bootstrap() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.sendFile(resolved);
   });
+
+  const KAGGLE_TARGET_OWNER = 'claudiorobertomelo';
+  const KAGGLE_TARGET_SLUG = 'notebook47bff6217d';
+  const KAGGLE_TARGET_ID = `${KAGGLE_TARGET_OWNER}/${KAGGLE_TARGET_SLUG}`;
+  const KAGGLE_PROBE_PATH = path.join(RUNTIME_DIR, 'kaggle_auth_probe_status.json');
+
+  async function probeKaggleNotebookReadOnly(): Promise<Record<string, unknown>> {
+    const rawToken = process.env.KAGGLE_API_TOKEN?.trim() || '';
+    const base: Record<string, unknown> = {
+      checkedAt: new Date().toISOString(),
+      targetNotebook: KAGGLE_TARGET_ID,
+      mode: 'read_only_kernel_status',
+      tokenPresent: Boolean(rawToken),
+      tokenSource: rawToken ? 'env_api_token' : 'missing',
+      isKgatPrefix: rawToken ? rawToken.startsWith('KGAT_') : false,
+      authenticated: false,
+      httpStatus: null,
+      kernelStatus: null,
+      failureMessage: null,
+      errorCode: null,
+      secretsExposed: false,
+    };
+    if (!rawToken) {
+      base.errorCode = 'credentials_missing';
+      return base;
+    }
+    const url = `https://www.kaggle.com/api/v1/kernels/status?userName=${encodeURIComponent(
+      KAGGLE_TARGET_OWNER,
+    )}&kernelSlug=${encodeURIComponent(KAGGLE_TARGET_SLUG)}`;
+    try {
+      const resp = await fetch(url, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(12_000),
+        headers: {
+          Authorization: `Bearer ${rawToken}`,
+          Accept: 'application/json',
+        },
+      });
+      base.httpStatus = resp.status;
+      if (resp.status >= 300 && resp.status < 400) {
+        base.errorCode = 'redirect_blocked';
+        return base;
+      }
+      const statusText = (await resp.text()).slice(0, 65_536);
+      let statusParsed: Record<string, unknown> = {};
+      try {
+        statusParsed = statusText ? (JSON.parse(statusText) as Record<string, unknown>) : {};
+      } catch {
+        statusParsed = {};
+      }
+      if (resp.status === 401 || resp.status === 403) {
+        base.errorCode = 'unauthorized';
+        if (typeof statusParsed.message === 'string') {
+          base.failureMessage = redactServerText(statusParsed.message).slice(0, 200);
+        }
+        return base;
+      }
+      if (resp.ok) {
+        base.authenticated = true;
+        base.kernelStatus =
+          typeof statusParsed.status === 'string' ? redactServerText(statusParsed.status).slice(0, 80) : null;
+        base.failureMessage =
+          typeof statusParsed.failureMessage === 'string' && statusParsed.failureMessage.trim()
+            ? redactServerText(statusParsed.failureMessage.trim()).slice(0, 240)
+            : null;
+      } else {
+        base.errorCode = 'http_error';
+        if (typeof statusParsed.message === 'string') {
+          base.failureMessage = redactServerText(statusParsed.message).slice(0, 200);
+        }
+      }
+
+      // Secondary strictly read-only checks to distinguish auth vs slug/visibility/scope.
+      const secondaryUrls: Array<[string, string]> = [
+        ['profileKernels', 'https://www.kaggle.com/api/v1/kernels/list?group=profile'],
+        ['ownerKernels', `https://www.kaggle.com/api/v1/kernels/list?user=${encodeURIComponent(KAGGLE_TARGET_OWNER)}`],
+        ['ownerDatasets', `https://www.kaggle.com/api/v1/datasets/list?user=${encodeURIComponent(KAGGLE_TARGET_OWNER)}`],
+      ];
+      const secondaryResults: Record<string, unknown> = {};
+      for (const [label, checkUrl] of secondaryUrls) {
+        try {
+          const r = await fetch(checkUrl, {
+            method: 'GET',
+            redirect: 'manual',
+            signal: AbortSignal.timeout(12_000),
+            headers: {
+              Authorization: `Bearer ${rawToken}`,
+              Accept: 'application/json',
+            },
+          });
+          const bodyText = (await r.text()).slice(0, 65_536);
+          if (r.ok) {
+            const parsedList = bodyText ? (JSON.parse(bodyText) as unknown) : [];
+            const arr = Array.isArray(parsedList) ? parsedList : [];
+            const refs = arr
+              .map((item) =>
+                item && typeof item === 'object' ? String((item as Record<string, unknown>).ref || '') : '',
+              )
+              .filter(Boolean)
+              .slice(0, 20)
+              .map((ref) => redactServerText(ref).slice(0, 120));
+            secondaryResults[label] = {
+              httpStatus: r.status,
+              count: arr.length,
+              refs,
+              targetFound: label.includes('Kernels') ? refs.includes(KAGGLE_TARGET_ID) : undefined,
+            };
+            if (label === 'mineKernels' || label === 'profileKernels') {
+              base.authenticated = true;
+            }
+          } else {
+            let msg: string | null = null;
+            try {
+              const errObj = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+              if (typeof errObj.message === 'string') {
+                msg = redactServerText(errObj.message).slice(0, 160);
+              }
+            } catch {
+              msg = null;
+            }
+            secondaryResults[label] = { httpStatus: r.status, message: msg };
+          }
+        } catch (secErr) {
+          secondaryResults[label] = {
+            httpStatus: null,
+            message: redactServerText(secErr instanceof Error ? secErr.message : 'network_error').slice(0, 120),
+          };
+        }
+      }
+      base.secondaryReadChecks = secondaryResults;
+      return base;
+    } catch (err) {
+      base.errorCode = 'network_error';
+      base.failureMessage = redactServerText(err instanceof Error ? err.message : 'Erro de rede').slice(0, 200);
+      return base;
+    }
+  }
+
+  // Admin-protected strictly read-only Kaggle auth probe (zero secrets returned).
+  app.use('/api/kaggle-brain', requireAdmin);
+  app.get('/api/kaggle-brain/auth-check', async (_req: Request, res: Response) => {
+    const result = await probeKaggleNotebookReadOnly();
+    res.status(result.authenticated ? 200 : result.tokenPresent ? 502 : 503).json(result);
+  });
+
+  // In non-production dev preview, run one safe read-only probe inside server.ts
+  // (where AI Studio injects Secrets) and persist only non-secret status booleans.
+  if (!IS_PRODUCTION && process.env.KAGGLE_API_TOKEN?.trim()) {
+    probeKaggleNotebookReadOnly()
+      .then((result) => {
+        ensureSafeDirs();
+        fs.writeFileSync(KAGGLE_PROBE_PATH, JSON.stringify(result, null, 2) + '\n', {
+          mode: 0o600,
+          encoding: 'utf8',
+        });
+      })
+      .catch(() => {
+        // Ignore non-fatal probe persistence failure.
+      });
+  }
 
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.join(__dirname, 'dist'));
   if (isProd) {

@@ -123,3 +123,29 @@ Para destravar a execução real dentro de `claudiorobertomelo/notebook47bff6217
    ```bash
    python3 kaggle_brain/mission_checkpoint.py --brief
    ```
+
+---
+
+## F. Atualização — Teste seguro real de `KAGGLE_API_TOKEN` (somente leitura)
+
+- **Como o Google AI Studio disponibiliza Secrets:**
+  - O token **`KAGGLE_API_TOKEN`** **não** é injetado no shell de ferramentas de linha de comando (`os.environ` do bash não contém a variável).
+  - Ele é injetado **exclusivamente no runtime do servidor da aplicação (`server.ts`, `process.env.KAGGLE_API_TOKEN`)**.
+- **Ajustes seguros realizados no servidor (`server.ts` + `.env.example`):**
+  - `redactServerText()` agora também mascara `KAGGLE_API_TOKEN`, `KAGGLE_KEY` e padrões `KGAT_...`.
+  - Criada a rota **somente leitura e protegida por autenticação administrativa** `GET /api/kaggle-brain/auth-check` (sem login retorna `HTTP 401`), sem jamais retornar o valor do token.
+  - Executada uma verificação única **somente leitura** dentro do próprio `server.ts` ao reiniciar em modo de desenvolvimento, gravando apenas status booleanos em `.runtime/kaggle_auth_probe_status.json` (`mode 0o600`, `secretsExposed: false`).
+- **Resultado real confirmado (nenhuma alteração remota feita no Kaggle):**
+  - **Credencial acessível:** **Sim** (`tokenPresent: true`, formato moderno `KGAT_`, apenas no runtime de `server.ts`).
+  - **Autenticação confirmada:** **Sim (`authenticated: true`, `HTTP 200`)**:
+    - `GET /api/v1/kernels/list?group=profile` → **`HTTP 200`** (`count: 1`, ref: `claudiorobertomelo/eda-kaggle-worker-live-demo`).
+    - `GET /api/v1/kernels/list?user=claudiorobertomelo` → **`HTTP 200`** (`count: 1`, ref: `claudiorobertomelo/eda-kaggle-worker-live-demo`).
+    - `GET /api/v1/datasets/list?user=claudiorobertomelo` → **`HTTP 200`** (`count: 0`, nenhum dataset listado ainda).
+  - **Achado importante no notebook alvo:**
+    - `GET /api/v1/kernels/status?userName=claudiorobertomelo&kernelSlug=notebook47bff6217d` → **`HTTP 404 Not found`**.
+    - Motivos prováveis: o notebook `notebook47bff6217d` ainda é um rascunho sem versão salva/executada (a API v1 do Kaggle oculta rascunhos sem versão), tem slug ligeiramente diferente, ou está fora do escopo do token.
+  - **Descoberta técnica da API REST v1:** o parâmetro `mine=true` (usado na CLI) retorna `HTTP 400 Invalid field 'mine'` na REST direta; o correto é `group=profile`.
+- **Checkpoint incremental adicionado:** `ckpt-rev28-004-kaggle-auth-confirmada` (`status: in_progress`, `integrity: True`, SHA-256 `acb5a21927b22c5de44cf139511a412e8e06505b5000da0beba0d0f8c46c59a5`).
+- **Regressão local após ajuste em `server.ts`:** `gateway_bridge` `27/27` OK e `health_monitor` `13/13` OK; rota sem autenticação rejeitada com `HTTP 401`.
+- **Próximo passo aguardando confirmação do fundador (antes de qualquer alteração no Kaggle):** confirmar no Kaggle se `notebook47bff6217d` tem versão salva ou se o slug/notebook correto está diferente — nenhuma escrita remota será feita antes dessa confirmação.
+

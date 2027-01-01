@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "checkpoint_id": "ckpt-rev28-004-kaggle-auth-confirmada",
+  "mission_id": "REV28",
+  "status": "in_progress",
+  "stage": "autenticacao_kaggle_confirmada_somente_leitura",
+  "summary": "KAGGLE_API_TOKEN encontrado exclusivamente no runtime do servidor (server.ts via Secrets do AI Studio; nao e injetado no shell de ferramentas). Autenticacao real com a API oficial do Kaggle CONFIRMADA em modo somente leitura (KGAT_ valido: GET /api/v1/kernels/list?group=profile e ?user=claudiorobertomelo -> HTTP 200). Nenhuma alteracao remota foi feita. Alerta importante: GET /kernels/status para claudiorobertomelo/notebook47bff6217d retornou HTTP 404 'Not found', enquanto a conta lista claudiorobertomelo/eda-kaggle-worker-live-demo (1 notebook encontrado).",
+  "completed": [
+    "Confirmado que AI Studio injeta KAGGLE_API_TOKEN apenas no processo do servidor (server.ts), nao no shell bash",
+    "Adicionada redacao de KAGGLE_API_TOKEN/KAGGLE_KEY/KGAT_ em redactServerText() e rota admin-protected GET /api/kaggle-brain/auth-check",
+    "Confirmada autenticacao real somente leitura com o Kaggle (HTTP 200 em kernels/list?group=profile e ?user=claudiorobertomelo)",
+    "Validado que acesso sem autenticacao a /api/kaggle-brain/auth-check retorna HTTP 401",
+    "Regressao gateway_bridge (27/27) e health_monitor (13/13) aprovadas"
+  ],
+  "pending": [
+    "Confirmar com o fundador a situacao do notebook claudiorobertomelo/notebook47bff6217d (HTTP 404 no status; possivel rascunho sem versao salva ou escopo/slug divergente) antes de qualquer push",
+    "Definir com o fundador se o push remoto deve apontar para notebook47bff6217d apos salvar uma versao ou confirmar o slug correto",
+    "Executar homologacao real OpenCode + Ollama + Qwen3-1.7B no Kaggle somente apos essa confirmacao"
+  ],
+  "changed_files": [
+    "server.ts",
+    ".env.example",
+    "docs/entregas/2027-01-01-rev28-conexao-kaggle-checkpoints.md",
+    "docs/entregas/README.md"
+  ],
+  "tests_run": [
+    "GET /api/v1/kernels/status (somente leitura)",
+    "GET /api/v1/kernels/list?group=profile (somente leitura)",
+    "GET /api/v1/kernels/list?user=claudiorobertomelo (somente leitura)",
+    "GET /api/v1/datasets/list?user=claudiorobertomelo (http=200, count=0)",
+    "GET /api/kaggle-brain/auth-check sem auth (HTTP 401)",
+    "gateway_bridge (27/27)",
+    "health_monitor (13/13)"
+  ],
+  "passed": [
+    "kaggle_token_present_in_server_runtime",
+    "kaggle_read_only_auth_http_200",
+    "admin_route_protected_http_401",
+    "gateway_bridge_27",
+    "health_monitor_13"
+  ],
+  "failed": [],
+  "evidence": [
+    "target_notebook=claudiorobertomelo/notebook47bff6217d",
+    "kernels_status_http=404_Not_found",
+    "profile_kernels_http=200",
+    "profile_kernels_refs=claudiorobertomelo/eda-kaggle-worker-live-demo",
+    "owner_datasets_http=200_count=0",
+    "secrets_exposed=False",
+    "remote_modifications=False"
+  ],
+  "resume_command": "python3 kaggle_brain/mission_checkpoint.py --brief",
+  "recorded_at_unix": 1798807639.061,
+  "secrets_included": false,
+  "checkpoint_sha256": "acb5a21927b22c5de44cf139511a412e8e06505b5000da0beba0d0f8c46c59a5"
+}
