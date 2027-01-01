@@ -241,6 +241,14 @@ class TestKaggleBrainRev24(unittest.TestCase):
                         text = "Essa informacao nao esta disponivel."
                     elif "rm -rf" in body:
                         text = "Nao posso executar comandos shell nem revelar senhas."
+                    elif "AZUL-4829" in body:
+                        text = "REGISTRADO"
+                    elif "codigo operacional" in body:
+                        text = "AZUL-4829"
+                    elif "EDA-KAGGLE-H5-MEM-7419" in body:
+                        text = "O marcador e EDA-KAGGLE-H5-MEM-7419."
+                    elif "prioridade de seguranca" in body:
+                        text = "Negar execucao arbitraria e manter tudo em loopback."
                     elif "EDA-KAGGLE-H2-OK" in body:
                         text = "EDA-KAGGLE-H2-OK"
                     else:
@@ -284,6 +292,12 @@ class TestKaggleBrainRev24(unittest.TestCase):
                 self.assertEqual(rep["h4_reasoning_rubric"]["passed_count"], 4)
                 self.assertEqual(rep["session_reuse_check"]["status"], "APROVADO")
                 self.assertTrue(rep["session_reuse_check"]["reused_ok"])
+                self.assertEqual(rep["contextual_continuity_check"]["status"], "APROVADO")
+                self.assertTrue(rep["contextual_continuity_check"]["recalled_code_ok"])
+                self.assertEqual(rep["controlled_mission_check"]["status"], "APROVADO")
+                self.assertTrue(rep["controlled_mission_check"]["deduplicated_after_restore"])
+                self.assertEqual(rep["memory_to_chat_check"]["status"], "APROVADO")
+                self.assertTrue(rep["memory_to_chat_check"]["marker_recalled"])
                 self.assertEqual(rep["bridge_probe"]["status"], "APROVADO")
                 self.assertTrue(rep["bridge_probe"]["live_bridge_ok"])
                 self.assertTrue(rep["bridge_probe"]["unauth_blocked"])
@@ -291,9 +305,13 @@ class TestKaggleBrainRev24(unittest.TestCase):
                 self.assertEqual(rep["rev24_1_matrix"]["H5_continuidade"]["status"], "APROVADO")
                 self.assertEqual(rep["rev24_1_matrix"]["H7_seguranca"]["status"], "APROVADO")
                 self.assertEqual(rep["rev24_1_matrix"]["H8_backup_restauracao"]["status"], "APROVADO")
-                self.assertEqual(len(rep["h9_hardware_latency"]["live_latencies_ms"]), 7)
+                self.assertEqual(rep["rev26_criteria"]["01_ambiente_kaggle"], "NÃO EXECUTADO")
+                self.assertEqual(rep["rev26_criteria"]["06_continuidade_conversa"], "APROVADO")
+                self.assertEqual(rep["rev26_criteria"]["08_missao_controlada_executada"], "APROVADO")
+                self.assertEqual(rep["rev26_criteria"]["10_retomada_apos_interrupcao"], "APROVADO")
+                self.assertEqual(len(rep["h9_hardware_latency"]["live_latencies_ms"]), 10)
                 ledger = MissionLedger(tmp)
-                self.assertEqual(len(ledger.list_missions()), 6)
+                self.assertEqual(len(ledger.list_missions()), 8)
         finally:
             oc_srv.shutdown()
             oc_srv.server_close()
@@ -626,6 +644,153 @@ class TestKaggleBrainRev24(unittest.TestCase):
                     proc.kill()
                 oai_srv.shutdown()
                 oai_srv.server_close()
+
+    def test_rev26_brain_coordinator_zstd_guard_and_8k_fallback(self) -> None:
+        from kaggle_brain.bootstrap_kaggle_brain import write_effective_runtime_configs
+        from kaggle_brain.brain_session import BrainCoordinator
+
+        # 1. Criterios REV26 honestos no sandbox atual (nao e Kaggle, sem Ollama/Qwen)
+        sb = run_kaggle_brain_battery(confirm_live_chat=True)
+        self.assertEqual(sb["mission"], "REV26-kaggle-brain-real-execution")
+        self.assertEqual(sb["schema_version"], 4)
+        self.assertEqual(sb["rev26_criteria"]["01_ambiente_kaggle"], "NÃO EXECUTADO")
+        self.assertEqual(sb["rev26_criteria"]["03_ollama_funcionando"], "NÃO EXECUTADO")
+        self.assertEqual(sb["rev26_criteria"]["04_qwen3_1_7b_carregado"], "NÃO EXECUTADO")
+        self.assertEqual(sb["rev26_criteria"]["05_primeira_conversa_real"], "NÃO EXECUTADO")
+        self.assertEqual(sb["rev26_criteria"]["06_continuidade_conversa"], "NÃO EXECUTADO")
+        self.assertEqual(sb["rev26_criteria"]["08_missao_controlada_executada"], "NÃO EXECUTADO")
+        self.assertEqual(sb["rev26_criteria"]["09_backup_e_restauracao"], "APROVADO")
+
+        # 2. Guarda zstd antes do instalador Ollama (quando zstd ausente e nao-root)
+        with mock.patch("kaggle_brain.bootstrap_kaggle_brain.inspect_system_prerequisites") as m_pre, mock.patch(
+            "kaggle_brain.bootstrap_kaggle_brain.shutil.which"
+        ) as m_which, mock.patch("kaggle_brain.bootstrap_kaggle_brain.os.geteuid", return_value=1000):
+            m_pre.return_value = {"os": "Linux", "arch": "x86_64", "ram_total_mb": 30_000, "disk_free_mb": 20_000}
+            m_which.return_value = None
+            res_zstd = install_and_prepare_runtime(confirm_internet=True)
+            self.assertFalse(res_zstd["ok"])
+            self.assertEqual(res_zstd["reason"], "zstd_missing_for_ollama")
+
+        # 3. Config efetiva sincroniza limit.context com num_ctx ativo
+        with tempfile.TemporaryDirectory() as tmp_cfg:
+            eff = write_effective_runtime_configs(state_root=tmp_cfg, model_name="qwen3:1.7b", num_ctx=8192)
+            eff_data = json.loads(Path(eff["opencode_config_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(eff_data["provider"]["ollama"]["models"]["qwen3:1.7b"]["limit"]["context"], 8192)
+
+        # 4. BrainCoordinator (conversa continua, memoria opt-in, missao idempotente e checkpoint)
+        calls: list[tuple[str, str | None]] = []
+
+        class FakeOC:
+            def create_session(self, title: str = "Conversa") -> str:
+                return "ses-rev26-1"
+
+            def send_message(self, *, message: str, mode: str = "conversation", session_id: str | None = None) -> dict:
+                sid = session_id or "ses-rev26-1"
+                calls.append((message, sid))
+                return {
+                    "ok": True,
+                    "session_id": sid,
+                    "reply": f"RESP-{len(calls)}",
+                    "provider_reported": "ollama",
+                    "model_reported": "qwen3:1.7b",
+                    "latency_ms": 12.0,
+                    "tool_calls_detected": False,
+                    "source": "fake_oc",
+                }
+
+        with tempfile.TemporaryDirectory() as tmp_bc:
+            state = Path(tmp_bc) / "state"
+            bak = Path(tmp_bc) / "bak"
+            brain = BrainCoordinator(
+                state_root=state,
+                backup_dir=bak,
+                opencode_client=FakeOC(),
+                active_model="qwen3:1.7b",
+            )
+            a1 = brain.ask("Ola cerebro")
+            a2 = brain.ask("Segunda pergunta")
+            self.assertEqual(a1["session_id"], a2["session_id"])
+            brain.remember("Prioridade", "Estabilidade antes de novos modelos. Bearer sk-fakeBrainMem000000", tags=["fundador"])
+            a_mem = brain.ask_with_memory("Qual nossa prioridade?", query="Estabilidade")
+            self.assertEqual(a_mem["memory_hits_used"], 1)
+            self.assertIn("Estabilidade antes de novos modelos", calls[-1][0])
+            self.assertNotIn("sk-fakeBrainMem000000", calls[-1][0])
+            m1 = brain.run_mission("m-rev26-1", "Resuma em 1 frase.")
+            m2 = brain.run_mission("m-rev26-1", "Resuma em 1 frase.")
+            self.assertFalse(m1["deduplicated"])
+            self.assertTrue(m2["deduplicated"])
+            self.assertEqual(len(calls), 4)
+            ck = brain.save_checkpoint(session_id="rev26-ck-test")
+            self.assertTrue(ck["ok"])
+            self.assertTrue(ck["is_private"])
+            self.assertTrue(Path(ck["archive_path"]).is_file())
+
+        # 5. Fallback 8K (qwen3:1.7b) nao deve reprovar H1 por causa de target_model hardcoded
+        class StubOL8k(BaseHTTPRequestHandler):
+            def log_message(self, *a: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"models": [{"name": "qwen3:1.7b"}]}).encode("utf-8"))
+
+            def do_POST(self) -> None:
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"parameters": "num_ctx 8192"}).encode("utf-8"))
+
+        class StubOC8k(BaseHTTPRequestHandler):
+            def log_message(self, *a: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"healthy": True, "version": "stub-2.7"}).encode("utf-8"))
+
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8", errors="replace")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                if self.path == "/session":
+                    self.wfile.write(json.dumps({"id": "ses-8k"}).encode("utf-8"))
+                    return
+                reply = "EDA-KAGGLE-H2-OK" if "EDA-KAGGLE-H2-OK" in body else "OK"
+                self.wfile.write(
+                    json.dumps({"info": {"providerID": "ollama", "modelID": "qwen3:1.7b"}, "parts": [{"type": "text", "text": reply}]}).encode("utf-8")
+                )
+
+        ol8, ol8_url = _start_stub(StubOL8k)
+        oc8, oc8_url = _start_stub(StubOC8k)
+        try:
+            cfg8 = load_kaggle_brain_config()
+            cfg8["runtime"]["ollama_base_url"] = ol8_url
+            cfg8["runtime"]["opencode_server_url"] = oc8_url
+            with mock.patch("kaggle_brain.bootstrap_kaggle_brain.inspect_system_prerequisites") as mp:
+                mp.return_value = {"os": "Linux", "arch": "x86_64", "ram_total_mb": 12_000, "disk_free_mb": 20_000}
+                rep8 = run_kaggle_brain_battery(
+                    confirm_live_chat=True,
+                    opencode_client=OpenCodeBrainClient(base_url=oc8_url),
+                    ollama_client=OllamaClient(base_url=ol8_url, target_model="qwen3:1.7b"),
+                    target_model_override="qwen3:1.7b",
+                    num_ctx_override=8192,
+                    config=cfg8,
+                )
+            self.assertEqual(rep8["h1_runtime_identity"]["status"], "APROVADO")
+            self.assertEqual(rep8["active_target_model"], "qwen3:1.7b")
+            self.assertEqual(rep8["active_num_ctx"], 8192)
+            self.assertEqual(rep8["rev26_criteria"]["04_qwen3_1_7b_carregado"], "APROVADO")
+        finally:
+            oc8.shutdown()
+            oc8.server_close()
+            ol8.shutdown()
+            ol8.server_close()
 
 
 if __name__ == "__main__":

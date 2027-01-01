@@ -1,16 +1,17 @@
-# Kaggle Brain — Runtime Real da Empresa Digital Autônoma (REV24 / REV24.1 / REV25)
+# Kaggle Brain — Runtime Real da Empresa Digital Autônoma (REV24–REV26)
 
 Pacote executável que transforma o notebook Kaggle existente **`claudiorobertomelo/notebook47bff6217d`** (sem criar outro notebook!) no ambiente real do cérebro **OpenCode + Ollama + Qwen3-1.7B**, reaproveitando os módulos oficiais `brain/`, `gateway_bridge/` e `kaggle_worker/src/kaggle_worker/session_backup.py`.
 
 ## Módulos principais
 
+- `brain_session.py`: interface interativa **`BrainCoordinator`** para o fundador conversar com continuidade (`ask()`), registrar/recuperar memória (`remember()`, `recall()`, `ask_with_memory()`), executar missões idempotentes (`run_mission()`), checar saúde (`health()`) e salvar checkpoint SHA-256 (`save_checkpoint()`).
 - `kaggle_access.py`: verificação segura de credenciais (apenas booleanos) e cliente de leitura da API oficial Kaggle v1 fixado em `claudiorobertomelo/notebook47bff6217d`.
-- `opencode_v2_client.py`: cliente REST real validado contra **`opencode v2.7.0`** (`/api/info`, `/api/config`, `/api/mcp`, `/api/session`, `/prompt` e polling `/message`), com auditoria de override/`"ask"` e rejeição de respostas HTML.
-- `runtime_health.py`: monitor read-only de saúde dos serviços, pacote de contexto delimitado/sanitizado com detecção de prompt injection, validador fail-closed de manifestos MCP e blueprint futuro multi-modelo (`local_only`, externos desabilitados).
-- `bootstrap_kaggle_brain.py`: detecção de hardware/GPU VRAM e `~/.opencode/bin`, seleção adaptativa (`32K` ou fallback seguro `8K` sem tocar nos arquivos protegidos), inicialização do `opencode serve` em `opencode_workdir` isolado, logs sanitizados, processos destacados e instalação idempotente (`--no-modify-path`).
+- `opencode_v2_client.py`: cliente REST real validado contra **`opencode v2.7.0`** (`/api/info`, `/api/config`, `/api/mcp`, `/api/session`, `/prompt` e polling `/message`), com `expected_model` configurável, timeout `120 s` e auditoria de override/`"ask"`.
+- `runtime_health.py`: monitor read-only de saúde dos serviços, pacote de contexto delimitado/sanitizado (lendo `"preview"` corretamente com detecção de prompt injection), validador fail-closed de manifestos MCP e blueprint futuro multi-modelo (`local_only`, externos desabilitados).
+- `bootstrap_kaggle_brain.py`: detecção de hardware/GPU VRAM e `~/.opencode/bin`, checagem/instalação de `zstd` antes do Ollama, seleção adaptativa (`32K` ou fallback seguro `8K` com `limit.context` sincronizado), inicialização do `opencode serve` em `opencode_workdir` isolado e logs sanitizados.
 - `persistence.py`: backup `.tar.gz` + manifesto SHA-256, `MissionLedger` idempotente, preparação de bundle para **Dataset privado** (`isPrivate: true`) e sincronização opcional via CLI oficial `kaggle`.
 - `bridge.py`: ponte privada e autenticada Gemini ↔ Cérebro (Bearer em tempo constante, HMAC-SHA256 anti-replay opcional, separação `conversation`/`planning`/`execution_proposal`, bloqueio de segredos no payload) e fila assíncrona privada `inbox/outbox` JSONL.
-- `homologation_battery.py` e `run_kaggle_brain_cell.py`: bateria H1–H9 (`REV25-kaggle-brain-homologation-battery`, `schema_version: 3`) com `rev24_1_matrix`, `rev25_evolution`, `RUNTIME_HEALTH`, reutilização de sessão, probe da ponte e célula única de execução.
+- `homologation_battery.py` e `run_kaggle_brain_cell.py`: bateria H1–H9 + matriz **`rev26_criteria`** (11 critérios honestos, continuidade em 2 turnos, missão controlada + restore/dedup, memória→chat e objeto global `brain`).
 
 ## Preservação do projeto oficial
 
@@ -29,8 +30,9 @@ Pacote executável que transforma o notebook Kaggle existente **`claudiorobertom
    ENABLE_START_SERVICES = True
    ENABLE_LIVE_CHAT = True
    ENABLE_PRIVATE_DATASET_SYNC = False  # True se Kaggle Secrets estiver configurado
-   SESSION_ID = "kaggle-brain-rev25-001"
+   SESSION_ID = "kaggle-brain-rev26-001"
    exec(open("/kaggle/working/eda_repo/kaggle_brain/run_kaggle_brain_cell.py").read())
+   print(brain.ask("Olá! Resuma em 2 frases seu papel na Empresa Digital Autônoma."))
    ```
 
 ## Persistência privada e recuperação entre sessões

@@ -1,4 +1,4 @@
-"""Celula unica REV24.1 para executar o cerebro real no notebook existente do Kaggle:
+"""Celula unica REV26 para executar o cerebro real no notebook existente do Kaggle:
     claudiorobertomelo/notebook47bff6217d
 
 Nao cria outro notebook. Preserva seguranca (loopback 127.0.0.1, zero tuneis
@@ -10,12 +10,16 @@ Uso dentro do notebook Kaggle (com Internet ON quando for instalar/baixar Qwen):
     ENABLE_START_SERVICES = True
     ENABLE_LIVE_CHAT = True
     ENABLE_PRIVATE_DATASET_SYNC = False  # mude para True se credenciais Kaggle estiverem no ambiente seguro
-    SESSION_ID = "kaggle-brain-rev24-1-001"
+    SESSION_ID = "kaggle-brain-rev26-001"
     exec(open('/kaggle/working/eda_repo/kaggle_brain/run_kaggle_brain_cell.py').read())
+
+Ao final, conversa real imediata disponivel no objeto global `brain`:
+    print(brain.ask("Ola! Qual e o seu papel na Empresa Digital Autonoma?"))
 """
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -31,6 +35,7 @@ from kaggle_brain.bootstrap_kaggle_brain import (  # noqa: E402
     select_runtime_profile,
     start_loopback_services,
 )
+from kaggle_brain.brain_session import BrainCoordinator  # noqa: E402
 from kaggle_brain.homologation_battery import run_kaggle_brain_battery  # noqa: E402
 from kaggle_brain.kaggle_access import inspect_kaggle_credentials  # noqa: E402
 from kaggle_brain.persistence import (  # noqa: E402
@@ -40,13 +45,14 @@ from kaggle_brain.persistence import (  # noqa: E402
     save_environment_manifest,
     sync_backup_to_private_dataset,
 )
+from kaggle_brain.runtime_health import collect_runtime_health  # noqa: E402
 
 # Flags explicitas de controle na execucao interativa do notebook
 ENABLE_INTERNET_INSTALL = globals().get("ENABLE_INTERNET_INSTALL", False)
 ENABLE_START_SERVICES = globals().get("ENABLE_START_SERVICES", False)
 ENABLE_LIVE_CHAT = globals().get("ENABLE_LIVE_CHAT", False)
 ENABLE_PRIVATE_DATASET_SYNC = globals().get("ENABLE_PRIVATE_DATASET_SYNC", False)
-SESSION_ID = globals().get("SESSION_ID", "kaggle-brain-rev24-1-session-001")
+SESSION_ID = globals().get("SESSION_ID", "kaggle-brain-rev26-001")
 PRIVATE_DATASET_SLUG = globals().get("PRIVATE_DATASET_SLUG", "eda-brain-private-state")
 
 cfg = load_kaggle_brain_config()
@@ -75,7 +81,7 @@ print("ENV_SNAPSHOT:", json.dumps({
     "kaggle_creds_configured": inspect_kaggle_credentials()["configured"],
 }, ensure_ascii=False))
 
-# 3. Instalacao idempotente (somente quando autorizado)
+# 3. Instalacao idempotente (somente quando autorizado; inclui zstd para Ollama)
 if ENABLE_INTERNET_INSTALL:
     inst = install_and_prepare_runtime(confirm_internet=True, config=cfg)
     print("INSTALL:", json.dumps(inst, ensure_ascii=False))
@@ -101,29 +107,37 @@ if ENABLE_START_SERVICES:
         )
     print("START:", json.dumps(active_start, ensure_ascii=False))
 
-# 5. Bateria H1-H9 (honesta: inclui reutilizacao de sessao e teste da ponte privada autenticada)
+active_model = (active_start or {}).get("active_model") or profile["model_name"]
+active_num_ctx = (active_start or {}).get("active_num_ctx") or profile["num_ctx"]
+session_oc_pw = os.environ.get("OPENCODE_SERVER_PASSWORD") or None
+
+# 5. Bateria H1-H9 + 11 criterios REV26 (respeita modelo ativo em 32K ou fallback 8K)
 evidence_path = state_root / "artifacts" / f"{SESSION_ID}_h1_h9_evidence.json"
 battery = run_kaggle_brain_battery(
     confirm_live_chat=bool(ENABLE_LIVE_CHAT),
     state_root=state_root,
     output_path=evidence_path,
+    target_model_override=active_model,
+    num_ctx_override=active_num_ctx,
+    opencode_password=session_oc_pw,
     config=cfg,
 )
 print("BATTERY_SUMMARY:", json.dumps({
+    "rev26_criteria": battery.get("rev26_criteria"),
     "rev24_1_matrix": {k: v.get("status") for k, v in battery.get("rev24_1_matrix", {}).items()},
     "live_blocked_reason": battery.get("live_blocked_reason"),
+    "active_target_model": battery.get("active_target_model"),
     "bridge_probe_status": battery.get("bridge_probe", {}).get("status"),
     "bridge_live_tested": battery.get("bridge_probe", {}).get("live_bridge_tested"),
-}, ensure_ascii=False))
-
-from kaggle_brain.runtime_health import collect_runtime_health  # noqa: E402
+}, ensure_ascii=False, indent=2))
 
 if ENABLE_START_SERVICES:
     rh = collect_runtime_health(
         ollama_url=cfg["runtime"]["ollama_base_url"],
         opencode_url=cfg["runtime"]["opencode_server_url"],
+        opencode_password=session_oc_pw,
         state_root=state_root,
-        target_model=(active_start or {}).get("active_model") or profile["model_name"],
+        target_model=active_model,
     )
     print("RUNTIME_HEALTH:", json.dumps(rh, ensure_ascii=False))
 
@@ -132,7 +146,7 @@ backup_info = checkpoint_and_backup(
     session_id=SESSION_ID,
     state_root=state_root,
     backup_dir=backup_dir,
-    notes="Auto-backup pos-bateria REV25",
+    notes="Auto-backup pos-bateria REV26",
 )
 bundle_info = prepare_private_dataset_bundle(
     archive_path=backup_info["archive_path"],
@@ -145,7 +159,7 @@ sync_info = {"synced": False, "reason": "sync_flag_disabled"}
 if ENABLE_PRIVATE_DATASET_SYNC:
     sync_info = sync_backup_to_private_dataset(
         bundle=bundle_info,
-        version_message=f"REV24.1 verified backup {SESSION_ID}",
+        version_message=f"REV26 verified backup {SESSION_ID}",
     )
 print("BACKUP_AND_PERSISTENCE:", json.dumps({
     "archive_path": backup_info.get("archive_path"),
@@ -155,3 +169,20 @@ print("BACKUP_AND_PERSISTENCE:", json.dumps({
     "sync_status": sync_info,
     "evidence_file": str(evidence_path),
 }, ensure_ascii=False))
+
+# 7. Expoe o objeto global `brain` para conversa real imediata no notebook
+brain = BrainCoordinator(
+    state_root=state_root,
+    backup_dir=backup_dir,
+    opencode_url=cfg["runtime"]["opencode_server_url"],
+    ollama_url=cfg["runtime"]["ollama_base_url"],
+    opencode_password=session_oc_pw,
+    active_model=active_model,
+    private_dataset_slug=PRIVATE_DATASET_SLUG,
+    config=cfg,
+)
+print(
+    "BRAIN_READY: use brain.ask('...'), brain.remember('titulo', 'texto'), "
+    "brain.ask_with_memory('...'), brain.run_mission('id', '...'), brain.health() "
+    "ou brain.save_checkpoint()."
+)

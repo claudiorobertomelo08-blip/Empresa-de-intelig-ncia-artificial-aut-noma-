@@ -152,6 +152,12 @@ def write_effective_runtime_configs(
     base_oc_path = _REPO_ROOT / cfg["paths"]["opencode_config_path"]
     oc_data = json.loads(base_oc_path.read_text(encoding="utf-8"))
     oc_data["model"] = f"ollama/{model_name}"
+    try:
+        models_map = oc_data.get("provider", {}).get("ollama", {}).get("models", {})
+        if isinstance(models_map, dict) and isinstance(models_map.get(model_name), dict):
+            models_map[model_name].setdefault("limit", {})["context"] = int(num_ctx)
+    except (AttributeError, TypeError):
+        pass
 
     out_dir = Path(state_root).resolve() / "runtime_configs"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -375,6 +381,21 @@ def install_and_prepare_runtime(
     actions: list[str] = []
     _ensure_extra_bin_paths()
     if not shutil.which("ollama"):
+        if not shutil.which("zstd"):
+            apt_bin = shutil.which("apt-get")
+            is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+            if apt_bin and is_root:
+                _run_cmd([apt_bin, "update", "-qq"])
+                _run_cmd([apt_bin, "install", "-y", "-qq", "zstd"])
+                actions.append("installed_zstd_prerequisite")
+            else:
+                return {
+                    "ok": False,
+                    "reason": "zstd_missing_for_ollama",
+                    "detail": "Instalador oficial do Ollama exige zstd para descompactar pacotes .tar.zst.",
+                    "actions": actions,
+                    "snapshot": snapshot,
+                }
         _run_cmd(["bash", "-c", "curl -fsSL https://ollama.com/install.sh | sh"])
         _ensure_extra_bin_paths()
         actions.append("installed_ollama")
@@ -425,7 +446,9 @@ def start_loopback_services(
     active_ctx = int(num_ctx_override or rt["declared_num_ctx"])
     env = dict(os.environ)
     env["OLLAMA_HOST"] = "127.0.0.1:11434"
+    env["OLLAMA_MODEL"] = active_model
     env["OLLAMA_KV_CACHE_TYPE"] = str(rt.get("kv_cache_type") or "q8_0")
+    os.environ["OLLAMA_MODEL"] = active_model
 
     log_dir: Path | None = None
     eff_oc_cfg = str((_REPO_ROOT / cfg["paths"]["opencode_config_path"]).resolve())
@@ -491,7 +514,7 @@ def start_loopback_services(
         oc_workdir = Path(tempfile.gettempdir()) / "eda_opencode_isolated_workdir"
     oc_workdir.mkdir(parents=True, exist_ok=True)
 
-    oc_v2 = OpenCodeV2Client(base_url=oc_url, password=pw)
+    oc_v2 = OpenCodeV2Client(base_url=oc_url, password=pw, expected_model=active_model)
     if not oc_v2.check_health(timeout_seconds=2.0).get("healthy"):
         oc_fh = oc_log.open("a", encoding="utf-8") if oc_log else subprocess.DEVNULL
         try:

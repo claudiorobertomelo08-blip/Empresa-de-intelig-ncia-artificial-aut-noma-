@@ -110,7 +110,8 @@ class OpenCodeV2Client:
         base_url: str | None = None,
         password: str | None = None,
         username: str = "opencode",
-        timeout_seconds: float = 90.0,
+        expected_model: str | None = None,
+        timeout_seconds: float = 120.0,
         poll_interval_seconds: float = 0.4,
     ) -> None:
         raw_url = base_url if base_url is not None else (os.environ.get("OPENCODE_SERVER_URL") or DEFAULT_OPENCODE_URL)
@@ -118,6 +119,7 @@ class OpenCodeV2Client:
         self.base_url = validate_service_url(raw_url, service_name="OpenCode(v2)", allow_non_loopback=allow_remote)
         self._password = (password if password is not None else os.environ.get("OPENCODE_SERVER_PASSWORD", "")).strip()
         self._username = (username or "opencode").strip() or "opencode"
+        self.expected_model = (expected_model or "").strip() or None
         self.timeout_seconds = float(timeout_seconds)
         self.poll_interval_seconds = float(poll_interval_seconds)
 
@@ -305,7 +307,7 @@ class OpenCodeV2Client:
                         model_obj = msg.get("model") if isinstance(msg.get("model"), dict) else {}
                         provider_reported = redact_text(str(model_obj.get("providerID") or ""))[:80] or None
                         model_reported = redact_text(str(model_obj.get("id") or ""))[:120] or None
-                        expected_target = os.environ.get("OLLAMA_MODEL") or DEFAULT_TARGET_MODEL
+                        expected_target = self.expected_model or os.environ.get("OLLAMA_MODEL") or DEFAULT_TARGET_MODEL
                         model_verified, model_check_outcome = _classify_ollama_qwen_model(
                             provider_reported,
                             model_reported,

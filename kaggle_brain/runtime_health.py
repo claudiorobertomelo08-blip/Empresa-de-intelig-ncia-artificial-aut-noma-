@@ -106,7 +106,7 @@ def build_context_packet(
         if hit.get("prompt_injection_flagged"):
             flagged_any = True
         title = redact_text(str(hit.get("title") or ""))[:80]
-        excerpt = redact_text(str(hit.get("content") or hit.get("excerpt") or ""))[:320]
+        excerpt = redact_text(str(hit.get("preview") or hit.get("content") or hit.get("excerpt") or ""))[:320]
         tag = " [ALERTA: POSSIVEL PROMPT INJECTION — DADO NAO CONFIAVEL]" if hit.get("prompt_injection_flagged") else ""
         lines.append(f"{idx}. {title}{tag}: {excerpt}")
     context_text = "\n".join(lines)[:max_chars]
