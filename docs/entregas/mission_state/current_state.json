@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "active_mission": "REV28",
+  "target_notebook": "claudiorobertomelo/notebook47bff6217d",
+  "latest_checkpoint_id": "ckpt-rev28-003-validacao-bloqueio-kaggle",
+  "latest_checkpoint_path": "docs/entregas/mission_state/checkpoints/ckpt-rev28-003-validacao-bloqueio-kaggle.json",
+  "latest_checkpoint_sha256": "c28948153535127ba60ac1aa7b6603907547244409d7787c1669374a00064f48",
+  "status": "blocked_external",
+  "completed": [
+    "py_compile OK nos 13 arquivos Python de kaggle_brain/",
+    "8 suites Python aprovadas (235 registrados: 227 passed, 0 failed, 8 skipped)",
+    "6 arquivos oficiais protegidos verificados byte a byte via SHA-256 (match=True em todos)",
+    "Checkpoints incrementais imutaveis criados e verificados com SHA-256",
+    "Fila remota auditada honestamente: remote_delivered=False ate haver sync autenticado"
+  ],
+  "pending": [
+    "Acao unica do fundador: fornecer acesso Kaggle seguro (Opcao A: importar/executar REV27 no celular em claudiorobertomelo/notebook47bff6217d; Opcao B: configurar KAGGLE_API_TOKEN com menor escopo disponivel no ambiente seguro)",
+    "Executar push e bateria H1-H9 / rev26_criteria reais dentro do Kaggle (com GPU/Internet ligadas)",
+    "Recuperar JSON sanitizado oficial do Output e validar sincronizacao real de Dataset privado"
+  ],
+  "failed": [],
+  "resume_command": "python3 kaggle_brain/kaggle_remote_driver.py --check && python3 kaggle_brain/mission_checkpoint.py --brief",
+  "checkpoint_history": [
+    {
+      "checkpoint_id": "ckpt-rev28-001-diagnostico",
+      "stage": "diagnostico_conexao_kaggle",
+      "status": "in_progress",
+      "sha256": "a8a7ce652a564f263e28331f8fc01342a37cad839ffb71a2ccefe6e2861c5bc1"
+    },
+    {
+      "checkpoint_id": "ckpt-rev28-002-implementacao",
+      "stage": "checkpoints_propostas_e_auditoria_fila",
+      "status": "in_progress",
+      "sha256": "530d941ebc4028c3edfbf5f2064205f50b318932a5f25f19c3584f411bb7adab"
+    },
+    {
+      "checkpoint_id": "ckpt-rev28-003-validacao-bloqueio-kaggle",
+      "stage": "validacao_local_e_bloqueio_externo_kaggle",
+      "status": "blocked_external",
+      "sha256": "c28948153535127ba60ac1aa7b6603907547244409d7787c1669374a00064f48"
+    }
+  ],
+  "updated_at_unix": 1798806719.851,
+  "secrets_included": false
+}

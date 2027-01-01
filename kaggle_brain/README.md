@@ -1,11 +1,12 @@
-# Kaggle Brain — Runtime Real da Empresa Digital Autônoma (REV24–REV27)
+# Kaggle Brain — Runtime Real da Empresa Digital Autônoma (REV24–REV28)
 
 Pacote executável que transforma o notebook Kaggle existente **`claudiorobertomelo/notebook47bff6217d`** (sem criar outro notebook!) no ambiente real do cérebro **OpenCode + Ollama + Qwen3-1.7B**, reaproveitando os módulos oficiais `brain/`, `gateway_bridge/` e `kaggle_worker/src/kaggle_worker/session_backup.py`.
 
 ## Módulos principais
 
 - `notebooks/eda_kaggle_brain_rev27.ipynb` e `notebooks/kernel-metadata.rev27.json`: notebook completo de 6 células pronto para importar/enviar ao **`claudiorobertomelo/notebook47bff6217d`** (`is_private: true`, `enable_internet: true`, `enable_gpu: true`).
-- `kaggle_remote_driver.py`: driver remoto oficial sem túneis públicos (`--check`, `--push-and-run [--gpu] [--wait]`, `--pull-evidence`, `--enqueue-mission` validado em `session_state/missions/inbox.jsonl`).
+- `kaggle_remote_driver.py`: driver remoto oficial sem túneis públicos (`--check` com aviso honesto de escopo `KGAT_` vs `kaggle.json`, `--push-and-run [--gpu] [--wait]`, `--pull-evidence`, `--enqueue-mission` local com `remote_delivered: false` e `--stage-mission-dataset` para preparar bundle privado `isPrivate: true`). **Nota:** a fila `inbox/outbox` **não** sincroniza automaticamente entre AI Studio e Kaggle sem credencial Kaggle autenticada + upload de Dataset privado.
+- `mission_checkpoint.py`: checkpoints incrementais imutáveis com redação automática de segredos e SHA-256 em `docs/entregas/mission_state/` (`current_state.json` + `checkpoints/*.json`). Use `python3 kaggle_brain/mission_checkpoint.py --brief` para retomar uma missão em nova sessão.
 - `brain_session.py`: interface interativa **`BrainCoordinator`** para o fundador conversar com continuidade (`ask()`), registrar/recuperar memória (`remember()`, `recall()`, `ask_with_memory()`), executar missões idempotentes (`run_mission()`), checar saúde (`health()`) e salvar checkpoint SHA-256 (`save_checkpoint()`).
 - `kaggle_access.py`: verificação segura de credenciais (booleanos), leitura e push oficial (`POST /api/v1/kernels/push`) fixados em `claudiorobertomelo/notebook47bff6217d` (`isPrivate=True` obrigatório) e download seguro de evidência `.json`.
 - `opencode_v2_client.py`: cliente REST real validado contra **`opencode v2.7.0`** (`/api/info`, `/api/config`, `/api/mcp`, `/api/session`, `/prompt` e polling `/message`), com `expected_model` configurável, timeout `120 s` e auditoria de override/`"ask"`.

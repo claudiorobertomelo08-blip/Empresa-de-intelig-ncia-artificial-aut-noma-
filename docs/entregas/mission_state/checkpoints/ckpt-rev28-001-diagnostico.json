@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "checkpoint_id": "ckpt-rev28-001-diagnostico",
+  "mission_id": "REV28",
+  "status": "in_progress",
+  "stage": "diagnostico_conexao_kaggle",
+  "summary": "Verificacao real sem segredos: nenhuma credencial Kaggle presente no ambiente (KAGGLE_API_TOKEN, KAGGLE_USERNAME, KAGGLE_KEY, KAGGLE_CONFIG_DIR e kaggle.json ausentes; CLI kaggle e .git ausentes). Endpoint oficial www.kaggle.com/api/v1/kernels/status retornou HTTP 401 (alcancavel, exige autenticacao). Identificado que a fila inbox/outbox da REV27 era apenas local em cada lado e que tokens legados kaggle.json tem acesso amplo a conta inteira.",
+  "completed": [
+    "Auditoria booleana de credenciais e CLI Kaggle (zero segredos lidos ou impressos)",
+    "Teste HTTP ao endpoint oficial Kaggle (HTTP 401 em www.kaggle.com, HTTP 404 em api.kaggle.com)",
+    "Pesquisa oficial de escopo de tokens KGAT_ vs kaggle.json e limites de sessao Kaggle",
+    "Auditoria critica da fila inbox/outbox da REV27 (confirmado: apenas local, sem sync automatico)"
+  ],
+  "pending": [
+    "Implementar checkpoints continuos e registro de melhorias",
+    "Validar suites e gerar relatorio REV28",
+    "Estabelecer conexao autenticada ao notebook existente claudiorobertomelo/notebook47bff6217d"
+  ],
+  "changed_files": [],
+  "tests_run": [],
+  "passed": [
+    "alcancabilidade_kaggle_api_http_401"
+  ],
+  "failed": [],
+  "evidence": [
+    "target_notebook=claudiorobertomelo/notebook47bff6217d",
+    "www.kaggle.com/api/v1/kernels/status=HTTP_401",
+    "api.kaggle.com/api/v1/kernels/status=HTTP_404",
+    "credentials_configured=False"
+  ],
+  "resume_command": "python3 kaggle_brain/kaggle_remote_driver.py --check",
+  "recorded_at_unix": 1798806719.848,
+  "secrets_included": false,
+  "checkpoint_sha256": "a8a7ce652a564f263e28331f8fc01342a37cad839ffb71a2ccefe6e2861c5bc1"
+}

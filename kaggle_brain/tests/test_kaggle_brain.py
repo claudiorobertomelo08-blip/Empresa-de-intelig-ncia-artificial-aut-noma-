@@ -875,6 +875,100 @@ class TestKaggleBrainRev24(unittest.TestCase):
             self.assertTrue(inbox.is_file())
             self.assertIn("rev27-q-1", inbox.read_text(encoding="utf-8"))
 
+    def test_rev28_mission_checkpoint_and_honest_remote_queue(self) -> None:
+        from kaggle_brain.kaggle_remote_driver import (
+            check_remote_readiness,
+            main as driver_main,
+            stage_mission_queue_bundle,
+        )
+        from kaggle_brain.mission_checkpoint import (
+            load_current_state,
+            record_checkpoint,
+            render_resume_brief,
+            verify_checkpoint_integrity,
+        )
+
+        # 1. Checkpoint incremental imutavel + redacao automatica + integridade SHA-256
+        fake_bearer = "Bearer " + "tok_example_0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp_state:
+            c1 = record_checkpoint(
+                checkpoint_id="ckpt-test-001",
+                mission_id="REV28",
+                stage="diagnostico",
+                summary=f"Teste de redacao com {fake_bearer}",
+                completed=["leitura"],
+                pending=["execucao_kaggle"],
+                changed_files=["kaggle_brain/mission_checkpoint.py"],
+                tests_run=["test_kaggle_brain"],
+                passed=["diagnostico"],
+                failed=[],
+                evidence=["sha256:abc"],
+                resume_command="python3 kaggle_brain/mission_checkpoint.py --brief",
+                status="in_progress",
+                state_dir=tmp_state,
+            )
+            self.assertNotIn("tok_example_0123456789abcdef", json.dumps(c1))
+            ckpt_file = Path(tmp_state) / "checkpoints" / "ckpt-test-001.json"
+            self.assertTrue(ckpt_file.is_file())
+            self.assertTrue(verify_checkpoint_integrity(ckpt_file))
+
+            c2 = record_checkpoint(
+                checkpoint_id="ckpt-test-002",
+                mission_id="REV28",
+                stage="bloqueio",
+                summary="Credencial Kaggle ausente.",
+                completed=["leitura", "checkpoints"],
+                pending=["execucao_kaggle"],
+                status="blocked_external",
+                state_dir=tmp_state,
+            )
+            self.assertEqual(c2["status"], "blocked_external")
+            cur = load_current_state(tmp_state)
+            self.assertTrue(cur["exists"])
+            self.assertEqual(cur["latest_checkpoint_id"], "ckpt-test-002")
+            self.assertEqual(len(cur["checkpoint_history"]), 2)
+            brief = render_resume_brief(tmp_state)
+            self.assertIn("REV28", brief)
+            self.assertIn("ckpt-test-002", brief)
+
+            # Adulteracao deve invalidar verify_checkpoint_integrity
+            tampered = json.loads(ckpt_file.read_text(encoding="utf-8"))
+            tampered["summary"] = "adulterado"
+            ckpt_file.write_text(json.dumps(tampered), encoding="utf-8")
+            self.assertFalse(verify_checkpoint_integrity(ckpt_file))
+
+        # 2. Auditoria honesta de sincronizacao remota e risco de escopo de token
+        rd = check_remote_readiness()
+        self.assertEqual(
+            rd["remote_queue_sync_status"],
+            "not_verified_requires_private_dataset_sync_and_kaggle_auth",
+        )
+        self.assertIn("KGAT_", rd["token_scope_warning"])
+
+        # 3. Staging de fila privada marca remote_delivered=False explicitamente
+        with tempfile.TemporaryDirectory() as tmp_q:
+            q_root = Path(tmp_q) / "state"
+            staging = Path(tmp_q) / "bundle"
+            rc_enq = driver_main([
+                "--enqueue-mission",
+                "Teste de fila privada REV28",
+                "--mission-id",
+                "rev28-q-1",
+                "--mode",
+                "planning",
+                "--state-root",
+                str(q_root),
+            ])
+            self.assertEqual(rc_enq, 0)
+            staged = stage_mission_queue_bundle(state_root=q_root, staging_dir=staging)
+            self.assertTrue(staged["ok"])
+            self.assertTrue(staged["is_private"])
+            self.assertFalse(staged["remote_delivered"])
+            meta = json.loads(Path(staged["metadata_path"]).read_text(encoding="utf-8"))
+            self.assertTrue(meta["isPrivate"])
+            self.assertTrue(Path(staged["staged_inbox_path"]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
+

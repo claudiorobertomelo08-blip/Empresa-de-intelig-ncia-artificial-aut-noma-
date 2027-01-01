@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "checkpoint_id": "ckpt-rev28-002-implementacao",
+  "mission_id": "REV28",
+  "status": "in_progress",
+  "stage": "checkpoints_propostas_e_auditoria_fila",
+  "summary": "Criado modulo kaggle_brain/mission_checkpoint.py para checkpoints incrementais imutaveis com redacao automatica e SHA-256 em docs/entregas/mission_state/. Registradas 6 propostas de melhoria em docs/entregas/PROPOSTAS_MELHORIAS.md sem alteracoes estruturais nao aprovadas. Atualizado kaggle_brain/kaggle_remote_driver.py para expor remote_queue_sync_status, aviso honesto de escopo de token (token_scope_warning) e --stage-mission-dataset privado com remote_delivered=False.",
+  "completed": [
+    "Criado kaggle_brain/mission_checkpoint.py (stdlib + redact_text oficial + SHA-256)",
+    "Criado docs/entregas/PROPOSTAS_MELHORIAS.md (6 problemas reais e alternativas $0)",
+    "Atualizado kaggle_brain/kaggle_remote_driver.py com auditoria honesta de fila e aviso KGAT_",
+    "Adicionado test_rev28_mission_checkpoint_and_honest_remote_queue em kaggle_brain/tests/test_kaggle_brain.py"
+  ],
+  "pending": [
+    "Executar e validar todas as 8 suites Python, py_compile, scan de segredos e SHA-256 protegidos",
+    "Publicar relatorio REV28 e linha 56 de docs/entregas/README.md",
+    "Conectar e executar bateria real no notebook existente claudiorobertomelo/notebook47bff6217d"
+  ],
+  "changed_files": [
+    "kaggle_brain/mission_checkpoint.py",
+    "kaggle_brain/kaggle_remote_driver.py",
+    "kaggle_brain/tests/test_kaggle_brain.py",
+    "docs/entregas/PROPOSTAS_MELHORIAS.md"
+  ],
+  "tests_run": [],
+  "passed": [],
+  "failed": [],
+  "evidence": [
+    "sha256:kaggle_brain/mission_checkpoint.py=21ecc290253df32160344f7d0d1afe075ed9afeb48f345ea9e96764e69e08953",
+    "sha256:kaggle_brain/kaggle_remote_driver.py=9c2c39d4b244cb85c9b5af522d8d8a4cba47440969a10f344dc2b89affd02c46",
+    "sha256:docs/entregas/PROPOSTAS_MELHORIAS.md=563d452a8979261cdc69cd6b1f582bc79e0f0ddfd79889daf8d50183d53b31eb"
+  ],
+  "resume_command": "python3 kaggle_brain/mission_checkpoint.py --brief",
+  "recorded_at_unix": 1798806719.85,
+  "secrets_included": false,
+  "checkpoint_sha256": "530d941ebc4028c3edfbf5f2064205f50b318932a5f25f19c3584f411bb7adab"
+}

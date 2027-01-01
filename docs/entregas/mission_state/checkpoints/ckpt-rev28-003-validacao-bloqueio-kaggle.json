@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "checkpoint_id": "ckpt-rev28-003-validacao-bloqueio-kaggle",
+  "mission_id": "REV28",
+  "status": "blocked_external",
+  "stage": "validacao_local_e_bloqueio_externo_kaggle",
+  "summary": "Validacao local concluida: py_compile OK (13 arquivos), 8 suites Python OK (235 testes registrados: 227 aprovados, 0 falhas, 8 skips esperados), 6 arquivos protegidos intactos byte a byte. Execucao remota real no notebook existente claudiorobertomelo/notebook47bff6217d permanece bloqueada exclusivamente por ausencia de credencial Kaggle autenticada neste ambiente. Nenhum teste local foi contado como execucao remota.",
+  "completed": [
+    "py_compile OK nos 13 arquivos Python de kaggle_brain/",
+    "8 suites Python aprovadas (235 registrados: 227 passed, 0 failed, 8 skipped)",
+    "6 arquivos oficiais protegidos verificados byte a byte via SHA-256 (match=True em todos)",
+    "Checkpoints incrementais imutaveis criados e verificados com SHA-256",
+    "Fila remota auditada honestamente: remote_delivered=False ate haver sync autenticado"
+  ],
+  "pending": [
+    "Acao unica do fundador: fornecer acesso Kaggle seguro (Opcao A: importar/executar REV27 no celular em claudiorobertomelo/notebook47bff6217d; Opcao B: configurar KAGGLE_API_TOKEN com menor escopo disponivel no ambiente seguro)",
+    "Executar push e bateria H1-H9 / rev26_criteria reais dentro do Kaggle (com GPU/Internet ligadas)",
+    "Recuperar JSON sanitizado oficial do Output e validar sincronizacao real de Dataset privado"
+  ],
+  "changed_files": [
+    "kaggle_brain/mission_checkpoint.py",
+    "kaggle_brain/kaggle_remote_driver.py",
+    "kaggle_brain/tests/test_kaggle_brain.py",
+    "kaggle_brain/README.md",
+    "docs/entregas/PROPOSTAS_MELHORIAS.md",
+    "docs/entregas/2027-01-01-rev28-conexao-kaggle-checkpoints.md",
+    "docs/entregas/README.md",
+    "docs/entregas/mission_state/current_state.json"
+  ],
+  "tests_run": [
+    "py_compile (13 arquivos kaggle_brain)",
+    "kaggle_brain (14/1 skip)",
+    "brain/lab (6)",
+    "brain (37)",
+    "health_monitor (13)",
+    "commerce (5)",
+    "gateway_bridge (27)",
+    "kaggle_worker (79/7 skips)",
+    "scripts/ci (54/0 skips)"
+  ],
+  "passed": [
+    "py_compile_13_arquivos",
+    "test_rev28_mission_checkpoint_and_honest_remote_queue",
+    "6_arquivos_protegidos_sha256_match"
+  ],
+  "failed": [],
+  "evidence": [
+    "ckpt-rev28-001-diagnostico",
+    "ckpt-rev28-002-implementacao",
+    "ckpt-rev28-003-validacao-bloqueio-kaggle",
+    "sha256:kaggle_brain/tests/test_kaggle_brain.py=036b40e8f923093ca392858d767ac8d8e58a0dc50cbe6ff0f7d5fb89588f7cd5"
+  ],
+  "resume_command": "python3 kaggle_brain/kaggle_remote_driver.py --check && python3 kaggle_brain/mission_checkpoint.py --brief",
+  "recorded_at_unix": 1798806719.851,
+  "secrets_included": false,
+  "checkpoint_sha256": "c28948153535127ba60ac1aa7b6603907547244409d7787c1669374a00064f48"
+}

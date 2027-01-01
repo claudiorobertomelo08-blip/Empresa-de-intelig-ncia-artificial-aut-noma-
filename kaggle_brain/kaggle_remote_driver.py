@@ -46,6 +46,11 @@ def check_remote_readiness() -> dict[str, Any]:
         "target_notebook": TARGET_KERNEL_ID,
         "credentials": creds,
         "api_access_verified": False,
+        "remote_queue_sync_status": "not_verified_requires_private_dataset_sync_and_kaggle_auth",
+        "token_scope_warning": (
+            "Tokens legados kaggle.json tem acesso amplo a conta inteira. "
+            "Prefira token KGAT_ com menor escopo disponivel; nao assuma restricao automatica a um unico notebook."
+        ),
         "kernel_status": None,
         "error_code": None,
     }
@@ -60,6 +65,46 @@ def check_remote_readiness() -> dict[str, Any]:
         out["error_code"] = exc.code
         out["detail"] = str(exc)
     return out
+
+
+def stage_mission_queue_bundle(
+    *,
+    state_root: str | Path,
+    staging_dir: str | Path,
+    kaggle_owner: str = "claudiorobertomelo",
+    dataset_slug: str = "eda-brain-private-state",
+) -> dict[str, Any]:
+    """Empacota inbox.jsonl validado com metadata privado (isPrivate=true).
+
+    IMPORTANTE: preparar este bundle NAO comprova entrega remota ao Kaggle.
+    A entrega remota exige upload autenticado (API/CLI) e leitura do Output real.
+    """
+    import shutil
+
+    q = FileMissionQueue(state_root)
+    if not q.inbox_path.is_file():
+        return {"ok": False, "reason": "inbox_empty", "remote_delivered": False}
+    stage = Path(staging_dir).resolve()
+    stage.mkdir(parents=True, exist_ok=True)
+    dst_inbox = stage / "inbox.jsonl"
+    shutil.copy2(q.inbox_path, dst_inbox)
+    meta = {
+        "title": "EDA Brain Private State Backup",
+        "id": f"{kaggle_owner}/{dataset_slug}",
+        "licenses": [{"name": "other"}],
+        "isPrivate": True,
+    }
+    meta_path = stage / "dataset-metadata.json"
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {
+        "ok": True,
+        "dataset_id": meta["id"],
+        "is_private": True,
+        "staged_inbox_path": str(dst_inbox),
+        "metadata_path": str(meta_path),
+        "remote_delivered": False,
+        "note": "Staged localmente; sincronizacao remota real requer credencial Kaggle autenticada.",
+    }
 
 
 def run_remote_push(
@@ -117,17 +162,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dataset-source", action="append", default=[], help="Dataset privado a anexar em /kaggle/input.")
     parser.add_argument("--pull-evidence", action="store_true", help="Baixa JSON sanitizado de evidencia do Output.")
     parser.add_argument("--evidence-file", default="kaggle-brain-rev27-001_h1_h9_evidence.json")
-    parser.add_argument("--enqueue-mission", default=None, help="Enfileira missao validada em state_root/inbox.jsonl.")
+    parser.add_argument("--enqueue-mission", default=None, help="Enfileira missao validada localmente em state_root/inbox.jsonl (nao sincroniza remotamente).")
+    parser.add_argument("--stage-mission-dataset", action="store_true", help="Prepara bundle privado (isPrivate=true) para envio manual/autenticado da fila.")
+    parser.add_argument("--staging-dir", default=str(_REPO_ROOT / ".kaggle_brain_local_backups" / "mission_inbox_bundle"))
     parser.add_argument("--state-root", default=str(_REPO_ROOT / ".kaggle_brain_local_state"))
-    parser.add_argument("--mission-id", default="rev27-remote-001")
+    parser.add_argument("--mission-id", default="rev28-remote-001")
     parser.add_argument("--mode", default="planning")
     args = parser.parse_args(argv)
 
     if args.enqueue_mission:
         q = FileMissionQueue(args.state_root)
         entry = q.enqueue(mission_id=args.mission_id, mode=args.mode, prompt=args.enqueue_mission)
-        print(json.dumps({"ok": True, "enqueued": entry, "inbox_path": str(q.inbox_path)}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": True, "enqueued": entry, "inbox_path": str(q.inbox_path), "remote_delivered": False}, ensure_ascii=False, indent=2))
         return 0
+    if args.stage_mission_dataset:
+        res = stage_mission_queue_bundle(state_root=args.state_root, staging_dir=args.staging_dir)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 4
     if args.push_and_run:
         res = run_remote_push(enable_gpu=args.gpu, wait=args.wait, dataset_sources=args.dataset_source)
         print(json.dumps(res, ensure_ascii=False, indent=2))
