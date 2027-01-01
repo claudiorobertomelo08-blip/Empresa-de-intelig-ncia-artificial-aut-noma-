@@ -171,7 +171,8 @@ def write_effective_runtime_configs(
     else:
         eff_modelfile.write_text(
             f"FROM {cfg['runtime']['base_model']}\n"
-            f"PARAMETER num_ctx {int(num_ctx)}\n",
+            f"PARAMETER num_ctx {int(num_ctx)}\n"
+            "PARAMETER num_predict 2048\n",
             encoding="utf-8",
         )
     return {
@@ -448,6 +449,9 @@ def start_loopback_services(
     env["OLLAMA_HOST"] = "127.0.0.1:11434"
     env["OLLAMA_MODEL"] = active_model
     env["OLLAMA_KV_CACHE_TYPE"] = str(rt.get("kv_cache_type") or "q8_0")
+    env["OLLAMA_NUM_PARALLEL"] = "1"
+    env["OLLAMA_MAX_LOADED_MODELS"] = "1"
+    env["OLLAMA_KEEP_ALIVE"] = "15m"
     os.environ["OLLAMA_MODEL"] = active_model
 
     log_dir: Path | None = None

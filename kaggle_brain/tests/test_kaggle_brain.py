@@ -792,6 +792,89 @@ class TestKaggleBrainRev24(unittest.TestCase):
             ol8.shutdown()
             ol8.server_close()
 
+    def test_rev27_notebook_push_contract_remote_driver_and_num_predict(self) -> None:
+        import ast
+        from kaggle_brain.bootstrap_kaggle_brain import write_effective_runtime_configs
+        from kaggle_brain.kaggle_access import (
+            TARGET_KERNEL_ID,
+            KaggleAccessError,
+            build_kernel_push_payload,
+            download_existing_kernel_output_json,
+            push_existing_kernel_notebook,
+            validate_safe_output_filename,
+        )
+        from kaggle_brain.kaggle_remote_driver import check_remote_readiness, main as driver_main
+
+        # 1. Notebook REV27 valido (nbformat + AST Python em todas as celulas de codigo)
+        nb_path = REPO_ROOT / "kaggle_brain" / "notebooks" / "eda_kaggle_brain_rev27.ipynb"
+        nb_obj = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb_obj["nbformat"], 4)
+        code_cells = [c for c in nb_obj["cells"] if c.get("cell_type") == "code"]
+        self.assertEqual(len(code_cells), 6)
+        for idx, cell in enumerate(code_cells, 1):
+            src = "".join(cell["source"])
+            ast.parse(src, filename=f"rev27_cell_{idx}.py")
+
+        # 2. Metadata fixado no notebook existente e privado
+        meta_path = REPO_ROOT / "kaggle_brain" / "notebooks" / "kernel-metadata.rev27.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["id"], "claudiorobertomelo/notebook47bff6217d")
+        self.assertTrue(meta["is_private"])
+        self.assertTrue(meta["enable_internet"])
+
+        # 3. Payload de push exige notebook autorizado e is_private=True
+        with self.assertRaises(KaggleAccessError):
+            build_kernel_push_payload(notebook_path=nb_path, kernel_id="other/new-nb")
+        with self.assertRaises(KaggleAccessError):
+            build_kernel_push_payload(notebook_path=nb_path, is_private=False)
+        payload = build_kernel_push_payload(notebook_path=nb_path, enable_internet=True, enable_gpu=True)
+        self.assertEqual(payload["slug"], TARGET_KERNEL_ID)
+        self.assertTrue(payload["isPrivate"])
+        self.assertTrue(payload["enableInternet"])
+        self.assertTrue(payload["enableGpu"])
+
+        with mock.patch("kaggle_brain.kaggle_access._kaggle_api_post") as m_post:
+            m_post.return_value = {"versionNumber": 7, "error": ""}
+            pushed = push_existing_kernel_notebook(notebook_path=nb_path, enable_gpu=True)
+            self.assertTrue(pushed["ok"])
+            self.assertTrue(pushed["is_private"])
+            self.assertEqual(pushed["version_number"], 7)
+            m_post.assert_called_once()
+            self.assertEqual(m_post.call_args.args[0], "/kernels/push")
+
+        # 4. Bloqueio de path traversal e arquivos nao-JSON no download de evidencia
+        for bad in ("../evil.json", "/etc/passwd", "a/../../b.json", ""):
+            with self.assertRaises(KaggleAccessError):
+                validate_safe_output_filename(bad)
+        with self.assertRaises(KaggleAccessError):
+            download_existing_kernel_output_json(file_name="dump.txt", dest_path="/tmp/dump.txt")
+
+        # 5. Fallback Modelfile inclui PARAMETER num_predict 2048 (licao real Qwen3 REV26.2)
+        with tempfile.TemporaryDirectory() as tmp_mf:
+            eff = write_effective_runtime_configs(state_root=tmp_mf, model_name="qwen3:1.7b", num_ctx=8192)
+            mf_txt = Path(eff["modelfile_path"]).read_text(encoding="utf-8")
+            self.assertIn("PARAMETER num_predict 2048", mf_txt)
+
+        # 6. Driver remoto honesto sem credenciais + enfileiramento privado inbox.jsonl
+        rd = check_remote_readiness()
+        self.assertFalse(rd["api_access_verified"])
+        self.assertEqual(rd["error_code"], "credentials_missing")
+        with tempfile.TemporaryDirectory() as tmp_q:
+            rc = driver_main([
+                "--enqueue-mission",
+                "Liste 3 riscos de permissao aberta.",
+                "--mission-id",
+                "rev27-q-1",
+                "--mode",
+                "planning",
+                "--state-root",
+                tmp_q,
+            ])
+            self.assertEqual(rc, 0)
+            inbox = Path(tmp_q) / "session_state" / "missions" / "inbox.jsonl"
+            self.assertTrue(inbox.is_file())
+            self.assertIn("rev27-q-1", inbox.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

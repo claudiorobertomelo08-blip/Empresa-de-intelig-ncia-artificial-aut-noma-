@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import stat
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -190,3 +191,167 @@ def list_existing_kernel_outputs(kernel_id: str = TARGET_KERNEL_ID) -> dict[str,
         "output_count": len(sanitized_names),
         "files": sanitized_names,
     }
+
+
+def _kaggle_api_post(path: str, payload: dict[str, Any], *, timeout_seconds: float = 30.0) -> dict[str, Any]:
+    if not path.startswith("/"):
+        raise KaggleAccessError("invalid_path", "Caminho da API Kaggle invalido.")
+    url = f"{KAGGLE_API_BASE}{path}"
+    headers = _build_auth_headers()
+    headers["Content-Type"] = "application/json"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    opener = build_opener(_NoRedirectHandler())
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with opener.open(req, timeout=timeout_seconds) as resp:
+            raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+            if len(raw) > _MAX_RESPONSE_BYTES:
+                raise KaggleAccessError("response_too_large", "Resposta da API Kaggle excedeu limite seguro.")
+            if not raw:
+                return {}
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            return parsed if isinstance(parsed, dict) else {"items": parsed}
+    except KaggleAccessError:
+        raise
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise KaggleAccessError("unauthorized", f"Autenticacao recusada pela API Kaggle (HTTP {exc.code}).", status_code=exc.code) from exc
+        if 300 <= exc.code < 400:
+            raise KaggleAccessError("redirect_blocked", f"Redirecionamento HTTP {exc.code} bloqueado.", status_code=exc.code) from exc
+        raise KaggleAccessError("http_error", f"API Kaggle respondeu com HTTP {exc.code}.", status_code=exc.code) from exc
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+        raise KaggleAccessError("network_error", f"Falha ao enviar para API Kaggle: {exc}") from exc
+
+
+def build_kernel_push_payload(
+    *,
+    notebook_path: str | Path,
+    kernel_id: str = TARGET_KERNEL_ID,
+    title: str = "EDA Brain Real Runtime REV27",
+    is_private: bool = True,
+    enable_internet: bool = True,
+    enable_gpu: bool = False,
+    dataset_sources: list[str] | None = None,
+) -> dict[str, Any]:
+    """Monta payload oficial POST /api/v1/kernels/push fixado no notebook existente e privado."""
+    _validate_target_kernel(kernel_id)
+    if is_private is not True:
+        raise KaggleAccessError("refused_public_notebook", "Notebook do cerebro deve permanecer privado (is_private=True).")
+    nb_path = Path(notebook_path)
+    if not nb_path.is_file():
+        raise KaggleAccessError("notebook_not_found", f"Notebook nao encontrado: {nb_path}")
+    raw_text = nb_path.read_text(encoding="utf-8")
+    # Garante JSON valido quando .ipynb
+    if nb_path.suffix == ".ipynb":
+        nb_obj = json.loads(raw_text)
+        if not isinstance(nb_obj, dict) or "cells" not in nb_obj:
+            raise KaggleAccessError("invalid_notebook", "Arquivo .ipynb invalido.")
+    clean_sources = [str(s).strip() for s in (dataset_sources or []) if str(s).strip()]
+    return {
+        "slug": TARGET_KERNEL_ID,
+        "newTitle": title[:80],
+        "text": raw_text,
+        "language": "python",
+        "kernelType": "notebook",
+        "isPrivate": True,
+        "enableInternet": bool(enable_internet),
+        "enableGpu": bool(enable_gpu),
+        "enableTpu": False,
+        "datasetDataSources": clean_sources,
+        "competitionDataSources": [],
+        "kernelDataSources": [],
+        "modelDataSources": [],
+    }
+
+
+def push_existing_kernel_notebook(
+    *,
+    notebook_path: str | Path,
+    kernel_id: str = TARGET_KERNEL_ID,
+    title: str = "EDA Brain Real Runtime REV27",
+    enable_internet: bool = True,
+    enable_gpu: bool = False,
+    dataset_sources: list[str] | None = None,
+) -> dict[str, Any]:
+    """Atualiza e dispara execucao no notebook Kaggle existente via API oficial v1."""
+    payload = build_kernel_push_payload(
+        notebook_path=notebook_path,
+        kernel_id=kernel_id,
+        title=title,
+        is_private=True,
+        enable_internet=enable_internet,
+        enable_gpu=enable_gpu,
+        dataset_sources=dataset_sources,
+    )
+    resp = _kaggle_api_post("/kernels/push", payload)
+    return {
+        "ok": True,
+        "kernel_id": TARGET_KERNEL_ID,
+        "is_private": True,
+        "enable_internet": bool(enable_internet),
+        "enable_gpu": bool(enable_gpu),
+        "version_number": resp.get("versionNumber"),
+        "error": redact_text(str(resp.get("error") or ""))[:300] or None,
+    }
+
+
+def wait_for_existing_kernel(
+    *,
+    kernel_id: str = TARGET_KERNEL_ID,
+    timeout_seconds: float = 1800.0,
+    poll_interval_seconds: float = 15.0,
+) -> dict[str, Any]:
+    """Acompanha status real do notebook existente ate estado terminal."""
+    deadline = time.monotonic() + max(5.0, float(timeout_seconds))
+    terminal = {"complete", "error", "cancelacknowledged"}
+    last: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last = get_existing_kernel_status(kernel_id)
+        status_norm = str(last.get("status") or "").strip().lower()
+        if status_norm in terminal:
+            return {"finished": True, **last}
+        time.sleep(max(1.0, float(poll_interval_seconds)))
+    return {"finished": False, "reason": "timeout", **last}
+
+
+def validate_safe_output_filename(file_name: str) -> str:
+    """Bloqueia path traversal ao salvar evidencias baixadas do Kaggle."""
+    cleaned = (file_name or "").strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("/") or ".." in cleaned.split("/"):
+        raise KaggleAccessError("invalid_output_filename", f"Nome de arquivo inseguro: {file_name!r}")
+    return cleaned
+
+
+def download_existing_kernel_output_json(
+    *,
+    file_name: str,
+    dest_path: str | Path,
+    kernel_id: str = TARGET_KERNEL_ID,
+) -> dict[str, Any]:
+    """Baixa apenas um arquivo JSON sanitizado de Output do notebook existente."""
+    owner, slug = _validate_target_kernel(kernel_id)
+    safe_name = validate_safe_output_filename(file_name)
+    if not safe_name.endswith(".json"):
+        raise KaggleAccessError("refused_non_json_output", "Apenas arquivos de evidencia .json sao baixados por este helper.")
+    data = _kaggle_api_get(f"/kernels/output?userName={owner}&kernelSlug={slug}")
+    files = data.get("files") if isinstance(data.get("files"), list) else []
+    target_item = next(
+        (it for it in files if isinstance(it, dict) and str(it.get("fileName") or it.get("name") or "") == safe_name),
+        None,
+    )
+    if not target_item:
+        return {"ok": False, "reason": "output_file_not_found", "file_name": safe_name}
+    url = str(target_item.get("url") or "").strip()
+    if not url.startswith("https://"):
+        return {"ok": False, "reason": "missing_https_download_url", "file_name": safe_name}
+    opener = build_opener(_NoRedirectHandler())
+    with opener.open(urllib.request.Request(url, method="GET"), timeout=30.0) as resp:
+        raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+        if len(raw) > _MAX_RESPONSE_BYTES:
+            raise KaggleAccessError("response_too_large", "Evidencia JSON excedeu limite seguro.")
+    parsed = json.loads(raw.decode("utf-8", errors="replace"))
+    sanitized = json.loads(redact_text(json.dumps(parsed, ensure_ascii=False)))
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(sanitized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {"ok": True, "file_name": safe_name, "saved_to": str(dest)}
