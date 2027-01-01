@@ -1,19 +1,21 @@
-# Kaggle Brain — Runtime Real da Empresa Digital Autônoma (REV24 / REV24.1)
+# Kaggle Brain — Runtime Real da Empresa Digital Autônoma (REV24 / REV24.1 / REV25)
 
 Pacote executável que transforma o notebook Kaggle existente **`claudiorobertomelo/notebook47bff6217d`** (sem criar outro notebook!) no ambiente real do cérebro **OpenCode + Ollama + Qwen3-1.7B**, reaproveitando os módulos oficiais `brain/`, `gateway_bridge/` e `kaggle_worker/src/kaggle_worker/session_backup.py`.
 
 ## Módulos principais
 
 - `kaggle_access.py`: verificação segura de credenciais (apenas booleanos) e cliente de leitura da API oficial Kaggle v1 fixado em `claudiorobertomelo/notebook47bff6217d`.
-- `bootstrap_kaggle_brain.py`: detecção de hardware/GPU VRAM, seleção adaptativa (`32K` ou fallback seguro `8K` sem tocar nos arquivos protegidos), logs sanitizados, processos destacados e instalação idempotente.
+- `opencode_v2_client.py`: cliente REST real validado contra **`opencode v2.7.0`** (`/api/info`, `/api/config`, `/api/mcp`, `/api/session`, `/prompt` e polling `/message`), com auditoria de override/`"ask"` e rejeição de respostas HTML.
+- `runtime_health.py`: monitor read-only de saúde dos serviços, pacote de contexto delimitado/sanitizado com detecção de prompt injection, validador fail-closed de manifestos MCP e blueprint futuro multi-modelo (`local_only`, externos desabilitados).
+- `bootstrap_kaggle_brain.py`: detecção de hardware/GPU VRAM e `~/.opencode/bin`, seleção adaptativa (`32K` ou fallback seguro `8K` sem tocar nos arquivos protegidos), inicialização do `opencode serve` em `opencode_workdir` isolado, logs sanitizados, processos destacados e instalação idempotente (`--no-modify-path`).
 - `persistence.py`: backup `.tar.gz` + manifesto SHA-256, `MissionLedger` idempotente, preparação de bundle para **Dataset privado** (`isPrivate: true`) e sincronização opcional via CLI oficial `kaggle`.
 - `bridge.py`: ponte privada e autenticada Gemini ↔ Cérebro (Bearer em tempo constante, HMAC-SHA256 anti-replay opcional, separação `conversation`/`planning`/`execution_proposal`, bloqueio de segredos no payload) e fila assíncrona privada `inbox/outbox` JSONL.
-- `homologation_battery.py` e `run_kaggle_brain_cell.py`: bateria H1–H9 com `rev24_1_matrix`, reutilização de sessão, probe da ponte e célula única de execução.
+- `homologation_battery.py` e `run_kaggle_brain_cell.py`: bateria H1–H9 (`REV25-kaggle-brain-homologation-battery`, `schema_version: 3`) com `rev24_1_matrix`, `rev25_evolution`, `RUNTIME_HEALTH`, reutilização de sessão, probe da ponte e célula única de execução.
 
 ## Preservação do projeto oficial
 
 - `kaggle_worker/notebooks/kaggle_worker_live_demo.ipynb`, `kaggle_worker/config/kaggle_sync_manifest.json`, `opencode.json`, `brain/ollama/Modelfile.qwen3-1.7b-32k` e `brain/opencode_bridge.py` **não foram alterados**.
-- A política dedicada do cérebro no Kaggle fica isolada em `kaggle_brain/opencode.kaggle.json` (15 chaves reais, zero `"ask"`, segredos negados por último — *last-match-wins*).
+- A política dedicada do cérebro no Kaggle fica isolada em `kaggle_brain/opencode.kaggle.json` (`"*": "deny"` primeiro + bloqueio explícito de `question`, `skill` e `execute`, zero `"ask"`, segredos negados por último — *last-match-wins*), comprovada em runtime no **`opencode v2.7.0`** expondo apenas **`["read"]`**.
 
 ## Como iniciar o cérebro em uma nova sessão do Kaggle (inclusive pelo celular)
 
@@ -27,7 +29,7 @@ Pacote executável que transforma o notebook Kaggle existente **`claudiorobertom
    ENABLE_START_SERVICES = True
    ENABLE_LIVE_CHAT = True
    ENABLE_PRIVATE_DATASET_SYNC = False  # True se Kaggle Secrets estiver configurado
-   SESSION_ID = "kaggle-brain-rev24-1-001"
+   SESSION_ID = "kaggle-brain-rev25-001"
    exec(open("/kaggle/working/eda_repo/kaggle_brain/run_kaggle_brain_cell.py").read())
    ```
 

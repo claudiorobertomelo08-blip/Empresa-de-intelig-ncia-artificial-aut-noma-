@@ -27,6 +27,7 @@
     }
   },
   "permission": {
+    "*": "deny",
     "read": {
       "*": "deny",
       "kaggle_brain/fixtures/*": "allow",
@@ -56,6 +57,9 @@
     "todoread": "deny",
     "todowrite": "deny",
     "external_directory": "deny",
-    "doom_loop": "deny"
+    "doom_loop": "deny",
+    "question": "deny",
+    "skill": "deny",
+    "execute": "deny"
   }
 }

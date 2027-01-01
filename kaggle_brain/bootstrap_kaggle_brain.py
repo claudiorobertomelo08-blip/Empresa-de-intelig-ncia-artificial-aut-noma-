@@ -30,13 +30,13 @@ if str(_KW_SRC) not in sys.path:
     sys.path.insert(0, str(_KW_SRC))
 
 from brain.opencode_bridge import (  # noqa: E402
-    OpenCodeBrainClient,
     OllamaClient,
     classify_hardware_profile,
     inspect_system_prerequisites,
     redact_text,
     validate_service_url,
 )
+from kaggle_brain.opencode_v2_client import OpenCodeV2Client  # noqa: E402
 
 CONFIG_PATH = Path(__file__).resolve().parent / "kaggle_brain_config.json"
 
@@ -222,6 +222,7 @@ def inspect_component_inventory(
     check_services: bool = False,
 ) -> dict[str, Any]:
     """Inventario real (sem presumir nada a partir da documentacao)."""
+    _ensure_extra_bin_paths()
     oc_bin = _binary_version("opencode")
     ol_bin = _binary_version("ollama")
     psql_bin = _binary_version("psql")
@@ -239,7 +240,7 @@ def inspect_component_inventory(
         except Exception:
             ol_reachable = False
         try:
-            oc_client = OpenCodeBrainClient(base_url=validate_service_url(opencode_url, service_name="OpenCode", allow_non_loopback=False))
+            oc_client = OpenCodeV2Client(base_url=validate_service_url(opencode_url, service_name="OpenCode(v2)", allow_non_loopback=False))
             oc_healthy = bool(oc_client.check_health().get("healthy"))
         except Exception:
             oc_healthy = False
@@ -381,7 +382,7 @@ def install_and_prepare_runtime(
         actions.append("skipped_ollama_already_installed")
 
     if not shutil.which("opencode"):
-        _run_cmd(["bash", "-c", "curl -fsSL https://opencode.ai/v2/install | bash"])
+        _run_cmd(["bash", "-c", "curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path"])
         _ensure_extra_bin_paths()
         actions.append("installed_opencode")
     else:
@@ -481,14 +482,22 @@ def start_loopback_services(
         if active_model != rt["base_model"] and not avail.get("model_available"):
             _run_cmd(["ollama", "create", active_model, "-f", eff_modelfile], env=env)
 
-    import base64
+    # Usa diretorio isolado (sem opencode.json da raiz) para impedir override de edit/webfetch para 'ask'!
+    if state_root is not None:
+        oc_workdir = Path(state_root).resolve() / "opencode_workdir"
+    else:
+        import tempfile
 
-    auth_header = "Basic " + base64.b64encode(f"opencode:{pw}".encode("utf-8")).decode("ascii")
-    if not _wait_http_ok(f"{oc_url}/global/health", timeout_seconds=2, auth_header=auth_header):
+        oc_workdir = Path(tempfile.gettempdir()) / "eda_opencode_isolated_workdir"
+    oc_workdir.mkdir(parents=True, exist_ok=True)
+
+    oc_v2 = OpenCodeV2Client(base_url=oc_url, password=pw)
+    if not oc_v2.check_health(timeout_seconds=2.0).get("healthy"):
         oc_fh = oc_log.open("a", encoding="utf-8") if oc_log else subprocess.DEVNULL
         try:
             oc_proc = subprocess.Popen(
                 ["opencode", "serve", "--hostname", "127.0.0.1", "--port", "4096"],
+                cwd=str(oc_workdir),
                 env=env,
                 stdout=oc_fh,
                 stderr=oc_fh,
@@ -498,13 +507,26 @@ def start_loopback_services(
         finally:
             if oc_log and hasattr(oc_fh, "close"):
                 oc_fh.close()
-        if not _wait_http_ok(f"{oc_url}/global/health", timeout_seconds=60, auth_header=auth_header):
+        deadline = time.monotonic() + 60.0
+        healthy_now = False
+        while time.monotonic() < deadline:
+            if oc_v2.check_health(timeout_seconds=2.0).get("healthy"):
+                healthy_now = True
+                break
+            time.sleep(1.0)
+        if not healthy_now:
             return {
                 "ok": False,
                 "reason": "opencode_failed_to_start",
                 "procs": procs,
                 "log_tail": _read_log_tail(oc_log) if oc_log else "",
             }
+
+    config_audit = None
+    try:
+        config_audit = oc_v2.get_config_audit()
+    except Exception:
+        config_audit = None
 
     if state_root is not None:
         meta_file = Path(state_root).resolve() / "session_state" / "services.json"
@@ -514,10 +536,12 @@ def start_loopback_services(
                 {
                     "ollama_url": ol_url,
                     "opencode_url": oc_url,
+                    "opencode_workdir": str(oc_workdir),
                     "active_model": active_model,
                     "active_num_ctx": active_ctx,
                     "kv_cache_type": env["OLLAMA_KV_CACHE_TYPE"],
                     "opencode_config_path": eff_oc_cfg,
+                    "config_audit": config_audit,
                     "procs": procs,
                     "password_stored_on_disk": False,
                     "updated_at_unix": round(time.time(), 3),
@@ -533,9 +557,11 @@ def start_loopback_services(
         "ok": True,
         "ollama_url": ol_url,
         "opencode_url": oc_url,
+        "opencode_workdir": str(oc_workdir),
         "active_model": active_model,
         "active_num_ctx": active_ctx,
         "opencode_config_path": eff_oc_cfg,
+        "config_audit": config_audit,
         "auth_configured": True,
         "password_stored_on_disk": False,
         "procs": procs,

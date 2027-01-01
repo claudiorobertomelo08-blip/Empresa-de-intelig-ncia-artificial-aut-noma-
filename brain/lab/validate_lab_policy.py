@@ -108,6 +108,7 @@ def validate_lab_policy(
     config_path: str | Path | None = None,
     *,
     allowed_read_patterns: frozenset[str] = frozenset({"brain/lab/fixtures/*"}),
+    extra_denied_keys: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Audita configuracao OpenCode contra invariantes de menor privilegio para execucao headless."""
     issues: list[str] = []
@@ -141,7 +142,8 @@ def validate_lab_policy(
         issues.append("Bloco 'permission' ausente ou invalido.")
         return {"valid": False, "issues": issues, "checked_keys": []}
 
-    unknown_keys = sorted(set(perm.keys()) - KNOWN_OPENCODE_PERMISSION_KEYS)
+    allowed_keys = KNOWN_OPENCODE_PERMISSION_KEYS | extra_denied_keys
+    unknown_keys = sorted(set(perm.keys()) - allowed_keys)
     if unknown_keys:
         issues.append(f"Chaves de permissao desconhecidas/nao verificadas: {', '.join(unknown_keys)}")
 
@@ -149,8 +151,10 @@ def validate_lab_policy(
     if missing_keys:
         issues.append(f"Categorias obrigatorias omitidas: {', '.join(missing_keys)}")
 
-    for key in sorted(STRICTLY_DENIED_KEYS):
-        if perm.get(key) != "deny":
+    for key in sorted(STRICTLY_DENIED_KEYS | extra_denied_keys):
+        if key in extra_denied_keys and key not in perm:
+            issues.append(f"Categoria extra obrigatoria '{key}' ausente (esperado 'deny').")
+        elif perm.get(key) != "deny":
             issues.append(f"Categoria '{key}' deve ser exatamente 'deny' no laboratorio (atual: {perm.get(key)!r}).")
 
     read_cfg = perm.get("read")

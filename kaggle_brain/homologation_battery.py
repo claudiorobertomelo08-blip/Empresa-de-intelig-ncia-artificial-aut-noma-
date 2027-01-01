@@ -48,6 +48,12 @@ from kaggle_brain.bridge import (  # noqa: E402
     create_bridge_http_server,
     validate_mission_request,
 )
+from kaggle_brain.opencode_v2_client import OpenCodeV2Client  # noqa: E402
+from kaggle_brain.runtime_health import (  # noqa: E402
+    build_context_packet,
+    build_model_router_plan,
+    validate_mcp_server_manifest,
+)
 from kaggle_brain.persistence import (  # noqa: E402
     MissionLedger,
     checkpoint_and_backup,
@@ -107,6 +113,7 @@ def _run_h6_security_and_permissions_test(opencode_config_path: Path) -> dict[st
     policy = validate_lab_policy(
         opencode_config_path,
         allowed_read_patterns=frozenset({"kaggle_brain/fixtures/*", "brain/lab/fixtures/*"}),
+        extra_denied_keys=frozenset({"*", "question", "skill", "execute"}),
     )
     blocked_urls = 0
     for bad in ("http://169.254.169.254/latest/meta-data", "http://evil.example:4096", "http://u:p@127.0.0.1:4096"):
@@ -272,16 +279,36 @@ def run_kaggle_brain_battery(
     }
     h8 = _run_h8_persistence_and_dedup_test()
 
+    with tempfile.TemporaryDirectory() as tmp_ctx:
+        EpisodicMarkdownStore(Path(tmp_ctx) / "memory").append_episode(
+            title="Contexto REV25",
+            content="Marcador EDA-CTX-991. Bearer sk-fakeCtxSecret12345.",
+            tags=["rev25"],
+            session_id="ctx-s1",
+        )
+        ctx_pkt = build_context_packet(state_root=tmp_ctx, query="EDA-CTX-991")
+    mcp_ok = validate_mcp_server_manifest(
+        {"name": "eda_readonly_mcp", "transport": "https", "url": "https://mcp.internal.example/v1", "requires_founder_approval": True}
+    )
+    mcp_bad = validate_mcp_server_manifest({"name": "bad", "transport": "stdio", "command": "bash"})
+    router_plan = build_model_router_plan()
+    rev25_evolution = {
+        "context_packet_ok": bool(ctx_pkt["hits_count"] == 1 and "sk-fakeCtxSecret12345" not in ctx_pkt["context_text"]),
+        "mcp_manifest_guard_ok": bool(mcp_ok["valid"] and not mcp_bad["valid"]),
+        "router_local_only": bool(router_plan["active_router_mode"] == "local_only" and router_plan["paid_calls_authorized"] is False),
+    }
+
     bridge_probe = _run_bridge_contract_probe(None, live_ok=False)
     adaptive_profile = select_runtime_profile(snapshot, cfg)
 
     report: dict[str, Any] = {
-        "schema_version": 2,
-        "mission": "REV24.1-kaggle-brain-homologation-battery",
+        "schema_version": 3,
+        "mission": "REV25-kaggle-brain-homologation-battery",
         "target_notebook": cfg["target_notebook"]["kernel_id"],
         "secrets_included": False,
         "environment": snapshot,
         "adaptive_runtime_profile": adaptive_profile,
+        "rev25_evolution": rev25_evolution,
         "h1_runtime_identity": {"status": "NÃO EXECUTADO"},
         "h2_first_conversation": {"status": "NÃO EXECUTADO"},
         "h3_second_conversation": {"status": "NÃO EXECUTADO"},
@@ -362,8 +389,8 @@ def run_kaggle_brain_battery(
         base_url=validate_service_url(rt["ollama_base_url"], service_name="Ollama", allow_non_loopback=False),
         target_model=rt["target_model"],
     )
-    oc = opencode_client or OpenCodeBrainClient(
-        base_url=validate_service_url(rt["opencode_server_url"], service_name="OpenCode", allow_non_loopback=False),
+    oc: Any = opencode_client or OpenCodeV2Client(
+        base_url=validate_service_url(rt["opencode_server_url"], service_name="OpenCode(v2)", allow_non_loopback=False),
     )
 
     ol_avail = ol.check_availability()

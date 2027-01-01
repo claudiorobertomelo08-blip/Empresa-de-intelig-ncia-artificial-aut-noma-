@@ -116,12 +116,23 @@ print("BATTERY_SUMMARY:", json.dumps({
     "bridge_live_tested": battery.get("bridge_probe", {}).get("live_bridge_tested"),
 }, ensure_ascii=False))
 
+from kaggle_brain.runtime_health import collect_runtime_health  # noqa: E402
+
+if ENABLE_START_SERVICES:
+    rh = collect_runtime_health(
+        ollama_url=cfg["runtime"]["ollama_base_url"],
+        opencode_url=cfg["runtime"]["opencode_server_url"],
+        state_root=state_root,
+        target_model=(active_start or {}).get("active_model") or profile["model_name"],
+    )
+    print("RUNTIME_HEALTH:", json.dumps(rh, ensure_ascii=False))
+
 # 6. Checkpoint + backup verificavel SHA-256 + bundle para Dataset PRIVADO
 backup_info = checkpoint_and_backup(
     session_id=SESSION_ID,
     state_root=state_root,
     backup_dir=backup_dir,
-    notes="Auto-backup pos-bateria REV24.1",
+    notes="Auto-backup pos-bateria REV25",
 )
 bundle_info = prepare_private_dataset_bundle(
     archive_path=backup_info["archive_path"],
