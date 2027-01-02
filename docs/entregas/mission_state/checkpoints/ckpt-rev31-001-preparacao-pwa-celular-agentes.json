@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "checkpoint_id": "ckpt-rev31-001-preparacao-pwa-celular-agentes",
+  "mission_id": "REV31-preparacao-pwa-celular-e-agentes",
+  "status": "completed",
+  "stage": "pwa_mobile_authenticated_and_agents_blueprint_ready",
+  "summary": "Preparacao REV31 concluida localmente: chat mobile-first PWA (Android) autenticado (/api/brain-chat/*), icones PNG/SVG, manifest e service worker NetworkOnly para API, comparativo honesto de hospedagem always-on e blueprint inicial de 5 funcionarios digitais (blueprint_only).",
+  "completed": [
+    "pwa_vite_plugin_manifest_sw_e_icones_gerados",
+    "brain_chat_view_mobile_first_em_portugues_44px_touch",
+    "rotas_api_brain_chat_autenticadas_sem_respostas_simuladas",
+    "arquitetura_inicial_5_funcionarios_digitais_blueprint_only",
+    "relatorio_rev31_com_opcoes_honestas_hospedagem_android"
+  ],
+  "pending": [
+    "decisao_humana_hospedagem_privada_always_on_para_android",
+    "configurar_tailscale_ou_cloudflare_access_para_https_privado",
+    "teste_real_instalacao_pwa_em_aparelho_android",
+    "aprovacao_para_avancar_funcionarios_digitais_alem_de_blueprint_only",
+    "sincronizacao_git_github_pelo_fundador"
+  ],
+  "changed_files": [
+    "vite.config.ts",
+    "tsconfig.json",
+    "index.html",
+    "src/App.tsx",
+    "src/components/BrainChatView.tsx",
+    "src/components/PWAInstallButton.tsx",
+    "src/components/OfflineIndicator.tsx",
+    "public/icon.svg",
+    "public/pwa-192x192.png",
+    "public/pwa-512x512.png",
+    "public/pwa-maskable-512x512.png",
+    "public/apple-touch-icon.png"
+  ],
+  "tests_run": [
+    "compile_applet",
+    "lint_applet",
+    "curl auth 401/403",
+    "bun audit"
+  ],
+  "passed": [
+    "build dist/ com manifest.webmanifest e sw.js",
+    "tsc --noEmit 0 erros",
+    "GET /api/brain-chat/status sem auth -> 401; POST sem auth/CSRF -> 403"
+  ],
+  "failed": [],
+  "evidence": [
+    "docs/entregas/2027-01-02-rev31-preparacao-pwa-celular-e-agentes.md"
+  ],
+  "resume_command": "Escolher opcao de hospedagem privada (Oracle Free/VPS + Tailscale ou Cloudflare Access) e abrir o PWA no Android.",
+  "recorded_at_unix": 1798893753.79,
+  "secrets_included": false,
+  "checkpoint_sha256": "31f52e5339cd8b220146acb75c9c6e1e65756d612533cc674887cbf2589537c5"
+}

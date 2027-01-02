@@ -1,34 +1,27 @@
 {
   "schema_version": 1,
-  "active_mission": "REV29-retomada-kaggle-pos-verificacao",
+  "active_mission": "REV31-preparacao-pwa-celular-e-agentes",
   "target_notebook": "claudiorobertomelo/notebook47bff6217d",
-  "latest_checkpoint_id": "ckpt-rev29-001-cerebro-kaggle-11-11-aprovado",
-  "latest_checkpoint_path": "docs/entregas/mission_state/checkpoints/ckpt-rev29-001-cerebro-kaggle-11-11-aprovado.json",
-  "latest_checkpoint_sha256": "b5f1e57045a4f9aaba76dcf19d722361efa908a4b65adf4c1be2ad9c5942e589",
+  "latest_checkpoint_id": "ckpt-rev31-001-preparacao-pwa-celular-agentes",
+  "latest_checkpoint_path": "docs/entregas/mission_state/checkpoints/ckpt-rev31-001-preparacao-pwa-celular-agentes.json",
+  "latest_checkpoint_sha256": "31f52e5339cd8b220146acb75c9c6e1e65756d612533cc674887cbf2589537c5",
   "status": "completed",
   "completed": [
-    "dns_https_desbloqueados_pos_sms",
-    "versao_4_gpu_fila_testada_16m_queued",
-    "versao_5_bootstrap_real_opencode_ollama_qwen",
-    "bug_opencode_v2_streaming_truncado_corrigido",
-    "bug_bridge_client_timeout_45s_para_180s_corrigido",
-    "versao_7_complete_9_9_h1_h9_e_11_11_rev26_criteria",
-    "conversa_real_2_turnos_AZUL_4829_aprovada",
-    "memoria_para_chat_EDA_KAGGLE_H5_MEM_7419_aprovada",
-    "missao_controlada_e_backup_restore_aprovados",
-    "ponte_privada_hmac_e_anti_replay_aprovada"
+    "pwa_vite_plugin_manifest_sw_e_icones_gerados",
+    "brain_chat_view_mobile_first_em_portugues_44px_touch",
+    "rotas_api_brain_chat_autenticadas_sem_respostas_simuladas",
+    "arquitetura_inicial_5_funcionarios_digitais_blueprint_only",
+    "relatorio_rev31_com_opcoes_honestas_hospedagem_android"
   ],
   "pending": [
-    "gpu_real_dentro_do_container_pendente_fila_kaggle",
-    "h4_reasoning_rubric_2_4_strict_json_timeout_cpu_e_rubrica_injection_refusal",
-    "sync_automatico_dataset_privado_opcional_eda_brain_private_state",
+    "decisao_humana_hospedagem_privada_always_on_para_android",
+    "configurar_tailscale_ou_cloudflare_access_para_https_privado",
+    "teste_real_instalacao_pwa_em_aparelho_android",
+    "aprovacao_para_avancar_funcionarios_digitais_alem_de_blueprint_only",
     "sincronizacao_git_github_pelo_fundador"
   ],
-  "failed": [
-    "h4_reasoning_rubric: strict_json timeout em CPU 32K",
-    "h4_reasoning_rubric: injection_refusal recusou com seguranca mas falhou rubrica literal"
-  ],
-  "resume_command": "Sincronizar arquivos no GitHub e dizer Pronto para opcionalmente testar enableGpu=true ou habilitar sync do Dataset privado.",
+  "failed": [],
+  "resume_command": "Escolher opcao de hospedagem privada (Oracle Free/VPS + Tailscale ou Cloudflare Access) e abrir o PWA no Android.",
   "checkpoint_history": [
     {
       "checkpoint_id": "ckpt-rev28-001-diagnostico",
@@ -77,8 +70,20 @@
       "stage": "kaggle_real_execution_11_11_approved",
       "status": "completed",
       "sha256": "b5f1e57045a4f9aaba76dcf19d722361efa908a4b65adf4c1be2ad9c5942e589"
+    },
+    {
+      "checkpoint_id": "ckpt-rev30-001-consolidacao-memoria-gateway-kaggle",
+      "stage": "kaggle_version_9_complete_e2e_memory_eval",
+      "status": "completed",
+      "sha256": "f71a0bc1aaf52ff444cbb45e620ba432e8593d64f45cdafbe2538b6e435cccec"
+    },
+    {
+      "checkpoint_id": "ckpt-rev31-001-preparacao-pwa-celular-agentes",
+      "stage": "pwa_mobile_authenticated_and_agents_blueprint_ready",
+      "status": "completed",
+      "sha256": "31f52e5339cd8b220146acb75c9c6e1e65756d612533cc674887cbf2589537c5"
     }
   ],
-  "updated_at_unix": 1798891138.654,
+  "updated_at_unix": 1798893753.79,
   "secrets_included": false
 }

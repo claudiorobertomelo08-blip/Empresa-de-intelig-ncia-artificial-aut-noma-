@@ -2915,8 +2915,11 @@ async function bootstrap() {
     // Download ALL sanitized *_h1_h9_evidence.json files if present (max 5, never arbitrary binary/secrets).
     const evidenceDownloadedList: Array<Record<string, unknown>> = [];
     const evItems = filesArr
-      .filter((f) => String(f.fileName || f.name || '').endsWith('_h1_h9_evidence.json'))
-      .slice(0, 5);
+      .filter((f) => {
+        const fn = String(f.fileName || f.name || '');
+        return fn.endsWith('_h1_h9_evidence.json') && !fn.includes('eda_repo/');
+      })
+      .slice(0, 15);
     for (const evItem of evItems) {
       if (typeof evItem.url === 'string' && evItem.url.startsWith('https://')) {
         try {
@@ -3018,12 +3021,12 @@ async function bootstrap() {
             encoding: 'utf8',
           });
           const stNorm = String(res.status || '').toLowerCase();
-          if (terminalStates.has(stNorm) || pollCount >= 45) {
+          if (terminalStates.has(stNorm) || pollCount >= 90) {
             watcherStopped = true;
             clearInterval(watchTimer);
           }
         } catch {
-          if (pollCount >= 45) {
+          if (pollCount >= 90) {
             watcherStopped = true;
             clearInterval(watchTimer);
           }
@@ -3082,7 +3085,7 @@ async function bootstrap() {
         // Ignore trigger read error.
       }
     }
-    // Bounded strictly read-only status watcher for the active verified run (max 45 polls * 20s = 15m).
+    // Bounded strictly read-only status watcher for the active verified run (max 90 polls * 20s = 30m).
     if (fs.existsSync(KAGGLE_PUSH_RESULT_PATH)) {
       startReadOnlyWatcher();
     }
@@ -3109,6 +3112,324 @@ async function bootstrap() {
         // Ignore non-fatal inventory probe persistence failure.
       });
   }
+
+  // REV31 Mobile-First PWA Chat API (strictly authenticated via requireAdmin, zero simulated replies).
+  const BRAIN_CHAT_STATE_PATH = path.join(RUNTIME_DIR, 'brain_chat_state.json');
+  const BRAIN_CHAT_INBOX_PATH = path.join(RUNTIME_DIR, 'brain_chat_inbox.jsonl');
+  const BRAIN_CHAT_MODES = new Set(['conversation', 'planning', 'execution_proposal']);
+
+  interface BrainChatMessage {
+    id: string;
+    role: 'founder' | 'brain';
+    mode: string;
+    status: 'working' | 'replied' | 'failed' | 'unavailable';
+    text: string;
+    queuedForResume?: boolean;
+    provider?: string | null;
+    model?: string | null;
+    latencyMs?: number | null;
+    createdAt: string;
+    updatedAt?: string;
+  }
+
+  interface BrainChatStore {
+    sessionId: string;
+    updatedAt: string;
+    messages: BrainChatMessage[];
+  }
+
+  function loadBrainChatStore(): BrainChatStore {
+    ensureSafeDirs();
+    try {
+      if (fs.existsSync(BRAIN_CHAT_STATE_PATH)) {
+        const parsed = JSON.parse(fs.readFileSync(BRAIN_CHAT_STATE_PATH, 'utf8')) as Partial<BrainChatStore>;
+        if (Array.isArray(parsed.messages)) {
+          return {
+            sessionId:
+              typeof parsed.sessionId === 'string' && parsed.sessionId.trim()
+                ? parsed.sessionId.trim().slice(0, 80)
+                : `mobile-${crypto.randomBytes(6).toString('hex')}`,
+            updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+            messages: parsed.messages.slice(-200),
+          };
+        }
+      }
+    } catch {
+      // Fallback to clean store if corrupted.
+    }
+    return {
+      sessionId: `mobile-${crypto.randomBytes(6).toString('hex')}`,
+      updatedAt: new Date().toISOString(),
+      messages: [],
+    };
+  }
+
+  function saveBrainChatStore(store: BrainChatStore): void {
+    ensureSafeDirs();
+    const trimmed: BrainChatStore = {
+      sessionId: store.sessionId,
+      updatedAt: new Date().toISOString(),
+      messages: store.messages.slice(-200),
+    };
+    const tmp = `${BRAIN_CHAT_STATE_PATH}.tmp.${crypto.randomBytes(4).toString('hex')}`;
+    fs.writeFileSync(tmp, JSON.stringify(trimmed, null, 2) + '\n', { mode: 0o600, encoding: 'utf8' });
+    fs.renameSync(tmp, BRAIN_CHAT_STATE_PATH);
+    try {
+      fs.chmodSync(BRAIN_CHAT_STATE_PATH, 0o600);
+    } catch {
+      // Ignore chmod error on unsupported fs.
+    }
+  }
+
+  function readLatestKagglePollSummary(): { kernelStatus: string | null; polledAt: string | null } {
+    try {
+      if (fs.existsSync(KAGGLE_POLL_RESULT_PATH)) {
+        const raw = JSON.parse(fs.readFileSync(KAGGLE_POLL_RESULT_PATH, 'utf8')) as Record<string, unknown>;
+        return {
+          kernelStatus: typeof raw.status === 'string' ? redactServerText(raw.status).slice(0, 60) : null,
+          polledAt: typeof raw.polledAt === 'string' ? raw.polledAt : null,
+        };
+      }
+    } catch {
+      // Ignore read failure.
+    }
+    return { kernelStatus: null, polledAt: null };
+  }
+
+  function containsSecretLikeToken(text: string): boolean {
+    return redactServerText(text) !== text;
+  }
+
+  async function probeBrainChatAvailability(): Promise<Record<string, unknown>> {
+    const kaggleInfo = readLatestKagglePollSummary();
+    let liveState = 'unavailable';
+    let detail = 'Sessão do cérebro indisponível no momento. Mensagens ficam salvas em fila privada para retomada.';
+    let liveOnline = false;
+    try {
+      const stRes = await runModuleCliJson('brain.cli', 'status', {}, buildBrainChildEnv(), 8_000);
+      const conn = String(stRes.data.connection_state || 'configured_offline');
+      if (conn === 'conversation_verified_qwen' || conn === 'services_available_unverified') {
+        liveOnline = true;
+        liveState = 'online_live';
+        detail = 'Cérebro local conectado e pronto para conversar.';
+      } else if (conn === 'opencode_only_model_missing' || conn === 'ollama_only_opencode_offline') {
+        liveState = 'degraded';
+        detail = 'Apenas parte dos serviços do cérebro está ativa no momento.';
+      } else {
+        const ks = (kaggleInfo.kernelStatus || '').toLowerCase();
+        if (ks === 'running' || ks === 'queued') {
+          liveState = 'kaggle_busy';
+          detail = `Sessão Kaggle #155766090 em andamento (${kaggleInfo.kernelStatus}). Sem endpoint remoto direto exposto por segurança.`;
+        } else {
+          liveState = 'kaggle_session_idle';
+          detail = 'Cérebro fora de execução no momento (sessão batch do Kaggle encerrada). Suas mensagens ficam salvas na fila privada.';
+        }
+      }
+    } catch {
+      liveState = 'unavailable';
+      detail = 'Não foi possível verificar o cérebro local agora. Modo seguro de fila privada ativo.';
+    }
+
+    const store = loadBrainChatStore();
+    let queuedCount = 0;
+    try {
+      if (fs.existsSync(BRAIN_CHAT_INBOX_PATH)) {
+        queuedCount = fs
+          .readFileSync(BRAIN_CHAT_INBOX_PATH, 'utf8')
+          .split('\n')
+          .filter((l) => l.trim().length > 0).length;
+      }
+    } catch {
+      queuedCount = 0;
+    }
+
+    return {
+      ok: true,
+      availability: liveState,
+      liveOnline,
+      detail,
+      sessionId: store.sessionId,
+      messageCount: store.messages.length,
+      queuedCount,
+      kaggleKernelId: KAGGLE_CANONICAL_NUMERIC_ID,
+      kaggleStatus: kaggleInfo.kernelStatus,
+      kagglePolledAt: kaggleInfo.polledAt,
+      publicExposure: false,
+      simulatedRepliesEnabled: false,
+    };
+  }
+
+  app.use('/api/brain-chat', requireAdmin);
+
+  app.get('/api/brain-chat/status', async (_req: Request, res: Response) => {
+    const info = await probeBrainChatAvailability();
+    res.json(info);
+  });
+
+  app.get('/api/brain-chat/messages', (_req: Request, res: Response) => {
+    const store = loadBrainChatStore();
+    res.json({
+      ok: true,
+      sessionId: store.sessionId,
+      updatedAt: store.updatedAt,
+      messages: store.messages,
+    });
+  });
+
+  app.post('/api/brain-chat/send', async (req: Request, res: Response) => {
+    const raw = asPlainObject(req.body);
+    const rawMessage = typeof raw.message === 'string' ? raw.message.trim() : '';
+    const rawMode = typeof raw.mode === 'string' ? raw.mode.trim() : 'conversation';
+    const mode = BRAIN_CHAT_MODES.has(rawMode) ? rawMode : 'conversation';
+
+    if (!rawMessage) {
+      res.status(400).json({ ok: false, error_code: 'empty_message', message: 'Digite uma mensagem antes de enviar.' });
+      return;
+    }
+    if (rawMessage.length > 2_000) {
+      res.status(400).json({
+        ok: false,
+        error_code: 'message_too_long',
+        message: 'A mensagem deve ter no máximo 2.000 caracteres.',
+      });
+      return;
+    }
+    if (containsSecretLikeToken(rawMessage)) {
+      res.status(400).json({
+        ok: false,
+        error_code: 'secret_blocked',
+        message: 'Por segurança, não envie tokens, senhas ou chaves pelo chat.',
+      });
+      return;
+    }
+
+    const store = loadBrainChatStore();
+    const nowIso = new Date().toISOString();
+    const founderMsg: BrainChatMessage = {
+      id: `f-${crypto.randomBytes(6).toString('hex')}`,
+      role: 'founder',
+      mode,
+      status: 'replied',
+      text: rawMessage,
+      createdAt: nowIso,
+    };
+    const replyId = `b-${crypto.randomBytes(6).toString('hex')}`;
+    store.messages.push(founderMsg);
+
+    try {
+      const chatRes = await runModuleCliJson(
+        'brain.cli',
+        'chat',
+        { message: rawMessage, mode, session_id: store.sessionId },
+        buildBrainChildEnv(),
+        40_000,
+      );
+      if (chatRes.exitCode === 0 && chatRes.data.ok !== false && typeof chatRes.data.reply === 'string' && chatRes.data.reply.trim()) {
+        const brainMsg: BrainChatMessage = {
+          id: replyId,
+          role: 'brain',
+          mode,
+          status: 'replied',
+          text: redactServerText(String(chatRes.data.reply)),
+          provider: typeof chatRes.data.provider_reported === 'string' ? chatRes.data.provider_reported : null,
+          model: typeof chatRes.data.model_reported === 'string' ? chatRes.data.model_reported : null,
+          latencyMs: typeof chatRes.data.latency_ms === 'number' ? chatRes.data.latency_ms : null,
+          createdAt: new Date().toISOString(),
+        };
+        if (typeof chatRes.data.session_id === 'string' && chatRes.data.session_id.trim()) {
+          store.sessionId = chatRes.data.session_id.trim().slice(0, 80);
+        }
+        store.messages.push(brainMsg);
+        saveBrainChatStore(store);
+        res.status(201).json({ ok: true, liveReply: true, founderMessage: founderMsg, replyMessage: brainMsg, sessionId: store.sessionId });
+        return;
+      }
+
+      // Honest unavailable/offline path: save message privately for later resume (never fabricate a reply).
+      const errCode = String(chatRes.data.error_code || 'brain_unavailable');
+      const isOffline =
+        errCode === 'opencode_offline' ||
+        errCode === 'ollama_offline' ||
+        errCode === 'configured_offline' ||
+        errCode === 'model_missing';
+      const queuedEntry = {
+        id: founderMsg.id,
+        session_id: store.sessionId,
+        mode,
+        prompt: redactServerText(rawMessage),
+        queued_at: nowIso,
+        reason: errCode,
+      };
+      ensureSafeDirs();
+      fs.appendFileSync(BRAIN_CHAT_INBOX_PATH, JSON.stringify(queuedEntry) + '\n', { mode: 0o600, encoding: 'utf8' });
+
+      const statusMsg: BrainChatMessage = {
+        id: replyId,
+        role: 'brain',
+        mode,
+        status: isOffline ? 'unavailable' : 'failed',
+        queuedForResume: true,
+        text: isOffline
+          ? 'Cérebro indisponível no momento (nenhuma sessão ativa conectada). Sua mensagem foi salva na fila privada para retomada assim que o cérebro voltar online.'
+          : redactServerText(
+              String(chatRes.data.message || 'Falha ao consultar o cérebro agora. Sua mensagem foi salva na fila privada.'),
+            ),
+        createdAt: new Date().toISOString(),
+      };
+      store.messages.push(statusMsg);
+      saveBrainChatStore(store);
+      res.status(isOffline ? 202 : 502).json({
+        ok: true,
+        liveReply: false,
+        queuedForResume: true,
+        founderMessage: founderMsg,
+        replyMessage: statusMsg,
+        sessionId: store.sessionId,
+      });
+    } catch (err) {
+      const queuedEntry = {
+        id: founderMsg.id,
+        session_id: store.sessionId,
+        mode,
+        prompt: redactServerText(rawMessage),
+        queued_at: nowIso,
+        reason: 'timeout_or_error',
+      };
+      ensureSafeDirs();
+      fs.appendFileSync(BRAIN_CHAT_INBOX_PATH, JSON.stringify(queuedEntry) + '\n', { mode: 0o600, encoding: 'utf8' });
+      const statusMsg: BrainChatMessage = {
+        id: replyId,
+        role: 'brain',
+        mode,
+        status: 'failed',
+        queuedForResume: true,
+        text: redactServerText(
+          `Não foi possível obter resposta agora (${err instanceof Error ? err.message : 'erro'}). Sua mensagem foi preservada na fila privada.`,
+        ),
+        createdAt: new Date().toISOString(),
+      };
+      store.messages.push(statusMsg);
+      saveBrainChatStore(store);
+      res.status(202).json({
+        ok: true,
+        liveReply: false,
+        queuedForResume: true,
+        founderMessage: founderMsg,
+        replyMessage: statusMsg,
+        sessionId: store.sessionId,
+      });
+    }
+  });
+
+  app.post('/api/brain-chat/clear', (_req: Request, res: Response) => {
+    const nextStore: BrainChatStore = {
+      sessionId: `mobile-${crypto.randomBytes(6).toString('hex')}`,
+      updatedAt: new Date().toISOString(),
+      messages: [],
+    };
+    saveBrainChatStore(nextStore);
+    res.json({ ok: true, sessionId: nextStore.sessionId, messages: [] });
+  });
 
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.join(__dirname, 'dist'));
   if (isProd) {

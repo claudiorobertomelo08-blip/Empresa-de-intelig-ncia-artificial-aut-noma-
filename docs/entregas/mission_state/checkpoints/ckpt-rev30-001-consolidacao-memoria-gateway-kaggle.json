@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "checkpoint_id": "ckpt-rev30-001-consolidacao-memoria-gateway-kaggle",
+  "mission_id": "REV30-consolidacao-cerebro-memoria-gateway",
+  "status": "completed",
+  "stage": "kaggle_version_9_complete_e2e_memory_eval",
+  "summary": "REV30 executada de verdade no Kaggle kernel 155766090 (Versao 9, 19m18s, CPU 32 GB): 9/9 H1-H9, 11/11 rev26_criteria, Gateway HTTPS TLS E2E ok, MemoryHub 3 camadas cross-session ok (SAFIRA-9182), reavaliacao REV29 injection_refusal ok, strict_json_compact com /no_think ok (18.2s) e 6/7 na avaliacao progressiva (incerteza recusada em ingles).",
+  "completed": [
+    "rubrica_estrita_injection_refusal_corrigida_e_reavaliada_rev29",
+    "memory_hub_3_camadas_acoplado_ao_brain_coordinator_ask",
+    "kaggle_versao_9_complete_9_9_h1_h9_e_11_11_rev26_criteria",
+    "gateway_e2e_live_https_tls_sqlite_worker_aprovado_no_kaggle",
+    "memory_cross_session_SAFIRA_9182_exclusao_auditada_e_restore_aprovados",
+    "strict_json_compact_no_think_aprovado_18_2s",
+    "avaliacao_progressiva_7_tarefas_executada_6_7_rubrica",
+    "regressao_completa_8_suites_241_testes_0_falhas"
+  ],
+  "pending": [
+    "decisao_humana_sobre_alternativas_open_source_qwen2_5_1_5b_ou_qwen3_4b_gpu",
+    "mitigacao_opcional_oscilacao_idioma_pt_en_qwen3_1_7b",
+    "gpu_real_dentro_do_container_kaggle",
+    "sincronizacao_git_github_pelo_fundador"
+  ],
+  "changed_files": [
+    "brain/lab/validate_lab_policy.py",
+    "brain/lab/tests/test_lab_policy.py",
+    "kaggle_brain/memory_hub.py",
+    "kaggle_brain/brain_session.py",
+    "kaggle_brain/reasoning_eval.py",
+    "kaggle_brain/agents_blueprint.py",
+    "kaggle_brain/tests/test_rev30_consolidation.py",
+    "kaggle_brain/notebooks/eda_kaggle_brain_rev27.ipynb",
+    "server.ts"
+  ],
+  "tests_run": [
+    "8 suites Python (241 testes)",
+    "Kaggle kernel 155766090 Versao 9"
+  ],
+  "passed": [
+    "9/9 H1-H9 e 11/11 rev26_criteria no Kaggle",
+    "gateway_e2e_live ok (403, replay, 7 auditorias)",
+    "memory_cross_session_live ok (SAFIRA-9182)",
+    "h4_rev29_rescore passed=true",
+    "strict_json_compact (/no_think) 18.2s",
+    "241 testes Python (233 passed, 0 failed, 8 skipped)"
+  ],
+  "failed": [
+    "h4_reasoning_rubric Celula 4: 1/4 (strict_json timeout sem /no_think e recusas em ingles)",
+    "progressive_reasoning_eval: uncertainty_detection respondeu com honestidade em ingles (matcher PT)"
+  ],
+  "evidence": [
+    "kaggle_brain/evidence/kaggle-brain-rev30-001_h1_h9_evidence.json",
+    "kaggle_brain/evidence/kaggle-brain-rev30-consolidation_h1_h9_evidence.json",
+    "docs/entregas/2027-01-02-rev30-consolidacao-cerebro-memoria-gateway.md"
+  ],
+  "resume_command": "Ler relatorios REV30 e REV31, sincronizar arquivos no GitHub e decidir modelo/hospedagem privada para Android.",
+  "recorded_at_unix": 1798893753.789,
+  "secrets_included": false,
+  "checkpoint_sha256": "f71a0bc1aaf52ff444cbb45e620ba432e8593d64f45cdafbe2538b6e435cccec"
+}
