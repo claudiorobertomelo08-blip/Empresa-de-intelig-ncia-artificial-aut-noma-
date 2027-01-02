@@ -968,6 +968,73 @@ class TestKaggleBrainRev24(unittest.TestCase):
             self.assertTrue(meta["isPrivate"])
             self.assertTrue(Path(staged["staged_inbox_path"]).is_file())
 
+    def test_opencode_v2_waits_for_assistant_finish_before_returning(self) -> None:
+        from kaggle_brain.opencode_v2_client import OpenCodeV2Client
+
+        poll_state = {"count": 0}
+
+        class StreamingStubHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def _send_json(self, code: int, obj: object) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/api/session":
+                    self._send_json(200, {"data": {"id": "ses-stream-test"}})
+                    return
+                if self.path == "/api/session/ses-stream-test/prompt":
+                    self._send_json(200, {"data": {"id": "msg-user-1"}})
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+            def do_GET(self) -> None:
+                if self.path == "/api/session/ses-stream-test/message":
+                    poll_state["count"] += 1
+                    if poll_state["count"] == 1:
+                        text, finish, completed = "AZ", None, None
+                    elif poll_state["count"] == 2:
+                        text, finish, completed = "AZUL-", None, None
+                    else:
+                        text, finish, completed = "AZUL-4829", "stop", 1798889999
+                    self._send_json(
+                        200,
+                        {
+                            "data": [
+                                {
+                                    "id": "msg-asst-1",
+                                    "type": "assistant",
+                                    "model": {"providerID": "ollama", "id": "qwen3-1.7b-32k"},
+                                    "content": [{"type": "text", "text": text}],
+                                    "finish": finish,
+                                    "time": {"created": 1798889990, **({"completed": completed} if completed else {})},
+                                }
+                            ]
+                        },
+                    )
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+        srv, url = _start_stub(StreamingStubHandler)
+        try:
+            client = OpenCodeV2Client(base_url=url, timeout_seconds=5.0, poll_interval_seconds=0.05)
+            res = client.send_message(message="Qual e o codigo?", mode="conversation")
+            self.assertEqual(poll_state["count"], 3)
+            self.assertEqual(res["reply"], "AZUL-4829")
+            self.assertEqual(res["finish"], "stop")
+            self.assertEqual(res["time_completed"], 1798889999)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

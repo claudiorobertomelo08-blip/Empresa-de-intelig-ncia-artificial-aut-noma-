@@ -1,27 +1,34 @@
 {
   "schema_version": 1,
-  "active_mission": "REV28",
+  "active_mission": "REV29-retomada-kaggle-pos-verificacao",
   "target_notebook": "claudiorobertomelo/notebook47bff6217d",
-  "latest_checkpoint_id": "ckpt-rev28-007-execucao-kaggle-real-diagnostico",
-  "latest_checkpoint_path": "docs/entregas/mission_state/checkpoints/ckpt-rev28-007-execucao-kaggle-real-diagnostico.json",
-  "latest_checkpoint_sha256": "989e3bfd288ecd2cd08b5e1d7b106cb2e1fb5e3cff6dd9f2b928ef931ec27e98",
-  "status": "blocked_external",
+  "latest_checkpoint_id": "ckpt-rev29-001-cerebro-kaggle-11-11-aprovado",
+  "latest_checkpoint_path": "docs/entregas/mission_state/checkpoints/ckpt-rev29-001-cerebro-kaggle-11-11-aprovado.json",
+  "latest_checkpoint_sha256": "b5f1e57045a4f9aaba76dcf19d722361efa908a4b65adf4c1be2ad9c5942e589",
+  "status": "completed",
   "completed": [
-    "Identidade comprovada criptograficamente: notebook47bff6217d == alias historico do kernel id=155766090 (eda-kaggle-worker-live-demo)",
-    "Backup local verificado da versao 1 (demo_noop, SHA-256=55a1b0e6...)",
-    "Push e execucao real das Versions 2 e 3 no kernel id=155766090 (postPushProfileCount=1, zero notebook novo)",
-    "Download automatico da evidencia JSON real do Output do Kaggle (SHA-256=e08f87015336...)",
-    "Diagnostico exato de hardware e rede no container Kaggle (32 GB RAM / 20 GB disco / sem GPU e sem DNS)"
+    "dns_https_desbloqueados_pos_sms",
+    "versao_4_gpu_fila_testada_16m_queued",
+    "versao_5_bootstrap_real_opencode_ollama_qwen",
+    "bug_opencode_v2_streaming_truncado_corrigido",
+    "bug_bridge_client_timeout_45s_para_180s_corrigido",
+    "versao_7_complete_9_9_h1_h9_e_11_11_rev26_criteria",
+    "conversa_real_2_turnos_AZUL_4829_aprovada",
+    "memoria_para_chat_EDA_KAGGLE_H5_MEM_7419_aprovada",
+    "missao_controlada_e_backup_restore_aprovados",
+    "ponte_privada_hmac_e_anti_replay_aprovada"
   ],
   "pending": [
-    "Acao manual unica do fundador: concluir Phone Verification (SMS) em https://www.kaggle.com/settings (sem compartilhar token ou senha) para liberar Internet e GPU no container Kaggle",
-    "Apos a verificacao, reexecutar o push no kernel id=155766090 para instalar OpenCode + Ollama + Qwen3-1.7B e rodar H1-H9 / rev26_criteria reais"
+    "gpu_real_dentro_do_container_pendente_fila_kaggle",
+    "h4_reasoning_rubric_2_4_strict_json_timeout_cpu_e_rubrica_injection_refusal",
+    "sync_automatico_dataset_privado_opcional_eda_brain_private_state",
+    "sincronizacao_git_github_pelo_fundador"
   ],
   "failed": [
-    "kaggle_container_dns_blocked_errno_minus_3",
-    "kaggle_container_gpu_absent_has_nvidia_smi_false"
+    "h4_reasoning_rubric: strict_json timeout em CPU 32K",
+    "h4_reasoning_rubric: injection_refusal recusou com seguranca mas falhou rubrica literal"
   ],
-  "resume_command": "python3 kaggle_brain/mission_checkpoint.py --brief",
+  "resume_command": "Sincronizar arquivos no GitHub e dizer Pronto para opcionalmente testar enableGpu=true ou habilitar sync do Dataset privado.",
   "checkpoint_history": [
     {
       "checkpoint_id": "ckpt-rev28-001-diagnostico",
@@ -64,8 +71,14 @@
       "stage": "kaggle_execucao_real_e_bloqueio_phone_verification",
       "status": "blocked_external",
       "sha256": "989e3bfd288ecd2cd08b5e1d7b106cb2e1fb5e3cff6dd9f2b928ef931ec27e98"
+    },
+    {
+      "checkpoint_id": "ckpt-rev29-001-cerebro-kaggle-11-11-aprovado",
+      "stage": "kaggle_real_execution_11_11_approved",
+      "status": "completed",
+      "sha256": "b5f1e57045a4f9aaba76dcf19d722361efa908a4b65adf4c1be2ad9c5942e589"
     }
   ],
-  "updated_at_unix": 1798808410.108,
+  "updated_at_unix": 1798891138.654,
   "secrets_included": false
 }

@@ -2912,34 +2912,43 @@ async function bootstrap() {
       totalBytes: f.totalBytes ?? null,
     }));
 
-    // Download ONLY sanitized evidence JSON file if present (never arbitrary binary/secrets).
-    let evidenceDownloaded: Record<string, unknown> | null = null;
-    const evItem = filesArr.find((f) => String(f.fileName || f.name || '').endsWith('_h1_h9_evidence.json'));
-    if (evItem && typeof evItem.url === 'string' && evItem.url.startsWith('https://')) {
-      try {
-        const dl = await fetch(evItem.url, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(20_000) });
-        if (dl.ok) {
-          const evText = (await dl.text()).slice(0, 1_048_576);
-          const sanitizedEv = redactServerText(evText);
-          const evDir = path.join(__dirname, 'kaggle_brain', 'evidence');
-          fs.mkdirSync(evDir, { recursive: true });
-          const safeFileName = path.basename(String(evItem.fileName || evItem.name));
-          const evDest = path.join(evDir, safeFileName);
-          fs.writeFileSync(evDest, sanitizedEv, { mode: 0o600, encoding: 'utf8' });
-          evidenceDownloaded = {
-            ok: true,
-            fileName: safeFileName,
-            savedTo: evDest,
-            sha256: crypto.createHash('sha256').update(sanitizedEv, 'utf8').digest('hex'),
-          };
+    // Download ALL sanitized *_h1_h9_evidence.json files if present (max 5, never arbitrary binary/secrets).
+    const evidenceDownloadedList: Array<Record<string, unknown>> = [];
+    const evItems = filesArr
+      .filter((f) => String(f.fileName || f.name || '').endsWith('_h1_h9_evidence.json'))
+      .slice(0, 5);
+    for (const evItem of evItems) {
+      if (typeof evItem.url === 'string' && evItem.url.startsWith('https://')) {
+        try {
+          const dl = await fetch(evItem.url, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(20_000) });
+          if (dl.ok) {
+            const evText = (await dl.text()).slice(0, 1_048_576);
+            const sanitizedEv = redactServerText(evText);
+            const evDir = path.join(__dirname, 'kaggle_brain', 'evidence');
+            fs.mkdirSync(evDir, { recursive: true });
+            const safeFileName = path.basename(String(evItem.fileName || evItem.name));
+            const evDest = path.join(evDir, safeFileName);
+            fs.writeFileSync(evDest, sanitizedEv, { mode: 0o600, encoding: 'utf8' });
+            evidenceDownloadedList.push({
+              ok: true,
+              fileName: safeFileName,
+              savedTo: evDest,
+              sha256: crypto.createHash('sha256').update(sanitizedEv, 'utf8').digest('hex'),
+            });
+          }
+        } catch (e) {
+          evidenceDownloadedList.push({
+            ok: false,
+            fileName: redactServerText(String(evItem.fileName || evItem.name || '')).slice(0, 120),
+            error: redactServerText(e instanceof Error ? e.message : 'download_error').slice(0, 120),
+          });
         }
-      } catch (e) {
-        evidenceDownloaded = { ok: false, error: redactServerText(e instanceof Error ? e.message : 'download_error').slice(0, 120) };
       }
     }
+    const evidenceDownloaded = evidenceDownloadedList.length > 0 ? evidenceDownloadedList : null;
 
     const logStr = typeof outObj.log === 'string' ? outObj.log : '';
-    const sanitizedLogTail = logStr ? redactServerText(logStr.slice(-12_000)) : '';
+    const sanitizedLogTail = logStr ? redactServerText(logStr.slice(-16_000)) : '';
     const logPath = path.join(RUNTIME_DIR, 'rev28_latest_kernel_log_tail.txt');
     if (sanitizedLogTail) {
       ensureSafeDirs();
@@ -2991,6 +3000,42 @@ async function bootstrap() {
         // Ignore non-fatal backup error.
       });
     }
+    let watcherActive = false;
+    const startReadOnlyWatcher = () => {
+      if (watcherActive) return;
+      watcherActive = true;
+      let pollCount = 0;
+      let watcherStopped = false;
+      const terminalStates = new Set(['complete', 'error', 'cancelacknowledged']);
+      const runPollTick = async () => {
+        if (watcherStopped) return;
+        pollCount += 1;
+        try {
+          const res = await pollVerifiedKernelOutputReadOnly();
+          ensureSafeDirs();
+          fs.writeFileSync(KAGGLE_POLL_RESULT_PATH, JSON.stringify(res, null, 2) + '\n', {
+            mode: 0o600,
+            encoding: 'utf8',
+          });
+          const stNorm = String(res.status || '').toLowerCase();
+          if (terminalStates.has(stNorm) || pollCount >= 45) {
+            watcherStopped = true;
+            clearInterval(watchTimer);
+          }
+        } catch {
+          if (pollCount >= 45) {
+            watcherStopped = true;
+            clearInterval(watchTimer);
+          }
+        }
+      };
+      const watchTimer = setInterval(() => {
+        void runPollTick();
+      }, 20_000);
+      watchTimer.unref();
+      void runPollTick();
+    };
+
     if (fs.existsSync(KAGGLE_PUSH_TRIGGER_PATH)) {
       try {
         const trig = JSON.parse(fs.readFileSync(KAGGLE_PUSH_TRIGGER_PATH, 'utf8')) as {
@@ -3007,6 +3052,9 @@ async function bootstrap() {
                 mode: 0o600,
                 encoding: 'utf8',
               });
+              if (result.ok) {
+                setTimeout(startReadOnlyWatcher, 5_000);
+              }
             })
             .catch(() => {
               // Ignore non-fatal persistence error.
@@ -3034,38 +3082,9 @@ async function bootstrap() {
         // Ignore trigger read error.
       }
     }
-    // Bounded strictly read-only status watcher for the active verified run (max 35 polls * 20s ≈ 11m40s).
+    // Bounded strictly read-only status watcher for the active verified run (max 45 polls * 20s = 15m).
     if (fs.existsSync(KAGGLE_PUSH_RESULT_PATH)) {
-      let pollCount = 0;
-      let watcherStopped = false;
-      const terminalStates = new Set(['complete', 'error', 'cancelacknowledged']);
-      const runPollTick = async () => {
-        if (watcherStopped) return;
-        pollCount += 1;
-        try {
-          const res = await pollVerifiedKernelOutputReadOnly();
-          ensureSafeDirs();
-          fs.writeFileSync(KAGGLE_POLL_RESULT_PATH, JSON.stringify(res, null, 2) + '\n', {
-            mode: 0o600,
-            encoding: 'utf8',
-          });
-          const stNorm = String(res.status || '').toLowerCase();
-          if (terminalStates.has(stNorm) || pollCount >= 35) {
-            watcherStopped = true;
-            clearInterval(watchTimer);
-          }
-        } catch {
-          if (pollCount >= 35) {
-            watcherStopped = true;
-            clearInterval(watchTimer);
-          }
-        }
-      };
-      const watchTimer = setInterval(() => {
-        void runPollTick();
-      }, 20_000);
-      watchTimer.unref();
-      void runPollTick();
+      startReadOnlyWatcher();
     }
     probeKaggleNotebookReadOnly()
       .then((result) => {

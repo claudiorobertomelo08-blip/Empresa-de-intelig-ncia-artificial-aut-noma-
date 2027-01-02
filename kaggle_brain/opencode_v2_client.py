@@ -111,7 +111,7 @@ class OpenCodeV2Client:
         password: str | None = None,
         username: str = "opencode",
         expected_model: str | None = None,
-        timeout_seconds: float = 120.0,
+        timeout_seconds: float = 180.0,
         poll_interval_seconds: float = 0.4,
     ) -> None:
         raw_url = base_url if base_url is not None else (os.environ.get("OPENCODE_SERVER_URL") or DEFAULT_OPENCODE_URL)
@@ -122,6 +122,19 @@ class OpenCodeV2Client:
         self.expected_model = (expected_model or "").strip() or None
         self.timeout_seconds = float(timeout_seconds)
         self.poll_interval_seconds = float(poll_interval_seconds)
+
+    @staticmethod
+    def _is_assistant_message_finished(msg: dict[str, Any]) -> bool:
+        finish = msg.get("finish")
+        if isinstance(finish, str) and finish.strip().lower() not in ("", "pending", "in-progress", "running", "streaming"):
+            return True
+        time_obj = msg.get("time")
+        if isinstance(time_obj, dict) and time_obj.get("completed"):
+            return True
+        status = str(msg.get("status") or "").strip().lower()
+        if status in ("completed", "done", "finished", "stop", "stopped", "error", "aborted", "cancelled"):
+            return True
+        return False
 
     def _auth_headers(self) -> dict[str, str]:
         if not self._password:
@@ -302,7 +315,7 @@ class OpenCodeV2Client:
                             texts.append(part["text"].strip())
                         elif ptype in _TOOL_CONTENT_TYPES:
                             tool_names.append(redact_text(str(part.get("tool") or part.get("name") or ptype))[:48])
-                    if texts:
+                    if texts and self._is_assistant_message_finished(msg):
                         latency_ms = round((time.monotonic() - started) * 1000.0, 1)
                         model_obj = msg.get("model") if isinstance(msg.get("model"), dict) else {}
                         provider_reported = redact_text(str(model_obj.get("providerID") or ""))[:80] or None
@@ -314,6 +327,7 @@ class OpenCodeV2Client:
                             target_model=expected_target,
                             fallback_model=DEFAULT_FALLBACK_MODEL,
                         )
+                        time_obj = msg.get("time") if isinstance(msg.get("time"), dict) else {}
                         return {
                             "ok": True,
                             "source": "opencode_v2_live",
@@ -333,8 +347,9 @@ class OpenCodeV2Client:
                             "executed_actions": bool(tool_names),
                             "tokens": msg.get("tokens") if isinstance(msg.get("tokens"), dict) else None,
                             "finish": msg.get("finish"),
+                            "time_completed": time_obj.get("completed"),
                         }
             time.sleep(self.poll_interval_seconds)
 
-        detail = last_retry_error or "nenhuma resposta do assistente dentro do tempo limite."
+        detail = last_retry_error or "nenhuma resposta concluida do assistente dentro do tempo limite."
         raise OpenCodeBrainError("timeout", f"OpenCode v2 nao concluiu resposta: {detail}", status_code=504)

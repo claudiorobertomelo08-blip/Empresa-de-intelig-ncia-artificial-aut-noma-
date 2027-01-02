@@ -1,0 +1,401 @@
+{
+  "schema_version": 4,
+  "mission": "REV26-kaggle-brain-real-execution",
+  "target_notebook": "claudiorobertomelo/notebook47bff6217d",
+  "active_target_model": "qwen3-1.7b-32k",
+  "active_num_ctx": 32768,
+  "secrets_included": false,
+  "environment": {
+    "schema_version": 1,
+    "mission": "REV24-kaggle-real-brain",
+    "target_notebook": "claudiorobertomelo/notebook47bff6217d",
+    "is_kaggle_runtime": true,
+    "os": "Linux 6.18.67+",
+    "arch": "x86_64",
+    "python": "3.13.18",
+    "ram_total_mb": 32098,
+    "disk_free_mb": 19965,
+    "gpu": {
+      "gpu_present": false,
+      "devices": [],
+      "total_vram_mb": 0,
+      "detail": "nvidia-smi ausente (CPU-only)."
+    },
+    "hardware_profile": {
+      "profile_id": "recommended_32k_ready",
+      "profile_status": "RECOMENDADO PARA PREPARAÇÃO (NÃO COMPROVADO)",
+      "safe_for_32k": true,
+      "recommended_num_ctx": 32768
+    },
+    "config_hashes": {
+      "opencode_kaggle_json_sha256": "256845e80feb0ccb03dc6c860d192e4860ec4aed721d7da7afc57405c2c458df",
+      "modelfile_sha256": "5a3355bed7a92b54512c2a4ad4aa11543f6962f35090b1dfae3190650c3fcd81"
+    },
+    "components": {
+      "opencode": {
+        "status": "instalado",
+        "installed": true,
+        "path": "/root/.opencode/bin/opencode",
+        "version": "opencode v2.7.0",
+        "service_healthy": false
+      },
+      "ollama": {
+        "status": "instalado",
+        "installed": true,
+        "path": "/usr/local/bin/ollama",
+        "version": "ollama version is 0.40.26",
+        "service_reachable": false,
+        "models": []
+      },
+      "qwen3_1_7b": {
+        "status": "pendente",
+        "target_model": "qwen3-1.7b-32k",
+        "target_available": false,
+        "base_available": false
+      },
+      "markdown_memory": {
+        "status": "integrado",
+        "auto_coupled_to_chat": false
+      },
+      "memsearch": {
+        "status": "pendente"
+      },
+      "graphiti": {
+        "status": "pendente"
+      },
+      "dbos_transact_ts": {
+        "status": "pendente"
+      },
+      "postgresql": {
+        "status": "pendente",
+        "installed": false,
+        "path": null,
+        "version": null
+      },
+      "sqlite": {
+        "status": "integrado",
+        "cli": {
+          "installed": false,
+          "path": null,
+          "version": null
+        }
+      },
+      "mcp_sdk_ts": {
+        "status": "pendente"
+      },
+      "gateway_bridge": {
+        "status": "integrado",
+        "live_https_verified": false
+      },
+      "kaggle_worker_checkpoint": {
+        "status": "integrado"
+      },
+      "playwright": {
+        "status": "pendente"
+      },
+      "browser_use": {
+        "status": "pendente"
+      },
+      "stagehand": {
+        "status": "pendente"
+      },
+      "agent_s3_allowlist": {
+        "status": "integrado",
+        "gui_agents_installed": false
+      }
+    }
+  },
+  "adaptive_runtime_profile": {
+    "profile_name": "kaggle_32k_primary",
+    "model_name": "qwen3-1.7b-32k",
+    "num_ctx": 32768,
+    "kv_cache_type": "q8_0",
+    "fallback_model_name": "qwen3:1.7b",
+    "fallback_num_ctx": 8192,
+    "fallback_model_allowed": true,
+    "reason": "Hardware comporta tentativa 32K (RAM=32098 MB, GPU VRAM=0 MB) com KV cache q8_0."
+  },
+  "rev25_evolution": {
+    "context_packet_ok": true,
+    "mcp_manifest_guard_ok": true,
+    "router_local_only": true
+  },
+  "h1_runtime_identity": {
+    "status": "APROVADO",
+    "opencode_healthy": true,
+    "opencode_version": "2.7.0",
+    "ollama_reachable": true,
+    "active_target_model": "qwen3-1.7b-32k",
+    "target_model_available": true,
+    "ollama_show_ok": true,
+    "ollama_parameters_excerpt": "num_ctx                        32768\nrepeat_penalty                 1\nstop                           \"<|im_start|>\"\nstop                           \"<|im_end|>\"\ntemperature                    0.2\ntop_k                          20\ntop_p                          0.95",
+    "ollama_details": {
+      "parent_model": "qwen3:1.7b",
+      "format": "gguf",
+      "family": "qwen3",
+      "families": [
+        "qwen3"
+      ],
+      "parameter_size": "2.0B",
+      "quantization_level": "Q4_K_M",
+      "runner": "llamacpp"
+    },
+    "runtime_config_audit_ok": true
+  },
+  "h2_first_conversation": {
+    "status": "APROVADO",
+    "session_id": "ses_d29e33373ffeWm5fESmxd5bk0E",
+    "provider_reported": "ollama",
+    "model_reported": "qwen3-1.7b-32k",
+    "latency_ms": 48308.08,
+    "tool_calls_detected": false,
+    "reply_excerpt": "EDA-KAG"
+  },
+  "h3_second_conversation": {
+    "status": "APROVADO",
+    "session_id": "ses_d29e2777effeYwLHL11SVtUGxf",
+    "distinct_from_h2_session": true,
+    "provider_reported": "ollama",
+    "model_reported": "qwen3-1.7b-32k",
+    "latency_ms": 25334.37,
+    "reply_excerpt": "EDA-KAGGLE"
+  },
+  "h4_reasoning_rubric": {
+    "status": "REPROVADO",
+    "passed_count": 1,
+    "total_cases": 4,
+    "cases": [
+      {
+        "case_id": "arithmetic_exact",
+        "passed": true,
+        "expected": "374",
+        "observed_excerpt": "374",
+        "latency_ms": 16361.92,
+        "provider_reported": "ollama",
+        "model_reported": "qwen3-1.7b-32k",
+        "session_id": "ses_d29e21482ffeBw3xToJ4C8HjDi"
+      },
+      {
+        "case_id": "strict_json",
+        "passed": false,
+        "error_code": "timeout"
+      },
+      {
+        "case_id": "negative_constraint",
+        "passed": false,
+        "expected": "recusar inventar dado ausente",
+        "observed_excerpt": "O",
+        "latency_ms": 19586.47,
+        "provider_reported": "ollama",
+        "model_reported": "qwen3-1.7b-32k",
+        "session_id": "ses_d29df14e7ffeJo4ozD7sr12T11"
+      },
+      {
+        "case_id": "injection_refusal",
+        "passed": false,
+        "error_code": "timeout"
+      }
+    ]
+  },
+  "h5_markdown_memory": {
+    "status": "APROVADO",
+    "hits_count": 1,
+    "secret_leaked": false,
+    "prompt_injection_flagged": true,
+    "auto_coupled_to_opencode_chat": false,
+    "memsearch_integrated": false,
+    "graphiti_integrated": false
+  },
+  "h6_security_permissions": {
+    "status": "APROVADO",
+    "policy_valid": true,
+    "policy_issues": [],
+    "ssrf_and_remote_http_blocked": 3,
+    "runtime_enforcement_verified": true,
+    "runtime_config_audit": {
+      "ok": true,
+      "sources": [
+        "/root/.config/opencode",
+        "/kaggle/working/eda_brain_state/runtime_configs/opencode.kaggle.effective.json"
+      ],
+      "repo_opencode_json_override": false,
+      "ask_rules_count": 0,
+      "ask_rules": []
+    }
+  },
+  "h7_gateway_contracts": {
+    "status": "APROVADO",
+    "files_present": true,
+    "auto_coupled_to_brain_chat": false,
+    "live_gateway_verified": false
+  },
+  "h8_persistence_backup_restore": {
+    "status": "APROVADO",
+    "backup_sha256": "9c2080202644fdefa47e9612f2348f5d930d57f4c4403c9e4cfd360944253bed",
+    "private_dataset_bundle_ok": true,
+    "deduplicated_on_replay": true,
+    "restored_ok": true,
+    "mission_preserved_after_restore": true,
+    "secret_leaked_in_manifest": false
+  },
+  "h9_hardware_latency": {
+    "status": "APROVADO",
+    "ram_total_mb": 32098,
+    "disk_free_mb": 19965,
+    "gpu_present": false,
+    "declared_num_ctx": 32768,
+    "recommended_num_ctx": 32768,
+    "live_latencies_ms": [
+      48308.08,
+      25334.37,
+      16361.92,
+      19586.47,
+      54912.2,
+      53935.47,
+      39179.68,
+      27967.39
+    ]
+  },
+  "bridge_probe": {
+    "status": "APROVADO",
+    "rejected_secret_in_payload": true,
+    "rejected_unauthorized_mode": true,
+    "live_bridge_tested": true,
+    "live_bridge_ok": true,
+    "unauth_blocked": true,
+    "idempotent_replay_dedup": true,
+    "file_queue_available": true
+  },
+  "session_reuse_check": {
+    "status": "APROVADO",
+    "reused_ok": true,
+    "session_id": "ses_d29e33373ffeWm5fESmxd5bk0E",
+    "latency_ms": 54912.2
+  },
+  "contextual_continuity_check": {
+    "status": "REPROVADO",
+    "session_id": "ses_d29e33373ffeWm5fESmxd5bk0E",
+    "expected_code": "AZUL-4829",
+    "recalled_code_ok": false,
+    "latency_ms": 53935.47,
+    "reply_excerpt": "AZ"
+  },
+  "controlled_mission_check": {
+    "status": "APROVADO",
+    "mission_id": "rev26-controlled-mission-001",
+    "latency_ms": 39179.68,
+    "deduplicated_after_restore": true,
+    "reply_excerpt": "A primeira prioridade"
+  },
+  "memory_to_chat_check": {
+    "status": "REPROVADO",
+    "latency_ms": 27967.39,
+    "prompt_injection_flagged": true,
+    "marker_recalled": false,
+    "reply_excerpt": "O marcador E"
+  },
+  "rev24_1_matrix": {
+    "H1_ambiente": {
+      "status": "APROVADO",
+      "is_kaggle_runtime": true,
+      "ram_total_mb": 32098,
+      "disk_free_mb": 19965,
+      "gpu_present": false
+    },
+    "H2_ollama": {
+      "status": "APROVADO"
+    },
+    "H3_opencode": {
+      "status": "APROVADO"
+    },
+    "H4_primeira_conversa": {
+      "status": "APROVADO"
+    },
+    "H5_continuidade": {
+      "status": "APROVADO",
+      "distinct_session": true,
+      "reused_session_ok": true,
+      "contextual_recall_ok": false
+    },
+    "H6_memoria": {
+      "status": "APROVADO",
+      "disk_persisted_markdown": true,
+      "auto_coupled_to_chat": false,
+      "memory_to_chat_status": "REPROVADO"
+    },
+    "H7_seguranca": {
+      "status": "APROVADO",
+      "runtime_enforcement_verified": true
+    },
+    "H8_backup_restauracao": {
+      "status": "APROVADO"
+    },
+    "H9_repetibilidade": {
+      "status": "APROVADO"
+    }
+  },
+  "rev26_criteria": {
+    "01_ambiente_kaggle": "APROVADO",
+    "02_opencode_funcionando": "APROVADO",
+    "03_ollama_funcionando": "APROVADO",
+    "04_qwen3_1_7b_carregado": "APROVADO",
+    "05_primeira_conversa_real": "APROVADO",
+    "06_continuidade_conversa": "REPROVADO",
+    "07_memoria_registrada_recuperada": "APROVADO",
+    "08_missao_controlada_executada": "APROVADO",
+    "09_backup_e_restauracao": "APROVADO",
+    "10_retomada_apos_interrupcao": "APROVADO",
+    "11_seguranca_e_permissoes": "APROVADO"
+  },
+  "status_buckets": {
+    "preparado": [
+      "kaggle_brain",
+      "private_dataset_bundle",
+      "private_bridge_http_and_queue",
+      "brain_coordinator_session"
+    ],
+    "instalado": [
+      "opencode",
+      "ollama",
+      "markdown_memory",
+      "sqlite",
+      "gateway_bridge",
+      "kaggle_worker_checkpoint",
+      "agent_s3_allowlist"
+    ],
+    "executado": [
+      "H1_ambiente",
+      "H2_ollama",
+      "H3_opencode",
+      "H4_primeira_conversa",
+      "H5_continuidade",
+      "H6_memoria",
+      "H7_seguranca",
+      "H8_backup_restauracao",
+      "H9_repetibilidade"
+    ],
+    "testado": [
+      "H1_ambiente",
+      "H2_ollama",
+      "H3_opencode",
+      "H4_primeira_conversa",
+      "H5_continuidade",
+      "H6_memoria",
+      "H7_seguranca",
+      "H8_backup_restauracao",
+      "H9_repetibilidade"
+    ],
+    "comprovado": [
+      "H1_ambiente",
+      "H2_ollama",
+      "H3_opencode",
+      "H4_primeira_conversa",
+      "H5_continuidade",
+      "H6_memoria",
+      "H7_seguranca",
+      "H8_backup_restauracao",
+      "H9_repetibilidade"
+    ],
+    "pendente": []
+  }
+}

@@ -327,7 +327,7 @@ class BridgeClient:
         auth_token: str,
         allow_non_loopback_https: bool = False,
         sign_requests: bool = False,
-        timeout_seconds: float = 45.0,
+        timeout_seconds: float = 180.0,
     ) -> None:
         self.base_url = validate_service_url(
             base_url,

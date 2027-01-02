@@ -1,0 +1,40 @@
+{
+  "session_id": "kaggle-brain-rev29-001",
+  "stage": "post_phone_verification",
+  "checked_at_unix": 1798890271.093,
+  "python_version": "3.13.18",
+  "is_kaggle": true,
+  "has_nvidia_smi": false,
+  "nvidia_devs": [],
+  "torch_cuda": {
+    "available": false,
+    "device_count": 0,
+    "device_name": null
+  },
+  "nvidia_smi": null,
+  "free_ram": {
+    "rc": 0,
+    "out": "total        used        free      shared  buff/cache   available\nMem:           32098        1249       26424           1        4880       30849\nSwap:              0           0           0"
+  },
+  "disk_working": {
+    "rc": 0,
+    "out": "Filesystem      Size  Used Avail Use% Mounted on\n/dev/loop2       20G  144K   20G   1% /kaggle/working"
+  },
+  "proxy_env_present": {
+    "http_proxy": false,
+    "https_proxy": false
+  },
+  "dns_checks": {
+    "github.com": true,
+    "ollama.com": true,
+    "registry.ollama.ai": true,
+    "huggingface.co": true
+  },
+  "https_checks": {
+    "https://github.com": 200,
+    "https://ollama.com": 200,
+    "https://huggingface.co": 200
+  },
+  "internet_dns_ok": true,
+  "internet_https_ok": true
+}

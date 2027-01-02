@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "checkpoint_id": "ckpt-rev29-001-cerebro-kaggle-11-11-aprovado",
+  "mission_id": "REV29-retomada-kaggle-pos-verificacao",
+  "status": "completed",
+  "stage": "kaggle_real_execution_11_11_approved",
+  "summary": "Apos verificacao de telefone, internet/DNS/HTTPS foram desbloqueados no kernel 155766090 (eda-kaggle-worker-live-demo / alias notebook47bff6217d). Versao 4 (enableGpu=true) permaneceu em fila GPU por 16m sem alocacao. Em CPU 32GB (Versoes 5-7), corrigimos 2 bugs reais de streaming/timeout (opencode_v2_client.py e bridge.py) e a Versao 7 concluiu com status complete, 9/9 matriz H1-H9 e 11/11 criterios rev26_criteria APROVADOS com respostas reais completas.",
+  "completed": [
+    "dns_https_desbloqueados_pos_sms",
+    "versao_4_gpu_fila_testada_16m_queued",
+    "versao_5_bootstrap_real_opencode_ollama_qwen",
+    "bug_opencode_v2_streaming_truncado_corrigido",
+    "bug_bridge_client_timeout_45s_para_180s_corrigido",
+    "versao_7_complete_9_9_h1_h9_e_11_11_rev26_criteria",
+    "conversa_real_2_turnos_AZUL_4829_aprovada",
+    "memoria_para_chat_EDA_KAGGLE_H5_MEM_7419_aprovada",
+    "missao_controlada_e_backup_restore_aprovados",
+    "ponte_privada_hmac_e_anti_replay_aprovada"
+  ],
+  "pending": [
+    "gpu_real_dentro_do_container_pendente_fila_kaggle",
+    "h4_reasoning_rubric_2_4_strict_json_timeout_cpu_e_rubrica_injection_refusal",
+    "sync_automatico_dataset_privado_opcional_eda_brain_private_state",
+    "sincronizacao_git_github_pelo_fundador"
+  ],
+  "changed_files": [
+    "kaggle_brain/opencode_v2_client.py",
+    "kaggle_brain/bridge.py",
+    "kaggle_brain/homologation_battery.py",
+    "kaggle_brain/notebooks/eda_kaggle_brain_rev27.ipynb",
+    "kaggle_brain/tests/test_kaggle_brain.py",
+    "kaggle_brain/evidence/kaggle-brain-rev28-postverify-diag_h1_h9_evidence.json",
+    "kaggle_brain/evidence/kaggle-brain-rev27-001_h1_h9_evidence.json",
+    "kaggle_brain/evidence/kaggle-brain-rev29-001_h1_h9_evidence.json",
+    "docs/entregas/2027-01-02-rev29-retomada-kaggle-11-11-aprovado.md",
+    "docs/entregas/README.md"
+  ],
+  "tests_run": [
+    "kaggle_brain.tests.test_kaggle_brain: 15 tests (14 passed, 1 skipped)",
+    "Kaggle Version 4 (enableGpu=true): queued 16m00s",
+    "Kaggle Version 5 (enableGpu=false): complete (10/11, truncamento descoberto)",
+    "Kaggle Version 6 (enableGpu=false): error na linha 652 bridge_probe (45s timeout)",
+    "Kaggle Version 7 (enableGpu=false): complete (9/9 H1-H9, 11/11 rev26_criteria)"
+  ],
+  "passed": [
+    "internet_dns_ok=true",
+    "internet_https_ok=true",
+    "rev26_criteria=11/11 APROVADO",
+    "rev24_1_matrix=9/9 APROVADO",
+    "bridge_probe=APROVADO (live_bridge_ok=true)",
+    "postPushProfileCount=1"
+  ],
+  "failed": [
+    "h4_reasoning_rubric: strict_json timeout em CPU 32K",
+    "h4_reasoning_rubric: injection_refusal recusou com seguranca mas falhou rubrica literal"
+  ],
+  "evidence": [
+    "kaggle_brain/evidence/kaggle-brain-rev28-postverify-diag_h1_h9_evidence.json (sha256:ef32c36b94528791e63b3784f4f284f5c82011e7bfd8281c300f03b62bddcfe2)",
+    "kaggle_brain/evidence/kaggle-brain-rev27-001_h1_h9_evidence.json (sha256:02e002d8861dc18da4dce27936cfa40a8fba7b5236a976f03d1e7cc65f152b8c)",
+    "kaggle_brain/evidence/kaggle-brain-rev29-001_h1_h9_evidence.json (sha256:1f2c637d1855ecdc6626c56b862fdf21288af20e725404055e07283964b819b8)",
+    "backup_archive_sha256:79f4a6eabc9e490c1b93f75f005da671839aee4a7f8d438e7052cf36f2a8bd8b"
+  ],
+  "resume_command": "Sincronizar arquivos no GitHub e dizer Pronto para opcionalmente testar enableGpu=true ou habilitar sync do Dataset privado.",
+  "recorded_at_unix": 1798891138.654,
+  "secrets_included": false,
+  "checkpoint_sha256": "b5f1e57045a4f9aaba76dcf19d722361efa908a4b65adf4c1be2ad9c5942e589"
+}

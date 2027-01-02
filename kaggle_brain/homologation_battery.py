@@ -170,20 +170,29 @@ def _run_bridge_contract_probe(opencode_client: OpenCodeBrainClient | None, live
                 st_bad, _ = bad_client.health()
                 unauth_blocked = st_bad in (401, 403)
 
-                good_client = BridgeClient(base_url=meta["base_url"], auth_token=meta["_token"], sign_requests=True)
-                st1, b1 = good_client.submit_mission(
-                    mission_id="rev24-1-bridge-live",
-                    mode="planning",
-                    prompt="Liste em 1 frase curta como proteger um backup.",
+                good_client = BridgeClient(
+                    base_url=meta["base_url"],
+                    auth_token=meta["_token"],
+                    sign_requests=True,
+                    timeout_seconds=180.0,
                 )
-                st2, b2 = good_client.submit_mission(
-                    mission_id="rev24-1-bridge-live",
-                    mode="planning",
-                    prompt="Liste em 1 frase curta como proteger um backup.",
-                )
-                live_bridge_tested = True
-                dedup_ok = (st2 == 200 and bool(b2.get("deduplicated")))
-                live_bridge_ok = (st1 == 201 and bool(b1.get("ok")) and dedup_ok)
+                try:
+                    st1, b1 = good_client.submit_mission(
+                        mission_id="rev24-1-bridge-live",
+                        mode="planning",
+                        prompt="Liste em 1 frase curta como proteger um backup.",
+                    )
+                    st2, b2 = good_client.submit_mission(
+                        mission_id="rev24-1-bridge-live",
+                        mode="planning",
+                        prompt="Liste em 1 frase curta como proteger um backup.",
+                    )
+                    live_bridge_tested = True
+                    dedup_ok = (st2 == 200 and bool(b2.get("deduplicated")))
+                    live_bridge_ok = (st1 == 201 and bool(b1.get("ok")) and dedup_ok)
+                except BridgeError:
+                    live_bridge_tested = True
+                    live_bridge_ok = False
             finally:
                 srv.shutdown()
                 srv.server_close()
