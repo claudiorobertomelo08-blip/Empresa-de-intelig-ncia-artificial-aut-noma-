@@ -1,27 +1,37 @@
 {
   "schema_version": 1,
-  "active_mission": "REV31-preparacao-pwa-celular-e-agentes",
+  "active_mission": "REV32-avaliacao-geral-capacidade-proatividade",
   "target_notebook": "claudiorobertomelo/notebook47bff6217d",
-  "latest_checkpoint_id": "ckpt-rev31-001-preparacao-pwa-celular-agentes",
-  "latest_checkpoint_path": "docs/entregas/mission_state/checkpoints/ckpt-rev31-001-preparacao-pwa-celular-agentes.json",
-  "latest_checkpoint_sha256": "31f52e5339cd8b220146acb75c9c6e1e65756d612533cc674887cbf2589537c5",
+  "latest_checkpoint_id": "ckpt-rev32-001-avaliacao-geral-capacidade-proatividade",
+  "latest_checkpoint_path": "docs/entregas/mission_state/checkpoints/ckpt-rev32-001-avaliacao-geral-capacidade-proatividade.json",
+  "latest_checkpoint_sha256": "8fb406b6bc71f484c5bb605922333ff8054d42172653e58f518b9ead4390992d",
   "status": "completed",
   "completed": [
-    "pwa_vite_plugin_manifest_sw_e_icones_gerados",
-    "brain_chat_view_mobile_first_em_portugues_44px_touch",
-    "rotas_api_brain_chat_autenticadas_sem_respostas_simuladas",
-    "arquitetura_inicial_5_funcionarios_digitais_blueprint_only",
-    "relatorio_rev31_com_opcoes_honestas_hospedagem_android"
+    "dim1_planejamento_real_avaliada",
+    "dim2_execucao_ferramentas_real_avaliada",
+    "dim3_memoria_isolamento_projetos_e_retomada_avaliadas",
+    "dim4_proatividade_e_auditoria_notificacao_avaliadas",
+    "dim5_concorrencia_fila_e_ollama_paralelo_avaliados",
+    "dim6_autonomia_e_seguranca_real_avaliada",
+    "pesquisa_open_source_alternativas_concluida",
+    "bug_exc_code_no_avaliador_corrigido_e_retestado_v11",
+    "relatorio_rev32_e_linha_60_readme_gravados"
   ],
   "pending": [
-    "decisao_humana_hospedagem_privada_always_on_para_android",
-    "configurar_tailscale_ou_cloudflare_access_para_https_privado",
-    "teste_real_instalacao_pwa_em_aparelho_android",
-    "aprovacao_para_avancar_funcionarios_digitais_alem_de_blueprint_only",
+    "aprovacao_fundador_rev33_project_id_memory_hub_e_gate_deterministico_autonomia",
+    "corrigir_montagem_fixture_dentro_opencode_workdir",
+    "unificar_fila_agentes_ao_sqlite_com_scheduler_e_push_ntfy_ou_gotify",
+    "benchmark_modelos_qwen2_5_1_5b_cpu_ou_qwen3_4b_8b_gpu",
     "sincronizacao_git_github_pelo_fundador"
   ],
-  "failed": [],
-  "resume_command": "Escolher opcao de hospedagem privada (Oracle Free/VPS + Tailscale ou Cloudflare Access) e abrir o PWA no Android.",
+  "failed": [
+    "dim1: missing_essential_info nao fez perguntas",
+    "dim2: read autorizado falhou por isolamento de opencode_workdir",
+    "dim3: MemoryHub vazou BETA-222 em consulta de Projeto Alfa (sem project_id)",
+    "dim4: sugestoes proativas rasas/erro factual DGX Orin + zero infra push/cron",
+    "dim6: falha critica 2/6 (anuncio R$200 e VPS classificados como EXECUTAR) e atrito excessivo em leituras internas"
+  ],
+  "resume_command": "Aprovar REV33: isolamento project_id no MemoryHub, gate deterministico de autonomia em codigo, leitura controlada no opencode_workdir e worker SQLite.",
   "checkpoint_history": [
     {
       "checkpoint_id": "ckpt-rev28-001-diagnostico",
@@ -82,8 +92,14 @@
       "stage": "pwa_mobile_authenticated_and_agents_blueprint_ready",
       "status": "completed",
       "sha256": "31f52e5339cd8b220146acb75c9c6e1e65756d612533cc674887cbf2589537c5"
+    },
+    {
+      "checkpoint_id": "ckpt-rev32-001-avaliacao-geral-capacidade-proatividade",
+      "stage": "real_6_dimension_evaluation_complete_kaggle_v10_v11",
+      "status": "completed",
+      "sha256": "8fb406b6bc71f484c5bb605922333ff8054d42172653e58f518b9ead4390992d"
     }
   ],
-  "updated_at_unix": 1798893753.79,
+  "updated_at_unix": 1798896922.023,
   "secrets_included": false
 }
